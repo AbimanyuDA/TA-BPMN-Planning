@@ -6,6 +6,8 @@ from starlette.responses import Response
 from app.core.errors import error_response
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# A BPMN may be 5 MB; JSON escaping can grow it, so the body limit leaves room for that.
+MAX_BODY_BYTES = 8 * 1024 * 1024
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -36,6 +38,14 @@ def make_request_guard(
                 403,
                 "HOST_NOT_ALLOWED",
                 "This API only answers requests addressed to 127.0.0.1 or localhost.",
+            )
+
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > MAX_BODY_BYTES:
+            return error_response(
+                413,
+                "REQUEST_TOO_LARGE",
+                f"The request is larger than {MAX_BODY_BYTES // (1024 * 1024)} MB.",
             )
 
         origin = request.headers.get("origin")

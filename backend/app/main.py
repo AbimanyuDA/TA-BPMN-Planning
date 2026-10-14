@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import install_error_handlers
+from app.core.keyed_locks import KeyedLocks
 from app.core.request_guard import make_request_guard
 from app.embedding.base import Embedder
 from app.embedding.fastembed_embedder import FastEmbedEmbedder
@@ -28,6 +29,7 @@ def create_app(
         store = graph or Neo4jGraphStore.from_settings(settings)
         app.state.settings = settings
         app.state.graph = store
+        app.state.diff_locks = KeyedLocks()
         # The model loads on the first diff, not at startup.
         app.state.embedder = embedder or FastEmbedEmbedder(
             settings.embedding_model, cache_dir=settings.model_cache_dir

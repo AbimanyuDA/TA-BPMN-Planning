@@ -196,3 +196,131 @@ def test_deleting_the_project_removes_its_processes(api: TestClient, project_id:
     api.delete(f"/api/v1/projects/{project_id}")
 
     assert api.get(f"/api/v1/processes/{process['id']}").status_code == 404
+
+
+def test_same_process_id_in_two_files_can_both_be_added(
+    api: TestClient, project_id: str, repo: Path
+) -> None:
+    shutil.copy(repo / P2P_FILE, repo / "docs" / "bpmn" / "p2p-copy.bpmn")
+
+    first = add_p2p(api, project_id)
+    second = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"source_path": "docs/bpmn/p2p-copy.bpmn", "bpmn_process_id": "P2P-L2-001"},
+    )
+
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] != first["id"]
+
+
+async def test_concurrent_draft_saves_leave_exactly_one_draft(
+    api: TestClient, project_id: str, repo: Path, graph: Neo4jGraphStore
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from app.bpmn.activity_graph import build_activity_graph
+    from app.bpmn.parser import parse_bpmn
+    from app.graphstore.processes import Neo4jProcessRepository
+    from app.processes.models import ProcessVersion
+
+    process = add_p2p(api, project_id)
+    xml = p2p_xml(repo)
+    activity_graph = build_activity_graph(parse_bpmn(xml.encode()).processes[0])
+    repo_store = Neo4jProcessRepository(graph)
+    now = datetime.now(UTC)
+
+    await asyncio.gather(
+        *(
+            repo_store.save_draft(
+                str(process["id"]),
+                ProcessVersion(
+                    id=f"draft-{n}", kind="draft", xml_hash="h", created_at=now, updated_at=now
+                ),
+                xml,
+                activity_graph,
+            )
+            for n in range(6)
+        )
+    )
+
+    drafts = await graph.read(
+        "MATCH (:Process {id: $id})-[:HAS_VERSION]->(v:ProcessVersion {kind: 'draft'}) "
+        "RETURN count(v) AS n",
+        id=process["id"],
+    )
+    assert drafts.records[0]["n"] == 1
+    listed = api.get(f"/api/v1/projects/{project_id}/processes").json()["items"]
+    assert len(listed) == 1
+
+
+def test_parser_warnings_reach_the_diff(api: TestClient, project_id: str, repo: Path) -> None:
+    process = add_p2p(api, project_id)
+    edited = (
+        p2p_xml(repo)
+        .replace(
+            '<bpmn:exclusiveGateway id="GW-P2P-APPROVED"',
+            '<bpmn:complexGateway id="GW-P2P-APPROVED"',
+        )
+        .replace(
+            "<bpmn:outgoing>FLOW-P2P-006</bpmn:outgoing></bpmn:exclusiveGateway>",
+            "<bpmn:outgoing>FLOW-P2P-006</bpmn:outgoing></bpmn:complexGateway>",
+        )
+    )
+
+    body = api.post(f"/api/v1/processes/{process['id']}/diff", json={"to_xml": edited}).json()
+
+    assert any("complexGateway" in w for w in body["warnings"])
+
+
+def test_symlinked_bpmn_files_are_not_followed(
+    api: TestClient, project_id: str, repo: Path
+) -> None:
+    (repo / "docs" / "bpmn" / "zero.bpmn").symlink_to("/dev/zero")
+
+    items = api.get(f"/api/v1/projects/{project_id}/bpmn-files").json()["items"]
+
+    assert "docs/bpmn/zero.bpmn" not in [item["path"] for item in items]
+
+
+def test_latin1_file_is_registered_and_served_as_utf8(
+    api: TestClient, project_id: str, repo: Path
+) -> None:
+    latin = (
+        '<?xml version="1.0" encoding="ISO-8859-1"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">'
+        '<bpmn:process id="CAFE"><bpmn:task id="T" name="Café order" /></bpmn:process>'
+        "</bpmn:definitions>"
+    )
+    (repo / "docs" / "bpmn" / "cafe.bpmn").write_bytes(latin.encode("latin-1"))
+
+    created = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"source_path": "docs/bpmn/cafe.bpmn", "bpmn_process_id": "CAFE"},
+    )
+
+    assert created.status_code == 201, created.text
+    xml = api.get(f"/api/v1/processes/{created.json()['id']}/xml").json()["xml"]
+    assert "Café order" in xml
+
+
+def test_nul_byte_in_a_path_is_a_clear_error(api: TestClient, project_id: str) -> None:
+    response = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"source_path": "docs/\u0000x.bpmn", "bpmn_process_id": "x"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "PATH_NOT_USABLE"
+
+
+def test_oversized_request_is_refused_before_parsing(api: TestClient, project_id: str) -> None:
+    process = add_p2p(api, project_id)
+
+    response = api.post(
+        f"/api/v1/processes/{process['id']}/diff",
+        content=b'{"to_xml": "' + b"a" * (9 * 1024 * 1024) + b'"}',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 413

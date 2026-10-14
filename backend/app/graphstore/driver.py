@@ -1,9 +1,12 @@
 import logging
-from typing import Any, Literal, LiteralString, Protocol
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any, Literal, LiteralString, Protocol, TypeVar
 
 from neo4j import (
     AsyncDriver,
     AsyncGraphDatabase,
+    AsyncManagedTransaction,
     EagerResult,
     NotificationMinimumSeverity,
     RoutingControl,
@@ -18,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 
 Neo4jStatus = Literal["up", "down", "auth_failed"]
+T = TypeVar("T")
+Work = Callable[[AsyncManagedTransaction], Awaitable[T]]
 
 
 class GraphStore(Protocol):
@@ -26,6 +31,8 @@ class GraphStore(Protocol):
     async def read(self, query: LiteralString, **params: Any) -> EagerResult: ...
 
     async def write(self, query: LiteralString, **params: Any) -> EagerResult: ...
+
+    async def write_transaction(self, work: Work[T]) -> T: ...
 
     async def close(self) -> None: ...
 
@@ -66,17 +73,27 @@ class Neo4jGraphStore:
     async def write(self, query: LiteralString, **params: Any) -> EagerResult:
         return await self._execute(query, params, RoutingControl.WRITE)
 
+    async def write_transaction(self, work: Work[T]) -> T:
+        """Runs several queries as one transaction: all of them happen, or none do."""
+        async with self._mapped_errors(), self._driver.session() as session:
+            return await session.execute_write(work)
+
     async def close(self) -> None:
         await self._driver.close()
 
     async def _execute(
         self, query: LiteralString, params: dict[str, Any], routing: RoutingControl
     ) -> EagerResult:
+        async with self._mapped_errors():
+            result: EagerResult = await self._driver.execute_query(query, params, routing_=routing)
+            return result
+
+    @asynccontextmanager
+    async def _mapped_errors(self) -> AsyncIterator[None]:
         try:
             if not self._schema_ready:
                 await self._apply_schema()
-            result: EagerResult = await self._driver.execute_query(query, params, routing_=routing)
-            return result
+            yield
         except neo4j_errors.AuthError as exc:
             raise ServiceUnavailable(
                 "Neo4j rejected the credentials. Check NEO4J_USER and NEO4J_PASSWORD in .env.",

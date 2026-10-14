@@ -36,6 +36,9 @@ class FakeGraphStore:
     async def write(self, query: LiteralString, **params: Any) -> EagerResult:
         raise AssertionError("unit tests must not query the graph")
 
+    async def write_transaction(self, work: Any) -> Any:
+        raise AssertionError("unit tests must not query the graph")
+
     async def close(self) -> None:
         self.closed = True
 

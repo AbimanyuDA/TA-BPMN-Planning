@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from app.api.deps import get_app_settings, get_graph
 from app.api.v1.projects import get_project_service
 from app.core.config import Settings
+from app.core.keyed_locks import KeyedLocks
 from app.diff.differ import DiffResult
 from app.diff.matcher import MatchSettings
 from app.embedding.base import Embedder
@@ -45,7 +46,10 @@ def get_process_service(
 ) -> ProcessService:
     embedder = cast(Embedder | None, request.app.state.embedder)
     match = MatchSettings(settings.match_threshold, settings.match_ambiguous_from)
-    return ProcessService(projects, Neo4jProcessRepository(graph), embedder, match)
+    locks = cast(KeyedLocks, request.app.state.diff_locks)
+    return ProcessService(
+        projects, Neo4jProcessRepository(graph), embedder, match, diff_locks=locks
+    )
 
 
 Service = Annotated[ProcessService, Depends(get_process_service)]
