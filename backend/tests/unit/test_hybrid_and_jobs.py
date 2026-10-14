@@ -83,3 +83,75 @@ async def test_one_job_per_project_and_kind() -> None:
     assert "already running" in str(caught.value)
     gate.set()
     await runner.shutdown()
+
+
+async def test_a_stalled_subscriber_does_not_block_others() -> None:
+    runner = JobRunner()
+    release = asyncio.Event()
+
+    async def work(ctx: JobContext) -> dict[str, object]:
+        ctx.update("step", 0.5, "half")
+        await release.wait()
+        return {}
+
+    job = runner.start("index", "p1", work)
+    stalled = runner.events(job.id)
+    await anext(stalled)  # takes the first event, then never reads again
+
+    second = runner.events(job.id)
+    first_seen = await asyncio.wait_for(anext(second), timeout=1)
+    release.set()
+    statuses = [first_seen.status] + [j.status async for j in second]
+
+    assert statuses[-1] == "done"
+    await stalled.aclose()
+
+
+async def test_shutdown_cancels_work_that_never_reports_progress() -> None:
+    runner = JobRunner(shutdown_grace=0.05)
+
+    async def stuck(ctx: JobContext) -> dict[str, object]:
+        await asyncio.sleep(3600)
+        return {}
+
+    job = runner.start("index", "p1", stuck)
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(runner.shutdown(), timeout=1)
+
+    assert runner.get(job.id).status == "cancelled"  # type: ignore[union-attr]
+
+
+async def test_finished_jobs_are_pruned() -> None:
+    runner = JobRunner(keep_finished=2)
+
+    async def quick(ctx: JobContext) -> dict[str, object]:
+        return {}
+
+    ids = []
+    for _ in range(4):
+        job = runner.start("index", "p1", quick)
+        ids.append(job.id)
+        async for _ in runner.events(job.id):  # ends when the job does
+            pass
+
+    assert [runner.get(i) is not None for i in ids] == [False, False, True, True]
+
+
+async def test_vector_index_mismatch_falls_back_to_text_search() -> None:
+    from neo4j import exceptions as neo4j_errors
+
+    from app.search.hybrid import hybrid_search
+    from tests.fakes import WordEmbedder
+
+    class Repo:
+        async def fulltext(self, *args: object) -> list[ChunkHit]:
+            return [hit("a")]
+
+        async def vector(self, *args: object) -> list[ChunkHit]:
+            raise neo4j_errors.CypherTypeError("dimension 1 vs 64")
+
+    result = await hybrid_search(Repo(), WordEmbedder(), "s1", "orders")  # type: ignore[arg-type]
+
+    assert [h.chunk.chunk_id for h in result.hits] == ["a"]
+    assert "Re-index" in result.warnings[0]

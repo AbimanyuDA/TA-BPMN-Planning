@@ -4,15 +4,18 @@ RRF uses ranks, not raw scores, because BM25 scores and cosine similarities are 
 scales (Cormack, Clarke & Büttcher 2009; k = 60 as in that paper).
 """
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from anyio import to_thread
+from neo4j import exceptions as neo4j_errors
 
 from app.embedding.base import Embedder, EmbedderUnavailable
 from app.graphstore.code import ChunkHit, Neo4jCodeRepository
 from app.indexing.terms import lucene_query
 
+logger = logging.getLogger(__name__)
 RRF_K = 60
 
 
@@ -69,4 +72,11 @@ async def hybrid_search(
             vector = await repo.vector(snapshot_id, [float(x) for x in embedded], layer, fetch)
         except EmbedderUnavailable as exc:
             warnings.append(f"Only text search was used: {exc}")
+        except neo4j_errors.ClientError:
+            # The vector index was built for another embedding model (another dimension).
+            logger.warning("Vector search failed for snapshot %s", snapshot_id, exc_info=True)
+            warnings.append(
+                "Only text search was used: the code index was built with a different "
+                "embedding model. Re-index the project to search by meaning again."
+            )
     return SearchResult(tuple(fuse(fulltext, vector, limit)), tuple(warnings))

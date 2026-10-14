@@ -1,12 +1,13 @@
-from typing import Annotated
+from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel
 
 from app.api.deps import get_graph
 from app.graphstore.code import Neo4jCodeRepository
 from app.graphstore.driver import GraphStore
 from app.graphstore.projects import Neo4jProjectRepository
+from app.jobs.runner import JobRunner
 from app.projects.models import Project, ProjectCreate, ProjectUpdate
 from app.projects.service import ProjectService
 
@@ -50,9 +51,14 @@ async def update_project(project_id: str, body: ProjectUpdate, service: Service)
     summary="Forget a project (the folder on disk is left untouched)",
 )
 async def delete_project(
-    project_id: str, service: Service, graph: Annotated[GraphStore, Depends(get_graph)]
+    project_id: str,
+    service: Service,
+    graph: Annotated[GraphStore, Depends(get_graph)],
+    request: Request,
 ) -> Response:
     await service.get(project_id)
+    # A running index or mapping job would otherwise keep writing after the project is gone.
+    await cast(JobRunner, request.app.state.jobs).stop_project(project_id)
     await Neo4jCodeRepository(graph).delete_project_index(project_id)
     await service.delete(project_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

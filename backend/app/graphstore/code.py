@@ -11,12 +11,14 @@ from typing import Any, LiteralString
 
 from neo4j import AsyncManagedTransaction
 
+from app.core.errors import NotFound
 from app.graphstore.driver import GraphStore
 
 logger = logging.getLogger(__name__)
 BATCH = 500
 VECTOR_INDEX = "chunk_embedding"
 FULLTEXT_INDEX = "chunk_text"
+MAX_FETCH = 20_000
 
 
 @dataclass(frozen=True)
@@ -45,8 +47,9 @@ class ChunkHit:
 
 
 class Neo4jCodeRepository:
-    def __init__(self, graph: GraphStore) -> None:
+    def __init__(self, graph: GraphStore, *, fetch_factor: int = 20) -> None:
         self._graph = graph
+        self._fetch_factor = fetch_factor
 
     # --- schema ---------------------------------------------------------------------------
 
@@ -81,28 +84,33 @@ class Neo4jCodeRepository:
     async def start_snapshot(
         self, project_id: str, snapshot_id: str, model: str, at: datetime
     ) -> None:
-        await self._graph.write(
+        result = await self._graph.write(
             """
             MATCH (p:Project {id: $project_id})
-            CREATE (p)-[:HAS_SNAPSHOT]->(:Snapshot {
+            CREATE (p)-[:HAS_SNAPSHOT]->(s:Snapshot {
                 id: $id, project_id: $project_id, status: 'building', created_at: $at,
                 embedding_model: $model, stats: '{}'
             })
+            RETURN s.id AS id
             """,
             project_id=project_id,
             id=snapshot_id,
             model=model,
             at=at,
         )
+        if not result.records:
+            raise _project_gone()
 
     async def finish_snapshot(self, snapshot_id: str, stats: dict[str, Any], at: datetime) -> None:
-        await self._graph.write(
-            "MATCH (s:Snapshot {id: $id}) "
-            "SET s.status = 'ready', s.finished_at = $at, s.stats = $stats",
+        result = await self._graph.write(
+            "MATCH (:Project)-[:HAS_SNAPSHOT]->(s:Snapshot {id: $id}) "
+            "SET s.status = 'ready', s.finished_at = $at, s.stats = $stats RETURN s.id AS id",
             id=snapshot_id,
             at=at,
             stats=json.dumps(stats),
         )
+        if not result.records:
+            raise _project_gone()
 
     async def fail_snapshot(self, snapshot_id: str) -> None:
         await self.delete_snapshot(snapshot_id)
@@ -184,37 +192,45 @@ class Neo4jCodeRepository:
     ) -> list[ChunkHit]:
         if not query.strip():
             return []
-        result = await self._graph.read(
-            """
-            CALL db.index.fulltext.queryNodes('chunk_text', $terms, {limit: $fetch})
-            YIELD node, score
-            WHERE node.snapshot_id = $snapshot AND ($layer IS NULL OR node.layer = $layer)
-            RETURN node, score LIMIT $limit
-            """,
-            terms=query,
-            snapshot=snapshot_id,
-            layer=layer,
-            fetch=limit * 20,
-            limit=limit,
-        )
-        return [_hit(r["node"], r["score"]) for r in result.records]
+        return await self._filtered(_FULLTEXT, snapshot_id, layer, limit, terms=query)
 
     async def vector(
         self, snapshot_id: str, vector: list[float], layer: str | None, limit: int
     ) -> list[ChunkHit]:
-        result = await self._graph.read(
-            """
-            CALL db.index.vector.queryNodes('chunk_embedding', $fetch, $vector) YIELD node, score
-            WHERE node.snapshot_id = $snapshot AND ($layer IS NULL OR node.layer = $layer)
-            RETURN node, score LIMIT $limit
-            """,
-            vector=vector,
-            snapshot=snapshot_id,
-            layer=layer,
-            fetch=limit * 20,
-            limit=limit,
-        )
-        return [_hit(r["node"], r["score"]) for r in result.records]
+        return await self._filtered(_VECTOR, snapshot_id, layer, limit, vector=vector)
+
+    async def _filtered(
+        self, query: LiteralString, snapshot_id: str, layer: str | None, limit: int, **params: Any
+    ) -> list[ChunkHit]:
+        """Both indexes span every project and snapshot, and Neo4j filters only after ranking.
+        So fetch more until `limit` hits of this snapshot and layer survive, or the index has
+        nothing more to give."""
+        fetch = limit * self._fetch_factor
+        while True:
+            result = await self._graph.read(
+                query, snapshot=snapshot_id, layer=layer, fetch=fetch, limit=limit, **params
+            )
+            record = result.records[0]
+            hits = [_hit(h["node"], h["score"]) for h in record["hits"]]
+            if len(hits) >= limit or record["raw"] < fetch or fetch >= MAX_FETCH:
+                return hits
+            fetch = min(fetch * 4, MAX_FETCH)
+
+
+_FULLTEXT: LiteralString = """
+CALL db.index.fulltext.queryNodes('chunk_text', $terms, {limit: $fetch}) YIELD node, score
+WITH collect({node: node, score: score}) AS ranked
+RETURN size(ranked) AS raw,
+       [h IN ranked WHERE h.node.snapshot_id = $snapshot
+                   AND ($layer IS NULL OR h.node.layer = $layer)][..$limit] AS hits
+"""
+_VECTOR: LiteralString = """
+CALL db.index.vector.queryNodes('chunk_embedding', $fetch, $vector) YIELD node, score
+WITH collect({node: node, score: score}) AS ranked
+RETURN size(ranked) AS raw,
+       [h IN ranked WHERE h.node.snapshot_id = $snapshot
+                   AND ($layer IS NULL OR h.node.layer = $layer)][..$limit] AS hits
+"""
 
 
 _LOOKUP_INDEXES: tuple[LiteralString, ...] = (
@@ -269,6 +285,10 @@ def _hit(node: Any, score: float) -> ChunkHit:
         text=data["text"],
         score=float(score),
     )
+
+
+def _project_gone() -> NotFound:
+    return NotFound("The project was deleted while it was being indexed.", code="PROJECT_NOT_FOUND")
 
 
 def as_rows(items: Iterable[Any]) -> list[dict[str, Any]]:

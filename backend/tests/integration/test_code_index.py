@@ -1,3 +1,5 @@
+import asyncio
+import shutil
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -6,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.graphstore.code import Neo4jCodeRepository
 from app.graphstore.driver import Neo4jGraphStore
 from app.main import create_app
 from tests.fakes import WordEmbedder, local_client
@@ -146,5 +149,69 @@ async def test_deleting_the_project_removes_its_index(
 
     result = await graph.read(
         "MATCH (n) WHERE n:Chunk OR n:Symbol OR n:File OR n:Snapshot RETURN count(n) AS n"
+    )
+    assert result.records[0]["n"] == 0
+
+
+def test_a_missing_or_empty_folder_keeps_the_previous_index(
+    api: TestClient, project_id: str, tmp_path: Path
+) -> None:
+    first = index(api, project_id)
+    root = tmp_path / "erp"
+    root.rename(tmp_path / "moved")
+
+    job = api.post(f"/api/v1/projects/{project_id}/index").json()
+    for _ in range(200):
+        state = api.get(f"/api/v1/jobs/{job['id']}").json()
+        if state["status"] != "running" and state["status"] != "queued":
+            break
+        time.sleep(0.05)
+
+    assert state["status"] == "failed" and "not there any more" in state["error"]
+    snapshot = api.get(f"/api/v1/projects/{project_id}/index").json()["snapshot"]
+    assert snapshot["id"] == first["result"]["snapshot_id"]  # type: ignore[index]
+
+    (tmp_path / "moved").rename(root)
+    for child in root.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    empty = api.post(f"/api/v1/projects/{project_id}/index").json()
+    for _ in range(200):
+        state = api.get(f"/api/v1/jobs/{empty['id']}").json()
+        if state["status"] not in ("running", "queued"):
+            break
+        time.sleep(0.05)
+    assert state["status"] == "failed" and "No files to index" in state["error"]
+
+
+async def test_search_finds_hits_however_many_other_projects_share_the_index(
+    api: TestClient, graph: Neo4jGraphStore, tmp_path: Path
+) -> None:
+    snapshots = []
+    for n in range(3):
+        root = make_repo(tmp_path / f"copy{n}")
+        project = api.post("/api/v1/projects", json={"name": f"ERP {n}", "root_path": str(root)})
+        state = index(api, project.json()["id"])
+        snapshots.append(state["result"]["snapshot_id"])  # type: ignore[index]
+
+    # A fetch factor of 1 makes the first page mostly other projects' chunks.
+    repo = Neo4jCodeRepository(graph, fetch_factor=1)
+    hits = await repo.fulltext(snapshots[0], "purchase request", "db", 3)
+
+    assert len(hits) == 3
+
+
+async def test_deleting_a_project_while_it_indexes_leaves_nothing_behind(
+    api: TestClient, project_id: str, graph: Neo4jGraphStore
+) -> None:
+    assert api.post(f"/api/v1/projects/{project_id}/index").status_code == 202
+
+    assert api.delete(f"/api/v1/projects/{project_id}").status_code == 204
+
+    await asyncio.sleep(0.5)
+    result = await graph.read(
+        "MATCH (n) WHERE n:Snapshot OR n:File OR n:Symbol OR n:Chunk RETURN count(n) AS n"
     )
     assert result.records[0]["n"] == 0

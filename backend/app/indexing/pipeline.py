@@ -12,6 +12,7 @@ from uuid import uuid4
 import numpy as np
 from anyio import to_thread
 
+from app.core.errors import InvalidInput
 from app.embedding.base import Embedder
 from app.graphstore.code import Neo4jCodeRepository
 from app.indexing.chunker import parse_file
@@ -47,8 +48,23 @@ async def run_index(
 ) -> dict[str, Any]:
     root = Path(inputs.project.root_path)
     _progress(ctx, "scanning", 0, "Reading the project folder")
+    if not await to_thread.run_sync(root.is_dir):
+        raise InvalidInput(
+            f"The project folder {root} is not there any more (moved, renamed or unmounted). "
+            "The previous index is kept.",
+            code="ROOT_MISSING",
+        )
     report: ScanReport = await to_thread.run_sync(scan, root)
+    if not report.files:
+        # An empty result is almost always an unreadable folder, not an empty project: keep the
+        # index that exists instead of replacing it with nothing.
+        raise InvalidInput(
+            f"No files to index were found in {root}. Check that the folder is readable. "
+            "The previous index is kept.",
+            code="NOTHING_TO_INDEX",
+        )
 
+    previous = await repo.current(inputs.project.id)
     _progress(ctx, "parsing", 0, f"Parsing {len(report.files)} files")
     files = await to_thread.run_sync(_parse_all, report, inputs.project)
 
@@ -59,11 +75,14 @@ async def run_index(
 
     snapshot_id = uuid4().hex
     _progress(ctx, "saving", 0, "Saving the index")
-    await repo.ensure_indexes(len(next(iter(vectors.values()), [])) or 1)
+    await repo.ensure_indexes(_dimension(vectors, inputs.embedder))
     await repo.start_snapshot(inputs.project.id, snapshot_id, inputs.model_id, datetime.now(UTC))
     try:
         await _write(ctx, repo, snapshot_id, files, links, vectors)
         stats = _stats(report, files, links, reused)
+        stats["warnings"] = _warnings(
+            report, files, previous.stats.get("files") if previous else None
+        )
         ctx.check_cancelled()
         await repo.finish_snapshot(snapshot_id, stats, datetime.now(UTC))
     except BaseException:
@@ -71,6 +90,15 @@ async def run_index(
         raise
     await repo.replace_older(inputs.project.id, keep=snapshot_id)
     return {"snapshot_id": snapshot_id, "stats": stats}
+
+
+def _dimension(vectors: dict[str, list[float]], embedder: Embedder) -> int:
+    """The vector size, from the vectors or, when every one was reused, from the model."""
+    first = next(iter(vectors.values()), None)
+    if first:
+        return len(first)
+    (probe,) = embedder.embed(["dimension probe"])
+    return len(probe)
 
 
 def _parse_all(report: ScanReport, project: Project) -> list[IndexedFile]:
@@ -174,6 +202,24 @@ def _chunk_row(f: IndexedFile, chunk: Any, vectors: dict[str, list[float]]) -> d
         "search_text": search_terms(f"{chunk.path} {symbol.name} {symbol.doc or ''} {chunk.text}"),
         "embedding": vectors.get(chunk.text_hash),
     }
+
+
+def _warnings(
+    report: ScanReport, files: list[IndexedFile], previous_files: int | None
+) -> list[str]:
+    """What the user should know about this index before trusting it."""
+    warnings = []
+    if report.truncated:
+        warnings.append(f"Only the first {len(files)} files were indexed; the folder has more.")
+    failed = sum(1 for f in files if f.parsed.error)
+    if failed:
+        warnings.append(f"{failed} files could not be parsed and were indexed as plain text.")
+    if previous_files and len(files) < previous_files / 2:
+        warnings.append(
+            f"This index has {len(files)} files where the previous one had {previous_files}. "
+            "Check that the whole folder is still readable."
+        )
+    return warnings
 
 
 def _stats(

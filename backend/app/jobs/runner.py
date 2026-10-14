@@ -62,11 +62,15 @@ Work = Callable[[JobContext], Awaitable[dict[str, Any]]]
 
 
 class JobRunner:
-    def __init__(self) -> None:
+    def __init__(self, *, shutdown_grace: float = 5.0, keep_finished: int = 100) -> None:
         self._jobs: dict[str, Job] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: dict[str, bool] = {}
-        self._changed = asyncio.Condition()
+        # Set and replaced on every change. A subscriber takes the current event before it reads,
+        # so it cannot miss a change, and no lock is held while it waits on its client.
+        self._changed = asyncio.Event()
+        self._shutdown_grace = shutdown_grace
+        self._keep_finished = keep_finished
 
     def start(self, kind: str, project_id: str, work: Work) -> Job:
         running = self.active(project_id, kind)
@@ -115,25 +119,47 @@ class JobRunner:
         """The job now, then each change, ending after it finishes."""
         last: Job | None = None
         while True:
-            async with self._changed:
-                job = self._jobs.get(job_id)
-                if job is None:
+            changed = self._changed
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            if job != last:
+                last = job
+                yield job
+                if job.status in TERMINAL:
                     return
-                if job != last:
-                    last = job
-                    yield job
-                    if job.status in TERMINAL:
-                        return
-                    continue
-                try:
-                    await asyncio.wait_for(self._changed.wait(), timeout=15)
-                except TimeoutError:
-                    yield job  # keep-alive for proxies that close idle streams
+                continue
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=15)
+            except TimeoutError:
+                yield job  # keep-alive for proxies that close idle streams
+
+    async def stop_project(self, project_id: str) -> None:
+        """Cancels the project's running jobs and waits for them, so nothing writes for a project
+        that is about to be deleted."""
+        ids = [
+            job_id
+            for job_id, job in self._jobs.items()
+            if job.project_id == project_id and job_id in self._tasks
+        ]
+        for job_id in ids:
+            self.cancel(job_id)
+        await self._finish([self._tasks[i] for i in ids if i in self._tasks])
 
     async def shutdown(self) -> None:
+        """Asks every job to stop, then cancels what is still running after a grace period
+        (work inside a thread or a long query only notices the flag at its next report)."""
         for job_id in list(self._tasks):
             self.cancel(job_id)
-        await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        await self._finish(list(self._tasks.values()))
+
+    async def _finish(self, tasks: list[asyncio.Task[None]]) -> None:
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=self._shutdown_grace)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def _run(self, job_id: str, work: Work) -> None:
         try:
@@ -141,7 +167,7 @@ class JobRunner:
             self._update(
                 job_id, status="done", stage="done", progress=1.0, result=result, finished=True
             )
-        except JobCancelled:
+        except (JobCancelled, asyncio.CancelledError):
             self._update(job_id, status="cancelled", stage="cancelled", finished=True)
         except AppError as exc:
             self._update(job_id, status="failed", stage="failed", error=exc.message, finished=True)
@@ -163,8 +189,15 @@ class JobRunner:
         if finished:
             changes["finished_at"] = datetime.now(UTC)
         self._jobs[job_id] = replace(job, **changes)
-        asyncio.get_running_loop().create_task(self._notify())
+        if finished:
+            self._prune()
+        self._changed.set()
+        self._changed = asyncio.Event()
 
-    async def _notify(self) -> None:
-        async with self._changed:
-            self._changed.notify_all()
+    def _prune(self) -> None:
+        finished = sorted(
+            (j for j in self._jobs.values() if j.status in TERMINAL),
+            key=lambda j: j.finished_at or j.created_at,
+        )
+        for job in finished[: max(0, len(finished) - self._keep_finished)]:
+            del self._jobs[job.id]
