@@ -159,6 +159,7 @@ class PlanListItem(Frozen):
 
 
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+GatewayId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][\w.:-]{0,199}$")]
 
 
 class PlanRequest(BaseModel):
@@ -167,4 +168,4 @@ class PlanRequest(BaseModel):
     confirmed: dict[str, str] = Field(default_factory=dict)
     rejected: list[tuple[str, str]] = Field(default_factory=list)
     # Non-free-choice gateways: how the process should behave there, in the user's words.
-    gateway_notes: dict[str, Note] = Field(default_factory=dict)
+    gateway_notes: dict[GatewayId, Note] = Field(default_factory=dict, max_length=50)

@@ -174,6 +174,11 @@ class PlanService:
         new = (await self._processes.graph(process.id, "draft")).activity_graph
         links = _all_links(await self._mapping.view(process.id))
         files, symbols = await self._code.inventory(snapshot_id)
+        if not files:
+            raise Conflict(
+                "The code index was replaced while the plan was being made. Run it again.",
+                code="INDEX_CHANGED",
+            )
         inventory = Inventory(files, frozenset(symbols))
         book = EvidenceBook()
         contexts = {}
@@ -194,7 +199,7 @@ class PlanService:
             book=book,
             token_budget=self._settings.token_budget,
         )
-        result = await PlannerAgent(inputs, models, ctx.update).run()
+        result = await PlannerAgent(inputs, models, ctx.update, ctx.check_cancelled).run()
         ctx.update("saving", 0.97, "Saving the plan")
         version = await self._plans.next_version(process.id)
         plan = self._plan(process, version, changes, request, snapshot_id, models, result, started)

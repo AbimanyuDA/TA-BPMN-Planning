@@ -27,10 +27,13 @@ export function PlanBar({ processId, draftSaved, undecided, decisions }: PlanBar
   const [notesFor, setNotesFor] = useState<PlanBlocker[] | null>(null);
   const [blocked, setBlocked] = useState<PlanBlocker[]>([]);
   const [dismissed, setDismissed] = useState<string | null>(null);
+  // Results are announced only for a run this page saw, not on every later visit.
+  const [watched, setWatched] = useState<string | null>(null);
   const job = useJobProgress(plans.data?.job ?? null, () => {
     void client.invalidateQueries({ queryKey: planKeys.list(processId) });
   });
   const running = isRunning(job);
+  if (running && job && watched !== job.id) setWatched(job.id);
   const latest = plans.data?.items[0];
   const reason = !draftSaved ? t.plans.saveFirst : undecided > 0 ? t.plans.decideFirst(undecided) : null;
 
@@ -52,14 +55,21 @@ export function PlanBar({ processId, draftSaved, undecided, decisions }: PlanBar
   }
 
   const failed = create.isError && !(create.error instanceof ApiError && create.error.code === "PLAN_BLOCKED");
+  const failure =
+    create.error instanceof ApiError && create.error.code === "JOB_ALREADY_RUNNING"
+      ? t.plans.alreadyRunning
+      : errorMessage(create.error);
   const result = job?.status === "done" ? (job.result as { plan_id?: string; version?: number }) : null;
 
   return (
     <div className="mb-3 flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-end gap-3">
         {reason && !running && <p className="mr-auto text-small text-ink-3">{reason}</p>}
+        <p aria-live="polite" className="sr-only">
+          {running && job ? t.plans.stages[job.stage] ?? "" : ""}
+        </p>
         {running && job && (
-          <div className="mr-auto flex min-w-0 flex-1 items-center gap-3" aria-live="polite">
+          <div className="mr-auto flex min-w-0 flex-1 items-center gap-3">
             <div
               role="progressbar"
               aria-label={t.plans.running}
@@ -85,7 +95,7 @@ export function PlanBar({ processId, draftSaved, undecided, decisions }: PlanBar
         </Button>
       </div>
 
-      {failed && <Alert tone="error" title={errorMessage(create.error)} />}
+      {failed && !notesFor && <Alert tone="error" title={failure} />}
       {blocked.length > 0 && (
         <Alert tone="warning" title={t.plans.generateHint}>
           <ul className="list-disc pl-5">
@@ -95,12 +105,12 @@ export function PlanBar({ processId, draftSaved, undecided, decisions }: PlanBar
           </ul>
         </Alert>
       )}
-      {job && job.id !== dismissed && !running && job.status === "failed" && (
+      {job && job.id === watched && job.id !== dismissed && !running && job.status === "failed" && (
         <Alert tone="error" title={t.plans.failed} action={<Dismiss onClick={() => setDismissed(job.id)} />}>
           {job.error}
         </Alert>
       )}
-      {result?.plan_id && job && job.id !== dismissed && (
+      {result?.plan_id && job && job.id === watched && job.id !== dismissed && (
         <Alert
           tone="success"
           title={t.plans.ready(result.version ?? 0)}
@@ -119,6 +129,7 @@ export function PlanBar({ processId, draftSaved, undecided, decisions }: PlanBar
         <GatewayNotesDialog
           blockers={notesFor}
           pending={create.isPending}
+          error={failed ? failure : null}
           onSubmit={generate}
           onClose={() => setNotesFor(null)}
         />

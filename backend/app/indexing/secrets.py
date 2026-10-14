@@ -63,6 +63,11 @@ _QUOTED_ASSIGNMENT = re.compile(
 _BARE_ASSIGNMENT = re.compile(
     rf"(?im)^([ \t]*-?[ \t]*{_KEY}[ \t]*[:=][ \t]*)(?![$<{{%])([^\s\"'#;]{{6,300}})[ \t]*$"
 )
+# SQL: CREATE USER ... PASSWORD 'x', and password hashes seeded with INSERT.
+_SQL_PASSWORD = re.compile(r"(?i)(\bPASSWORD\s+)(')([^']{4,300})(')")
+_PASSWORD_HASH = re.compile(
+    r"\$(?:2[aby]|argon2(?:id|i|d)|scrypt|pbkdf2[-_a-z0-9]*)\$[^\s'\"]{10,300}"
+)
 CONFIG_LANGUAGES = frozenset({"yaml", "toml", "text", "dotenv", "properties", "ini"})
 
 
@@ -87,6 +92,9 @@ def redact(text: str, language: str = "text") -> tuple[str, int]:
 
     text, n = _TOKENS.subn(REDACTED, text)
     count += n
+    text, n = _PASSWORD_HASH.subn(REDACTED, text)
+    count += n
+    text = _SQL_PASSWORD.sub(lambda m: mark(m, 3), text)
     text = _URL_PASSWORD.sub(lambda m: mark(m, 2), text)
     text = _QUOTED_ASSIGNMENT.sub(lambda m: mark(m, 3), text)
     if language in CONFIG_LANGUAGES:

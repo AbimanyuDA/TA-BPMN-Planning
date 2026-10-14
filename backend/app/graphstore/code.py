@@ -242,7 +242,8 @@ class Neo4jCodeRepository:
         self, snapshot_id: str, places: list[tuple[str, int]]
     ) -> list[ChunkHit]:
         """For the code at these places (path, line): the tables it reads or writes, directly or
-        through what it calls, as their CREATE TABLE and every migration that alters them."""
+        through what it calls, as their CREATE TABLE and the latest migrations that alter them
+        (newest first, a few per table)."""
         result = await self._graph.read(
             """
             UNWIND $places AS place
@@ -251,21 +252,28 @@ class Neo4jCodeRepository:
             // A handler rarely touches a table itself; its use case or store does.
             MATCH (s)-[:CALLS*0..3]->(:Symbol)-[:WRITES|READS]->(t:DbTable)
             WITH DISTINCT t
+            LIMIT $tables
             CALL (t) {
                 MATCH (d:Symbol)-[:DEFINES]->(t)
                 MATCH (d)-[:HAS_CHUNK]->(c:Chunk)
-                RETURN c
+                RETURN c, 0 AS rank
                 UNION
                 MATCH (c:Chunk {snapshot_id: $snapshot, layer: 'db'})
                 WHERE c.path ENDS WITH '.sql' AND NOT c.path ENDS WITH '.down.sql'
-                  AND c.text CONTAINS ('ALTER TABLE ' + t.name)
-                RETURN c
+                  AND toLower(c.text) =~ ($alter_prefix + toLower(t.name) + $alter_suffix)
+                WITH c ORDER BY c.path DESC, c.start_line DESC LIMIT $alters
+                RETURN c, 1 AS rank
             }
-            RETURN DISTINCT c AS node, 1.0 AS score
-            ORDER BY c.path, c.start_line LIMIT 12
+            RETURN DISTINCT c AS node, 1.0 AS score, rank
+            ORDER BY rank, node.path, node.start_line
             """,
             snapshot=snapshot_id,
             places=[{"path": path, "line": line} for path, line in places],
+            tables=8,
+            alters=6,
+            # Passed as parameters so no regex escape has to survive a Cypher string literal.
+            alter_prefix=_ALTER_PREFIX,
+            alter_suffix=r"\b.*",
         )
         return [_hit(r["node"], r["score"]) for r in result.records]
 
@@ -301,6 +309,9 @@ class Neo4jCodeRepository:
                 return hits
             fetch = min(fetch * 4, MAX_FETCH)
 
+
+# `ALTER TABLE [IF EXISTS] [ONLY] [schema.]["]name`, matched on lower-cased text.
+_ALTER_PREFIX = r'(?s).*alter\s+table\s+(if\s+exists\s+)?(only\s+)?([a-z_][a-z0-9_]*\.)?"?'
 
 _FULLTEXT: LiteralString = """
 CALL db.index.fulltext.queryNodes('chunk_text', $terms, {limit: $fetch}) YIELD node, score

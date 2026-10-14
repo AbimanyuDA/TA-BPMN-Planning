@@ -1,5 +1,6 @@
 """Prompts of the planning agents. The version is stored in every plan's run info."""
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 
 from app.agents.planner.answers import AnalystAnswer
@@ -117,6 +118,7 @@ def planner_messages(
     folders: Mapping[str, list[str]],
     evidence: Sequence[Evidence],
     feedback: Sequence[Finding] = (),
+    previous: Sequence[Step] = (),
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     for alias, change in changes.items():
@@ -139,8 +141,14 @@ def planner_messages(
             required = skip.checklist_item in required_items(change)
             if skip.checklist_item.split(".")[0] in layers and not required:
                 lines.append(f"- {alias} {skip.checklist_item} not applicable: {skip.reason}")
+    if previous:
+        lines += ["", "Your previous steps for these layers:"]
+        for step in previous:
+            target = step.target.path + (f"::{step.target.symbol}" if step.target.symbol else "")
+            lines.append(f"[{step.id}] {step.layer} {step.action} {target}: {step.title}")
     if feedback:
-        lines += ["", "A reviewer found these problems in your previous steps; fix them:"]
+        lines += ["", "A review found these problems in your previous steps; write the steps again"]
+        lines += ["with them fixed:"]
         lines += [f"- [{f.severity}] {f.message}" for f in feedback]
     lines += ["", *_folders({k: v for k, v in folders.items() if k in layers})]
     lines += ["", "Evidence:", *_evidence(evidence)]
@@ -176,7 +184,9 @@ def reviewer_messages(
 
 
 def _messages(system: str, lines: list[str]) -> list[Message]:
-    text, _ = redact("\n".join(lines), "text")
+    # Prompts are code and prose, not config: only values in quotes or of a known shape are
+    # redacted, so lines such as `token: Token` stay readable.
+    text, _ = redact("\n".join(lines), "prompt")
     return [Message("system", system), Message("user", text)]
 
 
@@ -195,7 +205,9 @@ def _evidence(evidence: Sequence[Evidence]) -> list[str]:
     for e in evidence:
         what = f" ({e.symbol})" if e.symbol else ""
         lines.append(f"[{e.id}] {e.kind} · {e.layer} · {e.path}:{e.start_line}-{e.end_line}{what}")
-        lines.append("    ```")
+        # Longer than any backtick run in the excerpt, so repository text cannot end the block.
+        fence = "`" * max(3, max((len(r) for r in re.findall(r"`+", e.quote)), default=0) + 1)
+        lines.append(f"    {fence}")
         lines += [f"    {line}" for line in e.quote.splitlines()]
-        lines.append("    ```")
+        lines.append(f"    {fence}")
     return lines or ["(no excerpts)"]

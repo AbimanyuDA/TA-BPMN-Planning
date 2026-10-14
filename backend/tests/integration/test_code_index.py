@@ -218,3 +218,38 @@ async def test_deleting_a_project_while_it_indexes_leaves_nothing_behind(
         "MATCH (n) WHERE n:Snapshot OR n:File OR n:Symbol OR n:Chunk RETURN count(n) AS n"
     )
     assert result.records[0]["n"] == 0
+
+
+async def test_table_definitions_find_every_alter_and_keep_the_latest(
+    api: TestClient, tmp_path: Path, graph: Neo4jGraphStore
+) -> None:
+    root = make_repo(tmp_path)
+    migrations = root / "backend" / "migrations"
+    (migrations / "000002_lower.up.sql").write_text(
+        "alter table purchase_requests add column note text;\n"
+    )
+    (migrations / "000003_archive.up.sql").write_text(
+        "CREATE TABLE purchase_requests_archive (id uuid);\n"
+        "ALTER TABLE purchase_requests_archive ADD COLUMN moved_at timestamptz;\n"
+    )
+    for n in range(4, 14):
+        (migrations / f"{n:06d}_step.up.sql").write_text(
+            f"ALTER TABLE purchase_requests ADD COLUMN c{n} int;\n"
+        )
+    (migrations / "000013_step.down.sql").write_text(
+        "ALTER TABLE purchase_requests DROP COLUMN c13;\n"
+    )
+    project = api.post("/api/v1/projects", json={"name": "ERP", "root_path": str(root)}).json()
+    state = index(api, project["id"])
+    store = "backend/internal/purchasing/adapter/postgres/store.go"
+
+    hits = await Neo4jCodeRepository(graph).table_definitions(
+        state["result"]["snapshot_id"],
+        [(store, 14)],  # type: ignore[index]
+    )
+
+    paths = [h.path.rsplit("/", 1)[-1] for h in hits]
+    assert "000001_purchasing.up.sql" in paths  # the CREATE TABLE
+    assert "000013_step.up.sql" in paths and "000012_step.up.sql" in paths  # the latest alters
+    assert "000003_archive.up.sql" not in paths and "000013_step.down.sql" not in paths
+    assert "000004_step.up.sql" not in paths  # older alters beyond the per-table cap

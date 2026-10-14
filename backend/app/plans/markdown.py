@@ -1,5 +1,6 @@
 """The plan as Markdown, rendered from the JSON alone, so the same plan always reads the same."""
 
+import re
 from typing import Any
 
 from app.plans.models import LAYER_ORDER, Plan, Step
@@ -100,14 +101,14 @@ def render(plan: Plan, process_name: str) -> str:
         "",
         f"## {t['summary']}",
         "",
-        plan.summary,
+        _text(plan.summary),
         "",
         f"## {t['changes']}",
         "",
     ]
     for change in plan.changes:
         flag = f" ({t['human']})" if change.needs_human else ""
-        out.append(f"- `{change.id}`: {change.summary}{flag}")
+        out.append(f"- {_code(change.id)}: {_line(change.summary)}{flag}")
     out += ["", f"## {t['steps']}", ""]
     for layer in LAYER_ORDER:
         steps = [s for s in plan.steps if s.layer == layer]
@@ -120,7 +121,8 @@ def render(plan: Plan, process_name: str) -> str:
         status = t["coverage_status"][item.status]
         detail = ", ".join(item.step_ids) or item.reason or ""
         out.append(
-            f"- `{item.change_id}` {item.item_id}: {status}" + (f" ({detail})" if detail else "")
+            f"- {_code(item.change_id)} {_code(item.item_id)}: {status}"
+            + (f" ({_line(detail)})" if detail else "")
         )
     for key, values in (
         ("assumptions", plan.assumptions),
@@ -136,7 +138,7 @@ def render(plan: Plan, process_name: str) -> str:
             out.append(f"- **{finding.severity}**{involved}: {finding.message}")
     if plan.validation.dropped:
         out += ["", f"## {t['dropped']}", ""]
-        out += [f"- {d.what}: {d.reason} (`{d.detail}`)" for d in plan.validation.dropped]
+        out += [f"- {d.what}: {d.reason} ({_code(d.detail)})" for d in plan.validation.dropped]
     run = plan.run
     out += [
         "",
@@ -151,9 +153,11 @@ def render(plan: Plan, process_name: str) -> str:
 
 
 def _step(step: Step, t: dict[str, Any]) -> list[str]:
-    target = f"`{step.target.path}`" + (f" · `{step.target.symbol}`" if step.target.symbol else "")
+    target = _code(step.target.path) + (
+        f" · {_code(step.target.symbol)}" if step.target.symbol else ""
+    )
     out = [
-        f"#### {step.id}. {step.title}",
+        f"#### {step.id}. {_line(step.title)}",
         "",
         f"**{step.action}** {target} · {t['trust'][step.trust]} · {step.confidence:.0%}",
         "",
@@ -162,12 +166,45 @@ def _step(step: Step, t: dict[str, Any]) -> list[str]:
         out += [f"{t['depends']}: {', '.join(step.depends_on)}", ""]
     out += [step.description, "", f"**{t['why']}:** {step.rationale}", ""]
     if step.code_sketch:
-        fence = "````" if "```" in step.code_sketch.content else "```"
-        out += [f"{fence}{step.code_sketch.language}", step.code_sketch.content.rstrip(), fence, ""]
+        content = step.code_sketch.content.rstrip()
+        fence = _fence(content)
+        language = re.sub(r"[^A-Za-z0-9_+-]", "", step.code_sketch.language)[:20]
+        out += [f"{fence}{language}", content, fence, ""]
     if step.acceptance_criteria:
         out += [f"**{t['criteria']}:**", "", *[f"- {c}" for c in step.acceptance_criteria], ""]
     if step.evidence:
         out += [f"**{t['evidence']}:**", ""]
-        out += [f"- `{e.path}:{e.start_line}-{e.end_line}` ({e.kind})" for e in step.evidence]
+        out += [
+            f"- {_code(f'{e.path}:{e.start_line}-{e.end_line}')} ({e.kind})" for e in step.evidence
+        ]
         out.append("")
     return out
+
+
+# Model text goes into the Markdown as text: a heading, a fence or a list it contains must not
+# change the document's structure (the export may feed a later code generation step).
+
+
+def _line(text: str) -> str:
+    """One line, with characters that would start Markdown structure at its beginning escaped."""
+    one = " ".join(text.split())
+    return re.sub(r"^([#>|*+-]|\d+\.)", r"\\\1", one)
+
+
+def _text(text: str) -> str:
+    """A paragraph: every line escaped like `_line`, blank lines kept."""
+    return "\n".join(_line(line) if line.strip() else "" for line in text.splitlines())
+
+
+def _code(text: str) -> str:
+    """Inline code that no backtick in the text can close early."""
+    one = " ".join(text.split())
+    longest = max((len(run) for run in re.findall(r"`+", one)), default=0)
+    ticks = "`" * (longest + 1)
+    pad = " " if one.startswith("`") or one.endswith("`") else ""
+    return f"{ticks}{pad}{one}{pad}{ticks}"
+
+
+def _fence(content: str) -> str:
+    longest = max((len(run) for run in re.findall(r"`{3,}", content)), default=2)
+    return "`" * max(3, longest + 1)

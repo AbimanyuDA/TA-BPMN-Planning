@@ -13,10 +13,20 @@ from dataclasses import dataclass
 from app.plans.models import Evidence, Finding, Step
 
 _CHECK_IN = re.compile(r"CHECK\s*\(\s*(\w+)\s+IN\s*\(([^)]{0,2000})\)", re.IGNORECASE)
+# PostgreSQL's own spelling of the same rule: CHECK ((status = ANY (ARRAY['A'::text, ...])))
+_CHECK_ANY = re.compile(
+    r"CHECK\s*\(+\s*(\w+)\s*=\s*ANY\s*\(\s*ARRAY\s*\[([^\]]{0,2000})\]", re.IGNORECASE
+)
+_ENUM = re.compile(
+    r"CREATE\s+TYPE\s+(?:\w+\.)?(\w+)\s+AS\s+ENUM\s*\(([^)]{0,2000})\)", re.IGNORECASE
+)
 _TABLE = re.compile(
-    r"(?:CREATE|ALTER)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(\w+)", re.IGNORECASE
+    r"(?:CREATE|ALTER)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:ONLY\s+)?(?:\w+\.)?(\w+)",
+    re.IGNORECASE,
 )
 _QUOTED = re.compile(r"'([^']*)'")
+# Sketches in these layers write data; elsewhere a status string is a label or a filter.
+WRITING_LAYERS = frozenset({"db", "state", "usecase", "api"})
 
 
 @dataclass(frozen=True)
@@ -28,19 +38,38 @@ class Allowed:
 
 
 def allowed_values(evidence: Iterable[Evidence]) -> list[Allowed]:
+    """Allowed values per (table, column), read in migration order so a later definition
+    replaces an earlier one."""
+    ordered = sorted(evidence, key=lambda e: (e.path, e.start_line))
     found: dict[tuple[str | None, str], Allowed] = {}
-    for e in evidence:
-        for match in _CHECK_IN.finditer(e.quote):
-            tables = _TABLE.findall(e.quote[: match.start()])
-            line = e.start_line + e.quote.count("\n", 0, match.start())
-            key = (tables[-1] if tables else None, match.group(1).lower())
-            found[key] = Allowed(
-                table=key[0],
-                column=key[1],
-                values=frozenset(_QUOTED.findall(match.group(2))),
-                where=f"{e.path}:{line}",
+    enums: dict[str, tuple[frozenset[str], str]] = {}
+    for e in ordered:
+        for match in _ENUM.finditer(e.quote):
+            enums[match.group(1).lower()] = (
+                frozenset(_QUOTED.findall(match.group(2))),
+                _where(e, match),
             )
+        for pattern in (_CHECK_IN, _CHECK_ANY):
+            for match in pattern.finditer(e.quote):
+                tables = _TABLE.findall(e.quote[: match.start()])
+                key = (tables[-1].lower() if tables else None, match.group(1).lower())
+                values = frozenset(_QUOTED.findall(match.group(2)))
+                found[key] = Allowed(key[0], key[1], values, _where(e, match))
+    for e in ordered:
+        for name, (values, where) in enums.items():
+            for match in re.finditer(rf"\b(\w+)\s+(?:\w+\.)?{re.escape(name)}\b", e.quote, re.I):
+                tables = _TABLE.findall(e.quote[: match.start()])
+                column = match.group(1).lower()
+                if column not in ("type", "as"):
+                    key = (tables[-1].lower() if tables else None, column)
+                    found[key] = Allowed(key[0], column, values, where)
     return list(found.values())
+
+
+def _where(evidence: Evidence, match: re.Match[str]) -> str:
+    return (
+        f"{evidence.path}:{evidence.start_line + evidence.quote.count(chr(10), 0, match.start())}"
+    )
 
 
 def unknown_values(steps: Sequence[Step], allowed: Sequence[Allowed]) -> list[Finding]:
@@ -49,7 +78,10 @@ def unknown_values(steps: Sequence[Step], allowed: Sequence[Allowed]) -> list[Fi
     migrations = " ".join(
         s.code_sketch.content
         for s in steps
-        if s.layer == "db" and s.target.path.endswith(".sql") and s.code_sketch
+        if s.layer == "db"
+        and s.target.path.endswith(".sql")
+        and not s.target.path.endswith(".down.sql")
+        and s.code_sketch
     )
     findings: list[Finding] = []
     reported: set[tuple[str, str]] = set()
@@ -60,7 +92,11 @@ def unknown_values(steps: Sequence[Step], allowed: Sequence[Allowed]) -> list[Fi
             re.IGNORECASE,
         )
         for step in steps:
-            if not step.code_sketch or step.target.path.endswith(".sql"):
+            if (
+                not step.code_sketch
+                or step.target.path.endswith(".sql")
+                or step.layer not in WRITING_LAYERS
+            ):
                 continue
             for value in assignment.findall(step.code_sketch.content):
                 if value in permitted or f"'{value}'" in migrations or (column, value) in reported:

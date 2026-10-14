@@ -51,6 +51,7 @@ class ChatModelLLM:
                 logger.warning("%s call failed: %s", self._model_id, type(exc).__name__)
                 raise LLMFailed(
                     f"{self._model_id} did not answer: {self._clean(str(exc))}",
+                    usage=usage,
                     details={"model": self._model_id},
                 ) from None
             raw = output.get("raw")
@@ -69,6 +70,7 @@ class ChatModelLLM:
             ]
         raise LLMFailed(
             f"{self._model_id} gave no valid answer in {self._max_attempts} attempts: {problem}",
+            usage=usage,
             details={"model": self._model_id},
         )
 

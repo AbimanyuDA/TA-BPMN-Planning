@@ -1,3 +1,5 @@
+import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -11,7 +13,7 @@ from app.agents.planner.answers import (
     ReviewAnswer,
     ReviewFinding,
 )
-from app.agents.planner.graph import Models, PlannerAgent, PlanningInputs
+from app.agents.planner.graph import MAX_CONCURRENT_CALLS, Models, PlannerAgent, PlanningInputs
 from app.llm.base import LLMFailed
 from app.plans.context import TaskRef
 from app.plans.evidence import ChangeContext, EvidenceBook
@@ -197,3 +199,66 @@ async def test_a_value_the_database_refuses_sends_the_data_layer_back() -> None:
 
     assert script.planned.count("db, state") == 2
     assert result.contract_findings and "BUDGET_CHECKED" in result.contract_findings[0].message
+
+
+class SlowLLM(ScriptedLLM):
+    """Takes a moment to answer, so concurrent calls overlap as they do against a real API."""
+
+    async def structured(self, schema: Any, messages: Any) -> Any:
+        await asyncio.sleep(0.01)
+        return await super().structured(schema, messages)
+
+
+def many_changes(count: int, budget: int) -> PlanningInputs:
+    base = inputs(budget)
+    changes = tuple(replace(INSERT, id=f"INSERT_TASK:X{i}") for i in range(count))
+    contexts = {c.id: replace(base.contexts[INSERT.id], change=c) for c in changes}
+    return replace(base, changes=changes, contexts=contexts)
+
+
+async def test_the_budget_holds_when_calls_run_at_the_same_time() -> None:
+    llm = SlowLLM(Script())
+
+    # Each call costs 150 tokens; 12 analysts would cost 1800.
+    result = await PlannerAgent(many_changes(12, 400), Models(llm, llm, llm), lambda *_: None).run()
+
+    assert result.usage.calls <= 3 + MAX_CONCURRENT_CALLS - 1
+    assert any("token budget" in r for r in result.partial_reasons)
+
+
+async def test_a_skipped_second_review_keeps_the_first() -> None:
+    finding = ReviewFinding(severity="high", message="No permission check", layer="api")
+    script = Script(findings=[finding])
+
+    # Analyst, 4 planners and a review cost 900 tokens; the replan passes 1000, so the second
+    # review is skipped.
+    result = await PlannerAgent(inputs(budget=1000), models(script), lambda *_: None).run()
+
+    assert result.review is not None and result.review.summary == "Ringkasan."
+    assert "review: the replanned steps were not reviewed again" in result.partial_reasons
+
+
+def test_cited_evidence_is_shown_first_whatever_the_cap() -> None:
+    plan_inputs = inputs()
+    for n in range(40):
+        plan_inputs.book.add(
+            Evidence(
+                id="",
+                path=f"backend/x{n}.go",
+                start_line=1,
+                end_line=2,
+                quote="x",
+                kind="exemplar",
+                layer="api",
+            )
+        )
+    agent = PlannerAgent(plan_inputs, models(Script()), lambda *_: None)
+    analysis = AnalystAnswer(
+        items=[
+            ImpactItem(layer="api", action="MODIFY", path=API_FILE, reason="r", evidence=["E41"])
+        ]
+    )
+
+    shown = agent._evidence_for(("api", "usecase"), {INSERT.id: analysis})
+
+    assert shown[0].id == "E41" and len(shown) == 30

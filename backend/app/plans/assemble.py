@@ -6,8 +6,10 @@ already uses; evidence is only ever an excerpt handed to the model. Everything r
 `Validation.dropped`, so hallucinations can be counted rather than silently fixed.
 """
 
+import math
+import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
 from app.agents.planner.answers import AnalystAnswer, DraftStep
@@ -15,6 +17,7 @@ from app.diff.changes import Change, ChecklistItem
 from app.plans.evidence import EvidenceBook, Inventory
 from app.plans.models import (
     LAYER_ORDER,
+    Action,
     ChecklistCoverage,
     CodeSketch,
     CoverageStatus,
@@ -48,67 +51,34 @@ def assemble(
     """`aliases` maps the short ids shown to models (C1) to change ids; `analyses` is keyed by
     change id."""
     out = Assembly()
+    by_id = {change.id: change for change in changes}
     order = {change.id: index for index, change in enumerate(changes)}
-    accepted: list[tuple[DraftStep, list[str], StepTarget, str, list[Evidence]]] = []
-    seen: set[tuple[str, str, str, str | None, str]] = set()
+    accepted: dict[tuple[str, str, str, str | None, str], _Accepted] = {}
 
     for draft in drafts:
-        change_ids = [
-            aliases[a.strip().upper()] for a in draft.change_ids if a.strip().upper() in aliases
-        ]
-        if not change_ids:
-            out.dropped.append(
-                Dropped(what="step", reason="names no known change", detail=draft.title)
-            )
+        change_ids = _change_ids(draft, aliases, out)
+        if not change_ids or not _text_ok(draft, out):
             continue
         checked = _check_target(draft, inventory, out)
         if checked is None:
             continue
         target, action = checked
-        evidence = []
-        for evidence_id in draft.evidence:
-            found = book.get(evidence_id)
-            if found is None:
-                out.dropped.append(
-                    Dropped(what="evidence", reason="id was never given", detail=evidence_id)
-                )
-            else:
-                evidence.append(found)
+        evidence = _evidence(draft, book, out)
+        items = _claimed_items(draft, [by_id[c] for c in change_ids], out)
         key = (draft.layer, action, target.path, target.symbol, draft.title.strip().lower())
-        if key in seen:
+        if key in accepted:
+            # The same step proposed for another change serves both.
+            accepted[key] = accepted[key].merged(change_ids, evidence, items)
             continue
-        seen.add(key)
-        accepted.append((draft, change_ids, target, action, evidence))
+        accepted[key] = _Accepted(draft, change_ids, target, action, evidence, items)
 
-    accepted.sort(
-        key=lambda item: (LAYER_ORDER.index(item[0].layer), min(order[c] for c in item[1]))
+    ordered = sorted(
+        accepted.values(),
+        key=lambda a: (LAYER_ORDER.index(a.draft.layer), min(order[c] for c in a.change_ids)),
     )
-    for index, (draft, change_ids, target, action, evidence) in enumerate(accepted, start=1):
-        out.steps.append(
-            Step(
-                id=f"S{index}",
-                change_ids=tuple(change_ids),
-                layer=draft.layer,
-                action=action,
-                target=target,
-                title=_clip(draft.title, 200),
-                description=_clip(draft.description, MAX_TEXT),
-                rationale=_clip(draft.rationale, MAX_TEXT),
-                evidence=tuple(evidence),
-                code_sketch=CodeSketch(
-                    language=draft.code_language.strip().lower() or "text",
-                    content=draft.code_sketch[:MAX_SKETCH],
-                )
-                if draft.code_sketch.strip()
-                else None,
-                depends_on=(),
-                acceptance_criteria=tuple(_clip(c, 500) for c in draft.acceptance_criteria[:10]),
-                confidence=round(min(max(draft.confidence, 0.0), 1.0), 2),
-                trust=_trust(evidence),
-                checklist_items=tuple(dict.fromkeys(i.strip() for i in draft.checklist_items)),
-            )
-        )
-    out.steps = _with_dependencies(out.steps)
+    out.steps = _with_dependencies(
+        [a.step(f"S{index}") for index, a in enumerate(ordered, start=1)]
+    )
     out.coverage = _coverage(changes, analyses, out.steps)
     for change in changes:
         if not any(change.id in s.change_ids for s in out.steps) and not any(
@@ -118,17 +88,120 @@ def assemble(
     return out
 
 
+@dataclass(frozen=True)
+class _Accepted:
+    draft: DraftStep
+    change_ids: list[str]
+    target: StepTarget
+    action: Action
+    evidence: list[Evidence]
+    items: list[str]
+
+    def merged(
+        self, change_ids: list[str], evidence: list[Evidence], items: list[str]
+    ) -> "_Accepted":
+        return replace(
+            self,
+            change_ids=list(dict.fromkeys([*self.change_ids, *change_ids])),
+            evidence=list({e.id: e for e in [*self.evidence, *evidence]}.values()),
+            items=list(dict.fromkeys([*self.items, *items])),
+        )
+
+    def step(self, step_id: str) -> Step:
+        draft = self.draft
+        sketch = draft.code_sketch.strip("\n")
+        confidence = draft.confidence if math.isfinite(draft.confidence) else 0.0
+        return Step(
+            id=step_id,
+            change_ids=tuple(self.change_ids),
+            layer=draft.layer,
+            action=self.action,
+            target=self.target,
+            title=_clip(_one_line(draft.title), 200),
+            description=_clip(draft.description, MAX_TEXT),
+            rationale=_clip(draft.rationale, MAX_TEXT),
+            evidence=tuple(self.evidence),
+            code_sketch=CodeSketch(
+                language=_language(draft.code_language), content=sketch[:MAX_SKETCH]
+            )
+            if sketch.strip()
+            else None,
+            depends_on=(),
+            acceptance_criteria=tuple(
+                _clip(_one_line(c), 500) for c in draft.acceptance_criteria[:10] if c.strip()
+            ),
+            confidence=round(min(max(confidence, 0.0), 1.0), 2),
+            trust=_trust(self.evidence, self.target.path),
+            checklist_items=tuple(self.items),
+        )
+
+
+def _change_ids(draft: DraftStep, aliases: Mapping[str, str], out: Assembly) -> list[str]:
+    known = []
+    for alias in draft.change_ids:
+        change_id = aliases.get(alias.strip().upper())
+        if change_id is None:
+            out.dropped.append(Dropped(what="item", reason="names no known change", detail=alias))
+        else:
+            known.append(change_id)
+    if not known:
+        out.dropped.append(Dropped(what="step", reason="names no known change", detail=draft.title))
+    return list(dict.fromkeys(known))
+
+
+def _text_ok(draft: DraftStep, out: Assembly) -> bool:
+    if draft.title.strip() and draft.description.strip():
+        return True
+    out.dropped.append(
+        Dropped(what="step", reason="has no title or description", detail=draft.path)
+    )
+    return False
+
+
+def _evidence(draft: DraftStep, book: EvidenceBook, out: Assembly) -> list[Evidence]:
+    found = []
+    for evidence_id in draft.evidence:
+        evidence = book.get(evidence_id)
+        if evidence is None:
+            out.dropped.append(
+                Dropped(what="evidence", reason="id was never given", detail=evidence_id)
+            )
+        else:
+            found.append(evidence)
+    return list({e.id: e for e in found}.values())
+
+
+def _claimed_items(draft: DraftStep, changes: Sequence[Change], out: Assembly) -> list[str]:
+    """Checklist items a step may claim: items of its own changes, in its own layer."""
+    allowed = {
+        item.id for change in changes for item in change.checklist if item.layer == draft.layer
+    }
+    kept = []
+    for item_id in dict.fromkeys(i.strip() for i in draft.checklist_items if i.strip()):
+        if item_id in allowed:
+            kept.append(item_id)
+        else:
+            out.dropped.append(
+                Dropped(
+                    what="item",
+                    reason=f"a {draft.layer} step cannot address this checklist item",
+                    detail=item_id,
+                )
+            )
+    return kept
+
+
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f`*?\"<>|]")
+
+
 def _check_target(
     draft: DraftStep, inventory: Inventory, out: Assembly
-) -> tuple[StepTarget, str] | None:
-    raw = draft.path.strip().replace("\\", "/")
-    path = raw.removeprefix("./").lstrip("/")
-    if not path or ".." in PurePosixPath(raw).parts:
-        out.dropped.append(
-            Dropped(what="step", reason="path outside the project", detail=draft.path)
-        )
+) -> tuple[StepTarget, Action] | None:
+    path = _normalised(draft.path)
+    if path is None:
+        out.dropped.append(Dropped(what="step", reason="not a usable path", detail=draft.path))
         return None
-    action = draft.action
+    action: Action = draft.action
     if action in ("MODIFY", "DELETE") and not inventory.has_file(path):
         out.dropped.append(
             Dropped(what="step", reason=f"{action} of a file the index does not have", detail=path)
@@ -137,12 +210,12 @@ def _check_target(
     if action == "CREATE" and inventory.has_file(path):
         out.notes.append(f"{path} already exists, so the step to create it modifies it instead.")
         action = "MODIFY"
-    if action == "CREATE" and not _fits_structure(path, inventory):
-        out.dropped.append(
-            Dropped(what="step", reason="new file outside the project's folders", detail=path)
-        )
-        return None
-    symbol = (draft.symbol or "").strip() or None
+    if action == "CREATE":
+        problem = _create_problem(path, draft.layer, inventory)
+        if problem:
+            out.dropped.append(Dropped(what="step", reason=problem, detail=path))
+            return None
+    symbol = _one_line(draft.symbol or "") or None
     if symbol and action != "CREATE" and not inventory.has_symbol(path, symbol):
         out.dropped.append(
             Dropped(
@@ -153,16 +226,38 @@ def _check_target(
     return StepTarget(path=path, symbol=symbol), action
 
 
-def _fits_structure(path: str, inventory: Inventory) -> bool:
-    """A new file goes in a folder the project uses, or one level below such a folder."""
-    folder = PurePosixPath(path).parent
-    return inventory.folder_used(str(folder)) or (
-        folder.parent != folder and inventory.folder_used(str(folder.parent))
-    )
+def _normalised(raw: str) -> str | None:
+    """One spelling per file: forward slashes, no `.` or empty segments, relative to the root.
+    None for anything that escapes the project or could not be a plain file name."""
+    text = raw.strip().replace("\\", "/")
+    if not text or _UNSAFE.search(text) or text.endswith("/"):
+        return None
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
 
 
-def _trust(evidence: Sequence[Evidence]) -> Trust:
-    kinds = {e.kind for e in evidence}
+def _create_problem(path: str, layer: str, inventory: Inventory) -> str | None:
+    """Why a new file cannot go where the model put it, if it cannot."""
+    pure = PurePosixPath(path)
+    folder = str(pure.parent)
+    if inventory.has_file(folder) or any(inventory.has_file(str(p)) for p in pure.parents):
+        return "new file inside a path that is a file"
+    if pure.suffix.lower() not in inventory.layer_extensions(layer):
+        return f"new file of a type the {layer} layer does not use"
+    folders = inventory.layer_folders(layer)
+    # In a folder of this layer, or one new level below one.
+    if folder in folders or (
+        pure.parent.parent != pure.parent and str(pure.parent.parent) in folders
+    ):
+        return None
+    return f"new file outside the folders the {layer} layer uses"
+
+
+def _trust(evidence: Sequence[Evidence], target: str) -> Trust:
+    """Trust comes from evidence about the file the step changes, not from anything cited."""
+    kinds = {e.kind for e in evidence if e.path == target}
     if "baseline" in kinds:
         return "confirmed_baseline"
     if "suggested" in kinds:
@@ -201,7 +296,11 @@ def _coverage(
         mine = [s for s in steps if change.id in s.change_ids]
         for item in change.checklist:
             by_item = [s.id for s in mine if item.id in s.checklist_items]
-            by_layer = [s.id for s in mine if s.layer == item.layer and not s.checklist_items]
+            # A step that names no item counts for its layer only when the layer has one item.
+            alone = sum(i.layer == item.layer for i in change.checklist) == 1
+            by_layer = [
+                s.id for s in mine if s.layer == item.layer and not s.checklist_items and alone
+            ]
             step_ids = tuple(by_item or by_layer)
             if step_ids:
                 coverage.append(_item(change, item, "addressed", step_ids))
@@ -242,6 +341,16 @@ def _item(
         step_ids=step_ids,
         reason=reason,
     )
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _language(raw: str) -> str:
+    """A fence info string: one short word, nothing that could break the Markdown."""
+    word = re.sub(r"[^a-z0-9_+-]", "", raw.strip().lower())[:20]
+    return word or "text"
 
 
 def _clip(text: str, limit: int) -> str:

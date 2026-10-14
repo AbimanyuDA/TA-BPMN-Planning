@@ -17,6 +17,7 @@ from app.plans.context import TaskRef
 from app.plans.models import Evidence
 
 MAX_QUOTE_LINES = 40
+_RANK = {"baseline": 0, "suggested": 1, "graph": 2, "search": 3, "exemplar": 4}
 MAX_LINK_EVIDENCE = 12
 EXEMPLARS_PER_ITEM = 2
 
@@ -61,6 +62,14 @@ class Inventory:
         )
         return names[-limit:]
 
+    def layer_folders(self, layer: str) -> set[str]:
+        """Every folder that holds a file of this layer."""
+        return {str(PurePosixPath(p).parent) for p, lay in self.files.items() if lay == layer}
+
+    def layer_extensions(self, layer: str) -> set[str]:
+        """File types this layer is written in, such as .go and .sql for db."""
+        return {PurePosixPath(p).suffix.lower() for p, lay in self.files.items() if lay == layer}
+
     def folder_used(self, folder: str) -> bool:
         return any(str(PurePosixPath(p).parent) == folder for p in self.files)
 
@@ -75,7 +84,13 @@ class EvidenceBook:
     def add(self, evidence: Evidence) -> Evidence:
         place = (evidence.path, evidence.start_line)
         if place in self._by_place:
-            return self.items[self._by_place[place]]
+            known = self.items[self._by_place[place]]
+            if _RANK[evidence.kind] < _RANK[known.kind]:
+                # The same excerpt reached again through a stronger route (a confirmed link
+                # where an exemplar was) keeps its id but takes the stronger kind.
+                known = known.model_copy(update={"kind": evidence.kind})
+                self.items[known.id] = known
+            return known
         numbered = evidence.model_copy(update={"id": f"E{len(self.items) + 1}"})
         self.items[numbered.id] = numbered
         self._by_place[place] = numbered.id

@@ -1,6 +1,6 @@
 import { Download } from "lucide-react";
-import { useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
@@ -33,7 +33,8 @@ export function PlanPage() {
     const missing = plan.error instanceof ApiError && plan.error.status === 404;
     return <Alert tone={missing ? "warning" : "error"} title={t.common.loadFailed}>{errorMessage(plan.error)}</Alert>;
   }
-  return <PlanView plan={plan.data} />;
+  // Keyed by id so state such as an export error does not carry over to another version.
+  return <PlanView key={plan.data.id} plan={plan.data} />;
 }
 
 function PlanView({ plan }: { plan: Plan }) {
@@ -42,12 +43,19 @@ function PlanView({ plan }: { plan: Plan }) {
   const versions = usePlans(plan.process_id);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const tab: Tab = TABS.includes(params.get("tab") as Tab) ? (params.get("tab") as Tab) : "overview";
   const [exportError, setExportError] = useState<string | null>(null);
   const done = plan.checklist_coverage.filter((c) => c.status === "addressed").length;
   const na = plan.checklist_coverage.filter((c) => c.status === "not_applicable").length;
   const missing = plan.checklist_coverage.length - done - na;
   const processName = process.data?.name ?? "…";
+
+  // Links to a step land on the Steps tab; scroll once its card is there.
+  useEffect(() => {
+    if (tab !== "steps" || !location.hash) return;
+    document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: "start" });
+  }, [tab, location.hash]);
 
   async function exportMarkdown() {
     setExportError(null);
@@ -80,7 +88,7 @@ function PlanView({ plan }: { plan: Plan }) {
               <Select
                 aria-label={t.plans.version}
                 value={plan.id}
-                onChange={(event) => navigate(`/plans/${event.target.value}`)}
+                onChange={(event) => navigate(`/plans/${event.target.value}${location.search}`)}
                 className="w-56"
               >
                 {versions.data?.items.map((v) => (

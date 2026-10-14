@@ -82,10 +82,17 @@ class _State(TypedDict, total=False):
 
 
 class PlannerAgent:
-    def __init__(self, inputs: PlanningInputs, models: Models, progress: Progress) -> None:
+    def __init__(
+        self,
+        inputs: PlanningInputs,
+        models: Models,
+        progress: Progress,
+        check_cancelled: Callable[[], None] = lambda: None,
+    ) -> None:
         self._in = inputs
         self._models = models
         self._progress = progress
+        self._check_cancelled = check_cancelled
         self._aliases = {f"C{i}": c.id for i, c in enumerate(inputs.changes, start=1)}
         self._by_alias = {a: c for a, c in zip(self._aliases, inputs.changes, strict=True)}
         self._folders: dict[str, list[str]] = {
@@ -167,6 +174,9 @@ class PlannerAgent:
                 folders=self._folders,
                 evidence=evidence,
                 feedback=feedback.get(group, []),
+                previous=[s for s in state["assembly"].steps if s.layer in group]
+                if feedback and "assembly" in state
+                else [],
             )
             return group, await self._call(
                 f"plan {'+'.join(group)}", self._models.planner, PlannerAnswer, messages
@@ -246,6 +256,11 @@ class PlannerAgent:
                         layer=reported.layer,
                     )
                 )
+        prior = state.get("review")
+        if review is None and prior is not None:
+            # Keep the first review rather than none; the replanned steps went unreviewed.
+            self.partial.append("review: the replanned steps were not reviewed again")
+            review = prior
         return {"review": review, "feedback": feedback, "contract": contract}
 
     def _after_review(self, state: _State) -> Literal["plan", "__end__"]:
@@ -265,11 +280,11 @@ class PlannerAgent:
             if item.layer in group
             for e in item.evidence
         }
-        chosen: dict[str, Evidence] = {}
-        for evidence in self._in.book.items.values():
-            if evidence.id in cited or evidence.layer in group:
-                chosen[evidence.id] = evidence
-        return list(chosen.values())[:MAX_EVIDENCE_PER_GROUP]
+        items = self._in.book.items.values()
+        # What the analyst cited comes first, so the cap never hides it from the planner.
+        first = [e for e in items if e.id in cited]
+        then = [e for e in items if e.id not in cited and e.layer in group]
+        return [*first, *then][:MAX_EVIDENCE_PER_GROUP]
 
     def _spent(self) -> bool:
         return self.usage.input_tokens + self.usage.output_tokens >= self._in.token_budget
@@ -277,14 +292,18 @@ class PlannerAgent:
     async def _call[T: BaseModel](
         self, node: str, llm: LLM, schema: type[T], messages: Sequence[Message]
     ) -> T | None:
-        if self._spent():
-            self.partial.append(f"{node}: skipped, the token budget was used up")
-            return None
         async with self._limit:
+            # Checked after waiting for a slot: calls queued behind others see what those spent.
+            # The budget can still be passed by the calls already running (at most a few).
+            self._check_cancelled()
+            if self._spent():
+                self.partial.append(f"{node}: skipped, the token budget was used up")
+                return None
             started = time.monotonic()
             try:
                 reply = await llm.structured(schema, messages)
             except LLMFailed as exc:
+                self.usage = self.usage + exc.usage
                 self.partial.append(f"{node}: {exc.message}")
                 self.trace.append(
                     TraceEntry(

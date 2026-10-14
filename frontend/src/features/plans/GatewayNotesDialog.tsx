@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
 import { Field } from "@/components/ui/Field";
@@ -8,12 +9,13 @@ import { t } from "@/messages/en";
 interface GatewayNotesDialogProps {
   blockers: PlanBlocker[];
   pending: boolean;
+  error: string | null;
   onSubmit: (notes: Record<string, string>) => void;
   onClose: () => void;
 }
 
 /** Asks how unclear gateways should behave; the notes go to the planner as constraints. */
-export function GatewayNotesDialog({ blockers, pending, onSubmit, onClose }: GatewayNotesDialogProps) {
+export function GatewayNotesDialog({ blockers, pending, error, onSubmit, onClose }: GatewayNotesDialogProps) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const complete = blockers.every((b) => notes[b.id]?.trim());
   const formId = "gateway-notes";
@@ -61,6 +63,7 @@ export function GatewayNotesDialog({ blockers, pending, onSubmit, onClose }: Gat
           </Field>
         ))}
       </form>
+      {error && <Alert tone="error" title={error} className="mt-4" />}
     </Dialog>
   );
 }

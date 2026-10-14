@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Link } from "react-router";
 import { Tag, type TagTone } from "@/components/ui/Tag";
 import type { CoverageStatus, Plan, Severity } from "@/lib/api/types";
 import { t } from "@/messages/en";
@@ -37,17 +38,15 @@ export function PlanOverview({ plan }: { plan: Plan }) {
           <p className="text-small text-ink-2">{t.plans.noFindings}</p>
         ) : (
           <ul className="flex flex-col gap-3">
-            {findings.map((finding) => (
-              <li key={finding.message} className="flex items-start gap-3 text-small">
+            {findings.map((finding, index) => (
+              <li key={`${index}-${finding.severity}`} className="flex items-start gap-3 text-small">
                 <Tag tone={SEVERITY_TONE[finding.severity]} className="shrink-0">
                   {t.plans.severity[finding.severity]}
                 </Tag>
                 <p className="text-ink">
                   {finding.message}
                   {finding.step_ids.map((id) => (
-                    <a key={id} href={`?tab=steps#step-${id}`} className="ml-1.5 font-mono text-link hover:underline">
-                      {id}
-                    </a>
+                    <StepLink key={id} id={id} className="ml-1.5" />
                   ))}
                 </p>
               </li>
@@ -60,6 +59,7 @@ export function PlanOverview({ plan }: { plan: Plan }) {
         <table className="w-full text-left text-small">
           <thead>
             <tr className="border-b border-line text-label text-ink-2">
+              {plan.changes.length > 1 && <th className="py-2 pr-4 font-semibold">{t.plans.coverageColumns.change}</th>}
               <th className="py-2 pr-4 font-semibold">{t.plans.coverageColumns.item}</th>
               <th className="py-2 pr-4 font-semibold">{t.plans.coverageColumns.status}</th>
               <th className="py-2 font-semibold">{t.plans.coverageColumns.how}</th>
@@ -68,6 +68,9 @@ export function PlanOverview({ plan }: { plan: Plan }) {
           <tbody>
             {plan.checklist_coverage.map((item) => (
               <tr key={`${item.change_id}-${item.item_id}`} className="border-b border-line align-top last:border-b-0">
+                {plan.changes.length > 1 && (
+                  <td className="py-2 pr-4 font-mono text-label text-ink-3">{item.change_id}</td>
+                )}
                 <td className="py-2 pr-4">
                   <span className="font-mono text-ink-3">{item.item_id}</span>
                   <p className="text-ink">{item.text}</p>
@@ -79,11 +82,7 @@ export function PlanOverview({ plan }: { plan: Plan }) {
                 </td>
                 <td className="py-2 text-ink-2">
                   {item.step_ids.length > 0
-                    ? item.step_ids.map((id) => (
-                        <a key={id} href={`?tab=steps#step-${id}`} className="mr-2 font-mono text-link hover:underline">
-                          {id}
-                        </a>
-                      ))
+                    ? item.step_ids.map((id) => <StepLink key={id} id={id} className="mr-2" />)
                     : item.reason}
                 </td>
               </tr>
@@ -111,8 +110,8 @@ export function PlanOverview({ plan }: { plan: Plan }) {
         <Section title={t.plans.dropped}>
           <p className="mb-2 text-small text-ink-3">{t.plans.droppedBody}</p>
           <ul className="flex flex-col gap-1.5 text-small">
-            {plan.validation.dropped.map((d) => (
-              <li key={`${d.what}-${d.detail}`}>
+            {plan.validation.dropped.map((d, index) => (
+              <li key={`${index}-${d.what}`}>
                 <span className="text-ink">{d.reason}</span>{" "}
                 <span className="break-all font-mono text-ink-3">{d.detail}</span>
               </li>
@@ -142,10 +141,22 @@ function Section({ title, className, children }: { title: string; className?: st
 function List({ items }: { items: string[] }) {
   return (
     <ul className="flex list-disc flex-col gap-1.5 pl-5 text-small text-ink">
-      {items.map((item) => (
-        <li key={item}>{item}</li>
+      {items.map((item, index) => (
+        <li key={index}>{item}</li>
       ))}
     </ul>
+  );
+}
+
+/** A link to a step on the Steps tab, within the page (no reload, keeps the loaded plan). */
+function StepLink({ id, className }: { id: string; className?: string }) {
+  return (
+    <Link
+      to={{ search: "?tab=steps", hash: `#step-${id}` }}
+      className={`rounded-control font-mono text-link hover:underline ${className ?? ""}`}
+    >
+      {id}
+    </Link>
   );
 }
 

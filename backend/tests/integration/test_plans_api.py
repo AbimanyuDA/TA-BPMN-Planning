@@ -161,3 +161,40 @@ async def test_deleting_a_process_deletes_its_plans(
 
     result = await graph.read("MATCH (p:Plan) RETURN count(p) AS n")
     assert result.records[0]["n"] == 0
+
+
+def test_an_undecided_pair_blocks_planning_until_it_is_decided(
+    api: TestClient, tmp_path: Path
+) -> None:
+    process_id = set_up(api, tmp_path, draft=False)
+    redrawn = (
+        P2P.read_text()
+        .replace('"PUR-PR-002"', '"Activity_1x2y3z"')
+        .replace(">PUR-PR-002<", ">Activity_1x2y3z<")
+        .replace('name="Submit purchase request"', 'name="Send the request for approval"')
+    )
+    api.put(f"/api/v1/processes/{process_id}/draft", json={"xml": redrawn}).raise_for_status()
+
+    blocked = api.post(f"/api/v1/processes/{process_id}/plans", json={})
+    decided = api.post(
+        f"/api/v1/processes/{process_id}/plans",
+        json={"confirmed": {"PUR-PR-002": "Activity_1x2y3z"}},
+    )
+
+    assert blocked.status_code == 409
+    error = blocked.json()["error"]
+    assert error["code"] == "PLAN_BLOCKED"
+    assert error["details"]["blockers"][0]["kind"] == "ambiguous_pair"
+    assert decided.status_code == 202, decided.text
+    wait(api, decided.json()["id"])
+
+
+def test_gateway_notes_are_validated(api: TestClient, tmp_path: Path) -> None:
+    process_id = set_up(api, tmp_path)
+
+    response = api.post(
+        f"/api/v1/processes/{process_id}/plans",
+        json={"gateway_notes": {"bad id with spaces": "note"}},
+    )
+
+    assert response.status_code == 422

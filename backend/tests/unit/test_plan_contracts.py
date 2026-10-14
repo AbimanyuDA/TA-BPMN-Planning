@@ -68,3 +68,54 @@ def test_a_migration_step_that_adds_the_value_settles_it() -> None:
 def test_other_columns_and_lowercase_strings_are_ignored() -> None:
     sketch = 'action := "check-budget"\nreason = "Over budget"\nkind: "INVOICE"'
     assert unknown_values([step("S1", "backend/store.go", sketch)], allowed_values([DDL])) == []
+
+
+def test_postgres_any_array_and_enum_types_are_understood() -> None:
+    dumped = Evidence(
+        id="E1",
+        path="db/schema.sql",
+        start_line=1,
+        end_line=4,
+        quote=(
+            "CREATE TYPE order_state AS ENUM ('NEW', 'PAID');\n"
+            "CREATE TABLE orders (state order_state NOT NULL,\n"
+            " status text CHECK ((status = ANY (ARRAY['OPEN'::text, 'CLOSED'::text]))));"
+        ),
+        kind="graph",
+    )
+
+    allowed = {(a.table, a.column): a.values for a in allowed_values([dumped])}
+
+    assert allowed[("orders", "status")] == {"OPEN", "CLOSED"}
+    assert allowed[("orders", "state")] == {"NEW", "PAID"}
+
+
+def test_a_later_migration_replaces_the_allowed_values() -> None:
+    widened = Evidence(
+        id="E9",
+        path="backend/migrations/000010_budget.up.sql",
+        start_line=1,
+        end_line=2,
+        quote=(
+            "ALTER TABLE purchase_requests ADD CONSTRAINT purchase_requests_status_check "
+            "CHECK (status IN ('DRAFT','SUBMITTED','BUDGET_CHECKED','APPROVED'));"
+        ),
+        kind="graph",
+    )
+    store = step("S1", "backend/store.go", 'd.Status = "BUDGET_CHECKED"')
+
+    assert unknown_values([store], allowed_values([widened, DDL])) == []
+
+
+def test_down_migrations_and_screens_do_not_count() -> None:
+    store = step("S1", "backend/store.go", 'd.Status = "BUDGET_CHECKED"')
+    down = step(
+        "S2",
+        "backend/migrations/000010_budget.down.sql",
+        "CHECK (status IN ('DRAFT','SUBMITTED','BUDGET_CHECKED'))",
+    )
+    screen = step("S3", "frontend/panel.tsx", 'filter.status = "ARCHIVED"', layer="ui")
+
+    findings = unknown_values([store, down, screen], allowed_values([DDL]))
+
+    assert [f.step_ids for f in findings] == [("S1",)]

@@ -53,7 +53,7 @@ class MapperAnswer(BaseModel):
 
 def messages(task: TaskContext, candidates: Sequence[Candidate]) -> list[Message]:
     # The index is already redacted; this second pass covers an index built by an older version.
-    text, _ = redact(user_prompt(task, candidates), "text")
+    text, _ = redact(user_prompt(task, candidates), "prompt")
     return [Message("system", SYSTEM), Message("user", text)]
 
 

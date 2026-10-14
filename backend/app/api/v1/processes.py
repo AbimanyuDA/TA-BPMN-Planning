@@ -12,6 +12,7 @@ from app.diff.matcher import MatchSettings
 from app.embedding.base import Embedder
 from app.graphstore.driver import GraphStore
 from app.graphstore.processes import Neo4jProcessRepository
+from app.jobs.runner import JobRunner
 from app.processes.models import (
     BpmnFile,
     DiffRequest,
@@ -81,7 +82,12 @@ async def get_process(process_id: str, service: Service) -> Process:
 
 
 @router.delete("/processes/{process_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_process(process_id: str, service: Service) -> Response:
+async def delete_process(process_id: str, service: Service, request: Request) -> Response:
+    process = await service.get(process_id)
+    # Planning and mapping jobs would otherwise keep calling a paid model for nothing.
+    await cast(JobRunner, request.app.state.jobs).stop_kinds(
+        process.project_id, (f"plan:{process_id}", f"mapping:{process_id}")
+    )
     await service.delete(process_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

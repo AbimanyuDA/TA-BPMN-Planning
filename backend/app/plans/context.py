@@ -134,7 +134,7 @@ def relevant_links(tasks: Sequence[TaskRef], links: Iterable[LinkView]) -> list[
         key=lambda link: (
             link.status != "confirmed",
             _RANK[role[link.activity_id]],
-            -(link.confidence or 1.0),
+            -(1.0 if link.confidence is None else link.confidence),
             link.target.key,
         ),
     )

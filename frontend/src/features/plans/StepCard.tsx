@@ -55,8 +55,8 @@ export function StepCard({ step }: { step: PlanStep }) {
           <div>
             <h4 className="text-label text-ink-2">{t.plans.step.criteria}</h4>
             <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-5 text-small text-ink">
-              {step.acceptance_criteria.map((criterion) => (
-                <li key={criterion}>{criterion}</li>
+              {step.acceptance_criteria.map((criterion, index) => (
+                <li key={index}>{criterion}</li>
               ))}
             </ul>
           </div>

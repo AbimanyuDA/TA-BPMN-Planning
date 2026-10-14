@@ -127,10 +127,11 @@ def test_made_up_files_symbols_and_evidence_are_dropped_and_counted() -> None:
     reasons = sorted((d.what, d.reason) for d in result.dropped)
     assert reasons == [
         ("evidence", "id was never given"),
+        ("item", "names no known change"),
         ("step", "MODIFY of a file the index does not have"),
         ("step", "names no known change"),
-        ("step", "new file outside the project's folders"),
-        ("step", "path outside the project"),
+        ("step", "new file outside the folders the api layer uses"),
+        ("step", "not a usable path"),
         ("symbol", "symbol not found in that file"),
     ]
     kept = {s.title: s for s in result.steps}
@@ -178,3 +179,132 @@ def test_a_change_without_steps_or_reasons_is_noted() -> None:
     result = run([])
 
     assert result.notes == [f"No step and no reason given for change {INSERT.id}."]
+
+
+def test_paths_are_normalised_before_every_check() -> None:
+    result = run(
+        [
+            draft(path="backend//internal/purchasing/adapter/http/./handler.go", symbol=None),
+            draft(
+                action="CREATE",
+                path="./backend/internal/purchasing/adapter/http/handler.go",
+                title="Create it again",
+            ),
+        ]
+    )
+
+    assert [s.target.path for s in result.steps] == [
+        "backend/internal/purchasing/adapter/http/handler.go"
+    ] * 2
+    assert result.steps[1].action == "MODIFY" and not result.dropped
+
+
+def test_unusable_paths_are_refused() -> None:
+    bad = ["a/`b`.go", "a/b.go\nrm", "backend/internal/", "", "a/*.go"]
+
+    result = run([draft(path=p, title=f"bad {i}") for i, p in enumerate(bad)])
+
+    assert not result.steps
+    assert {d.reason for d in result.dropped} == {"not a usable path"}
+
+
+def test_new_files_must_fit_the_layer() -> None:
+    result = run(
+        [
+            draft(
+                layer="db",
+                action="CREATE",
+                path="frontend/features/purchasing/evil.sql",
+                symbol=None,
+                title="SQL in the screens folder",
+            ),
+            draft(
+                layer="db",
+                action="CREATE",
+                path="backend/migrations/000006_budget.up.sh",
+                symbol=None,
+                title="A shell script as a migration",
+            ),
+            draft(
+                layer="db",
+                action="CREATE",
+                path="backend/migrations/000005_operations.up.sql/x.sql",
+                symbol=None,
+                title="Inside a file",
+            ),
+        ]
+    )
+
+    assert not result.steps
+    assert sorted(d.reason for d in result.dropped) == [
+        "new file inside a path that is a file",
+        "new file of a type the db layer does not use",
+        "new file outside the folders the db layer uses",
+    ]
+
+
+def test_a_step_can_only_claim_items_of_its_own_layer_and_changes() -> None:
+    result = run([draft(checklist_items=["api.endpoint", "db.schema", "ui.screen", "x.y"])])
+
+    assert result.steps[0].checklist_items == ("api.endpoint",)
+    coverage = {c.item_id: c.status for c in result.coverage}
+    assert coverage["db.schema"] == coverage["ui.screen"] == "missing"
+    assert len([d for d in result.dropped if d.what == "item"]) == 3
+
+
+def test_the_same_step_for_two_changes_serves_both() -> None:
+    other = Change(
+        id="ACTOR_CHANGED:PUR-PR-003",
+        type="ACTOR_CHANGED",
+        category="actor",
+        summary="Review moved to the Operator",
+        old_key="PUR-PR-003",
+        checklist=(ChecklistItem("api.permission", "api", "Who may call the endpoint"),),
+    )
+    analyses = {INSERT.id: AnalystAnswer(), other.id: AnalystAnswer()}
+
+    result = assemble(
+        [INSERT, other],
+        {"C1": INSERT.id, "C2": other.id},
+        analyses,
+        [
+            draft(change_ids=["C1", "c1"]),
+            draft(change_ids=["C2"], checklist_items=["api.permission"]),
+        ],
+        INVENTORY,
+        book(),
+    )
+
+    (step,) = result.steps
+    assert step.change_ids == (INSERT.id, other.id)
+    assert set(step.checklist_items) == {"api.endpoint", "api.permission"}
+
+
+def test_trust_comes_from_evidence_about_the_target_file() -> None:
+    result = run(
+        [
+            draft(
+                layer="ui",
+                path="frontend/features/purchasing/purchase-request-panel.tsx",
+                symbol=None,
+                evidence=["E1"],  # a confirmed link, but to the handler, not this screen
+                checklist_items=["ui.screen"],
+            )
+        ]
+    )
+
+    assert result.steps[0].trust == "inferred"
+
+
+def test_empty_text_and_odd_numbers_are_handled() -> None:
+    result = run(
+        [
+            draft(title="   "),
+            draft(description="", title="No description"),
+            draft(confidence=float("nan"), title="Odd confidence", code_language="go\n## x"),
+        ]
+    )
+
+    (step,) = result.steps
+    assert step.confidence == 0.0 and step.code_sketch and step.code_sketch.language == "gox"
+    assert sum(d.reason == "has no title or description" for d in result.dropped) == 2

@@ -146,6 +146,17 @@ class JobRunner:
             self.cancel(job_id)
         await self._finish([self._tasks[i] for i in ids if i in self._tasks])
 
+    async def stop_kinds(self, project_id: str, kinds: tuple[str, ...]) -> None:
+        """Cancels the project's running jobs of these kinds and waits for them."""
+        ids = [
+            job_id
+            for job_id, job in self._jobs.items()
+            if job.project_id == project_id and job.kind in kinds and job_id in self._tasks
+        ]
+        for job_id in ids:
+            self.cancel(job_id)
+        await self._finish([self._tasks[i] for i in ids if i in self._tasks])
+
     async def shutdown(self) -> None:
         """Asks every job to stop, then cancels what is still running after a grace period
         (work inside a thread or a long query only notices the flag at its next report)."""

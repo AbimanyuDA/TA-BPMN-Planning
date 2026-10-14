@@ -109,3 +109,21 @@ def test_scan_never_keeps_the_reviewed_leaks(tmp_path: Path) -> None:
     reasons = dict(report.skipped)
     assert reasons["k8s/secret.yaml"] == reasons["config/secrets.json"] == "secret"
     assert reasons["data.csv"] == "not a source or text file"
+
+
+def test_sql_passwords_and_seeded_hashes_are_redacted() -> None:
+    sql = (
+        "CREATE USER app WITH PASSWORD 'abc123xyz';\n"
+        "INSERT INTO users (email, password_hash) VALUES "
+        "('a@b.c', '$2a$10$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ012');\n"
+    )
+
+    clean, count = redact(sql, "sql")
+
+    assert "abc123xyz" not in clean and "$2a$10$abc" not in clean and count == 2
+
+
+def test_prompts_keep_type_annotations() -> None:
+    code = "    token: Token,\n    password: string,\n    secret: SecretStr\n"
+
+    assert redact(code, "prompt") == (code, 0)

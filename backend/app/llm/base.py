@@ -56,3 +56,14 @@ class LLMNotConfigured(ServiceUnavailable):
 
 class LLMFailed(ServiceUnavailable):
     code = "LLM_FAILED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: Usage | None = None,
+        details: dict[str, object] | None = None,
+    ) -> None:
+        super().__init__(message, details=details)
+        # Tokens spent before the failure (an invalid first answer still costs); budgets count them.
+        self.usage = usage or Usage()
