@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
-from app.agents.planner.graph import Models, PlannerAgent, PlanningInputs, PlanningResult
+from app.agents.planner.graph import Models, PlannerAgent, PlanningInputs, PlanningResult, Variant
 from app.agents.planner.prompts import PROMPT_VERSION
 from app.core.errors import Conflict, NotFound
 from app.diff.changes import Change
@@ -50,6 +50,16 @@ class PlanRepository(Protocol):
 
 class MappingReader(Protocol):
     async def view(self, process_id: str) -> MappingView: ...
+
+
+@dataclass(frozen=True)
+class PreparedRun:
+    process: Process
+    changes: tuple[Change, ...]
+    diff: DiffResult
+    request: PlanRequest
+    snapshot_id: str
+    models: Models
 
 
 @dataclass(frozen=True)
@@ -104,7 +114,9 @@ class PlanService:
         self._models = models
         self._clock = clock
 
-    async def start(self, process_id: str, request: PlanRequest) -> Job:
+    async def prepare(self, process_id: str, request: PlanRequest) -> "PreparedRun":
+        """The checks before a run: a saved draft that differs from the baseline, no open
+        decisions, a code index and a model. Raises with a clear code when one is missing."""
         process = await self._processes.get(process_id)
         if process.draft is None:
             raise Conflict(
@@ -129,10 +141,19 @@ class PlanService:
         snapshot = await self._code.current(process.project_id)
         if snapshot is None:
             raise Conflict("Index the project's code before making a plan.", code="INDEX_MISSING")
-        models = self._models()  # raises LLM_NOT_CONFIGURED before the job starts
+        models = self._models()  # raises LLM_NOT_CONFIGURED before any work starts
+        return PreparedRun(process, changes, diff, request, snapshot.id, models)
+
+    async def start(self, process_id: str, request: PlanRequest) -> Job:
+        run = await self.prepare(process_id, request)
 
         async def work(ctx: JobContext) -> dict[str, Any]:
-            plan = await self._run(ctx, process, changes, diff, request, snapshot.id, models)
+            plan = await self.execute(run, ctx.update, ctx.check_cancelled)
+            ctx.update("saving", 0.97, "Saving the plan")
+            plan = plan.model_copy(
+                update={"version": await self._plans.next_version(run.process.id)}
+            )
+            await self._plans.add(plan)
             return {
                 "plan_id": plan.id,
                 "version": plan.version,
@@ -141,7 +162,7 @@ class PlanService:
                 "dropped": len(plan.validation.dropped),
             }
 
-        return self._jobs.start(plan_job_kind(process_id), process.project_id, work)
+        return self._jobs.start(plan_job_kind(process_id), run.process.project_id, work)
 
     def latest_job(self, process: Process) -> Job | None:
         return self._jobs.latest(process.project_id, plan_job_kind(process.id))
@@ -158,22 +179,21 @@ class PlanService:
 
     # --- the run ------------------------------------------------------------------------------
 
-    async def _run(
+    async def execute(
         self,
-        ctx: JobContext,
-        process: Process,
-        changes: tuple[Change, ...],
-        diff: DiffResult,
-        request: PlanRequest,
-        snapshot_id: str,
-        models: Models,
+        run: "PreparedRun",
+        progress: Callable[[str, float, str], None],
+        check_cancelled: Callable[[], None] = lambda: None,
+        variant: Variant = "full",
     ) -> Plan:
+        """Makes the plan; the caller decides whether to store it (experiments do not)."""
+        process, changes, diff, request = run.process, run.changes, run.diff, run.request
         started = time.monotonic()
-        ctx.update("context", 0.01, "Gathering the code each change touches")
+        progress("context", 0.01, "Gathering the code each change touches")
         old = (await self._processes.graph(process.id, "baseline")).activity_graph
         new = (await self._processes.graph(process.id, "draft")).activity_graph
         links = _all_links(await self._mapping.view(process.id))
-        files, symbols = await self._code.inventory(snapshot_id)
+        files, symbols = await self._code.inventory(run.snapshot_id)
         if not files:
             raise Conflict(
                 "The code index was replaced while the plan was being made. Run it again.",
@@ -185,9 +205,9 @@ class PlanService:
         for change in changes:
             tasks = affected_tasks(change, old, new, diff.matching)
             contexts[change.id] = await gather(
-                change, tasks, relevant_links(tasks, links), self._reader, snapshot_id, book
+                change, tasks, relevant_links(tasks, links), self._reader, run.snapshot_id, book
             )
-        ctx.check_cancelled()
+        check_cancelled()
 
         inputs = PlanningInputs(
             process=process.name,
@@ -198,13 +218,12 @@ class PlanService:
             inventory=inventory,
             book=book,
             token_budget=self._settings.token_budget,
+            variant=variant,
         )
-        result = await PlannerAgent(inputs, models, ctx.update, ctx.check_cancelled).run()
-        ctx.update("saving", 0.97, "Saving the plan")
-        version = await self._plans.next_version(process.id)
-        plan = self._plan(process, version, changes, request, snapshot_id, models, result, started)
-        await self._plans.add(plan)
-        return plan
+        result = await PlannerAgent(inputs, run.models, progress, check_cancelled).run()
+        return self._plan(
+            process, 0, changes, request, run.snapshot_id, run.models, result, started
+        )
 
     def _plan(
         self,

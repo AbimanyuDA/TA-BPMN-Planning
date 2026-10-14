@@ -262,3 +262,26 @@ def test_cited_evidence_is_shown_first_whatever_the_cap() -> None:
     shown = agent._evidence_for(("api", "usecase"), {INSERT.id: analysis})
 
     assert shown[0].id == "E41" and len(shown) == 30
+
+
+async def test_single_shot_is_one_call_for_every_layer() -> None:
+    script = Script()
+
+    result = await PlannerAgent(
+        replace(inputs(), variant="single-shot"), models(script), lambda *_: None
+    ).run()
+
+    assert script.planned == ["db, state, usecase, api, ui, style, test"]
+    assert result.usage.calls == 1 and script.reviews == 0
+    assert [s.layer for s in result.assembly.steps] == ["db", "api", "ui"]
+
+
+async def test_no_review_skips_only_the_model_review() -> None:
+    script = Script()
+
+    result = await PlannerAgent(
+        replace(inputs(), variant="no-review"), models(script), lambda *_: None
+    ).run()
+
+    assert script.reviews == 0 and result.review is None
+    assert sorted(script.planned) == ["api, usecase", "db, state", "test", "ui, style"]

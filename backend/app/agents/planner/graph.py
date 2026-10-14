@@ -25,7 +25,7 @@ from app.llm.base import LLM, LLMFailed, Message, Usage
 from app.plans.assemble import Assembly, assemble
 from app.plans.contracts import allowed_values, unknown_values
 from app.plans.evidence import ChangeContext, EvidenceBook, Inventory
-from app.plans.models import Evidence, Finding, PlanLayer, TraceEntry
+from app.plans.models import LAYER_ORDER, Evidence, Finding, PlanLayer, TraceEntry
 
 GROUPS: tuple[tuple[PlanLayer, ...], ...] = (
     ("db", "state"),
@@ -37,6 +37,9 @@ MAX_CONCURRENT_CALLS = 3
 MAX_EVIDENCE_PER_GROUP = 30
 
 Progress = Callable[[str, float, str], None]
+# For experiment E3: "no-review" leaves out the model's review (the deterministic checks stay);
+# "single-shot" is retrieval plus one call for every layer, the plain RAG baseline.
+Variant = Literal["full", "no-review", "single-shot"]
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,7 @@ class PlanningInputs:
     inventory: Inventory
     book: EvidenceBook
     token_budget: int
+    variant: Variant = "full"
 
 
 @dataclass(frozen=True)
@@ -106,15 +110,22 @@ class PlannerAgent:
         self.partial: list[str] = []
 
         graph = StateGraph(_State)
-        graph.add_node("analyse", self._analyse)
         graph.add_node("plan", self._plan)
         graph.add_node("assemble", self._assemble)
-        graph.add_node("review", self._review)
-        graph.add_edge(START, "analyse")
-        graph.add_edge("analyse", "plan")
-        graph.add_edge("plan", "assemble")
-        graph.add_edge("assemble", "review")
-        graph.add_conditional_edges("review", self._after_review, ["plan", END])
+        if inputs.variant == "single-shot":
+            self._groups: tuple[tuple[PlanLayer, ...], ...] = (LAYER_ORDER,)
+            graph.add_edge(START, "plan")
+            graph.add_edge("plan", "assemble")
+            graph.add_edge("assemble", END)
+        else:
+            self._groups = GROUPS
+            graph.add_node("analyse", self._analyse)
+            graph.add_node("review", self._review)
+            graph.add_edge(START, "analyse")
+            graph.add_edge("analyse", "plan")
+            graph.add_edge("plan", "assemble")
+            graph.add_edge("assemble", "review")
+            graph.add_conditional_edges("review", self._after_review, ["plan", END])
         self._graph = graph.compile()
 
     async def run(self) -> PlanningResult:
@@ -157,7 +168,7 @@ class PlannerAgent:
 
     async def _plan(self, state: _State) -> _State:
         feedback = state.get("feedback", {})
-        groups = [g for g in GROUPS if not feedback or g in feedback]
+        groups = [g for g in self._groups if not feedback or g in feedback]
         self._progress("planning", 0.35 if not feedback else 0.75, "Writing steps per layer")
         analyses = state.get("analyses", {})
 
@@ -198,7 +209,7 @@ class PlannerAgent:
             "Checking steps against the index",
         )
         started = time.monotonic()
-        drafts = [step for group in GROUPS for step in state.get("drafts", {}).get(group, [])]
+        drafts = [step for group in self._groups for step in state.get("drafts", {}).get(group, [])]
         result = assemble(
             self._in.changes,
             self._aliases,
@@ -234,7 +245,11 @@ class PlannerAgent:
             steps=assembly.steps,
             missing=missing,
         )
-        review = await self._call("review", self._models.reviewer, ReviewAnswer, messages)
+        review = (
+            None
+            if self._in.variant == "no-review"
+            else await self._call("review", self._models.reviewer, ReviewAnswer, messages)
+        )
         # Checked without a model: values the code writes that the database would refuse.
         contract = unknown_values(assembly.steps, allowed_values(self._in.book.items.values()))
         contract += _missing_items(assembly)

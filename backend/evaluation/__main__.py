@@ -7,6 +7,7 @@ uv run python -m evaluation e3 ...
 
 import argparse
 import asyncio
+from pathlib import Path
 
 from app.core.config import REPO_ROOT, get_settings
 from app.diff.matcher import MatchSettings
@@ -14,7 +15,7 @@ from app.diff.similarity import EmbeddingScorer, ExactScorer, JaroWinklerScorer,
 from app.embedding.fastembed_embedder import FastEmbedEmbedder
 from app.graphstore.driver import Neo4jGraphStore
 from app.llm.registry import LLMRegistry
-from evaluation import e1, e2
+from evaluation import e1, e2, e3, wiring
 from evaluation.report import markdown_table, save
 
 
@@ -84,6 +85,61 @@ async def run_e2(project_id: str, process_id: str, with_model: bool) -> None:
     print(f"\nWritten to {path}")
 
 
+E3_TRUTH = REPO_ROOT / "eval" / "ground_truth" / "e3-scenarios.json"
+
+
+async def run_e3(process_id: str, variants: list[str], repeats: int) -> None:
+    settings = get_settings()
+    graph = Neo4jGraphStore.from_settings(settings)
+    try:
+        result = await e3.run(
+            wiring.build(settings, graph),
+            process_id,
+            e3.load_truth(E3_TRUTH),
+            [v for v in e3.VARIANTS if v in variants],
+            repeats,
+        )
+    finally:
+        await graph.close()
+    if not result["runs"]:
+        print(f"No scenario in {E3_TRUTH} has expected files yet; record them with e3-truth.")
+        return
+
+    def cell(s: dict[str, float | None]) -> str:
+        return "-" if s["mean"] is None else f"{s['mean']:.3f} ± {s['sd']:.3f}"
+
+    table = markdown_table(
+        [
+            "Variant",
+            "Runs",
+            "File P",
+            "File R",
+            "File F1",
+            "Hallucination",
+            "Missing items",
+            "Tokens",
+            "Seconds",
+        ],
+        [
+            [
+                r["variant"],
+                r["runs"],
+                cell(r["file_precision"]),
+                cell(r["file_recall"]),
+                cell(r["file_f1"]),
+                cell(r["hallucination_rate"]),
+                cell(r["missing_items"]),
+                cell(r["tokens"]),
+                cell(r["seconds"]),
+            ]
+            for r in result["summary"]
+        ],
+    )
+    path = save("e3", result, table)
+    print(table)
+    print(f"\nWritten to {path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m evaluation")
     sub = parser.add_subparsers(dest="experiment", required=True)
@@ -94,8 +150,22 @@ def main() -> None:
     e2_args.add_argument(
         "--with-model", action="store_true", help="also run the full agent (calls the model)"
     )
+    e3_args = sub.add_parser("e3", help="plan quality against real implementations")
+    e3_args.add_argument("--process", required=True, help="process id of Simple-ERP's P2P")
+    e3_args.add_argument("--variants", nargs="+", default=list(e3.VARIANTS), choices=e3.VARIANTS)
+    e3_args.add_argument("--repeats", type=int, default=3)
+    truth_args = sub.add_parser("e3-truth", help="record a scenario's files from a git branch")
+    truth_args.add_argument("--scenario", required=True)
+    truth_args.add_argument("--repo", required=True, type=Path)
+    truth_args.add_argument("--branch", required=True)
+    truth_args.add_argument("--base", default="main")
     args = parser.parse_args()
-    if args.experiment == "e1":
+    if args.experiment == "e3":
+        asyncio.run(run_e3(args.process, args.variants, args.repeats))
+    elif args.experiment == "e3-truth":
+        files = e3.record_truth(E3_TRUTH, args.scenario, args.repo, args.branch, args.base)
+        print(f"{args.scenario}: {len(files)} files recorded in {E3_TRUTH}")
+    elif args.experiment == "e1":
         run_e1()
     elif args.experiment == "e2":
         asyncio.run(run_e2(args.project, args.process, args.with_model))
