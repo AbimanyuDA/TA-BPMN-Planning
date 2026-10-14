@@ -20,6 +20,10 @@ function resolveUrl(path: string): string {
   return new URL(`${API_BASE_URL}${path}`, window.location.origin).toString();
 }
 
+function networkError(): ApiError {
+  return new ApiError(0, "NETWORK", "The backend is not reachable. Check that it is running on port 8100.");
+}
+
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { json, headers, ...init } = options;
   const finalHeaders = new Headers(headers);
@@ -33,11 +37,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       body: json === undefined ? undefined : JSON.stringify(json),
     });
   } catch {
-    throw new ApiError(
-      0,
-      "NETWORK",
-      "The backend is not reachable. Check that it is running on port 8100.",
-    );
+    throw networkError();
   }
 
   if (response.status === 204) return undefined as T;
@@ -49,6 +49,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     const { code, message, details } = body.error;
     throw new ApiError(response.status, code, message, details);
   }
+  // The backend always sends the envelope, so an empty 5xx comes from the Vite proxy
+  // failing to reach it.
+  if (body === null && response.status >= 500) throw networkError();
   throw new ApiError(
     response.status,
     `HTTP_${response.status}`,

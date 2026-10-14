@@ -49,7 +49,7 @@ export function RenameProjectDialog({ project, onClose }: { project: Project; on
               onChange={(event) => setName(event.target.value)}
               maxLength={80}
               required
-              autoFocus
+              data-autofocus
               invalid={Boolean(error)}
               aria-describedby={describedBy}
             />

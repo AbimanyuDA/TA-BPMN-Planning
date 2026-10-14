@@ -64,11 +64,19 @@ describe("request", () => {
   });
 
   it("explains a response that is not the envelope", async () => {
-    server.use(http.get(url("/health"), () => new HttpResponse("Bad gateway", { status: 502 })));
+    server.use(http.get(url("/health"), () => new HttpResponse("<h1>Not found</h1>", { status: 404 })));
 
     const error = await request("/health").catch((e: unknown) => e);
 
-    expect(error).toMatchObject({ status: 502, code: "HTTP_502" });
+    expect(error).toMatchObject({ status: 404, code: "HTTP_404" });
+  });
+
+  it("treats an empty 5xx from the dev proxy as an unreachable backend", async () => {
+    server.use(http.get(url("/health"), () => new HttpResponse(null, { status: 500 })));
+
+    const error = await request("/health").catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ status: 0, code: "NETWORK" });
   });
 
   it("reports an unreachable backend as NETWORK", async () => {

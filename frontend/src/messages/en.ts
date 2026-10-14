@@ -15,6 +15,8 @@ export const t = {
     neo4jDownTitle: "Neo4j is not running",
     neo4jDownBody:
       "Projects can't be loaded or saved until the graph database is up. Run docker compose up -d neo4j in the app folder.",
+    neo4jAuthTitle: "Neo4j rejected the credentials",
+    neo4jAuthBody: "Check NEO4J_USER and NEO4J_PASSWORD in .env, then restart the backend.",
     backendDownTitle: "The backend is not reachable",
     backendDownBody:
       "Start it from the backend folder with uv run uvicorn app.main:create_app --factory --port 8100.",
@@ -76,6 +78,8 @@ export const t = {
     truncated: "Only the first 2,000 folders are shown.",
     select: "Use this folder",
     projectHint: "Looks like a project root",
+    home: "Go to home folder",
+    loadFailedTitle: "This folder can't be opened",
   },
   project: {
     folder: "Folder",

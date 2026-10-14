@@ -72,3 +72,41 @@ test("registering the same folder twice links to the existing project", async ({
   await page.getByRole("link", { name: "Open existing project" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "Attempt 1" })).toBeVisible();
 });
+
+test("closing a dialog returns focus to the button that opened it", async ({ page }) => {
+  await page.goto("/projects/new");
+  await page.getByLabel("Project name").fill("Focus check");
+  await page.getByLabel("Project folder").fill(`${fixturesDir}/focus-repo`);
+  await page.getByRole("button", { name: "Create project" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Focus check" })).toBeVisible();
+
+  const rename = page.getByRole("button", { name: "Rename" });
+  await rename.click();
+  await expect(page.getByLabel("Project name")).toBeFocused();
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).last().click();
+  await expect(rename).toBeFocused();
+
+  await page.getByRole("button", { name: "Delete project" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete project" }).click();
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test("mobile navigation drawer stays out of reach until opened", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+
+  // Closed drawer is inert: the first Tab lands on the menu button, not inside the drawer.
+  const menu = page.getByRole("button", { name: "Open navigation" });
+  await expect(page.locator("aside")).toHaveAttribute("inert", "");
+  await page.keyboard.press("Tab");
+  await expect(menu).toBeFocused();
+
+  await menu.click();
+  const drawer = page.getByRole("dialog", { name: "Main navigation" });
+  await expect(drawer).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close navigation" })).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(menu).toBeFocused();
+});

@@ -54,5 +54,5 @@ export interface DirectoryListing {
 
 export interface Health {
   status: "ok" | "degraded";
-  neo4j: "up" | "down";
+  neo4j: "up" | "down" | "auth_failed";
 }

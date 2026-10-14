@@ -1,4 +1,5 @@
 import { BookOpen, Menu } from "lucide-react";
+import type { RefObject } from "react";
 import { Link } from "react-router";
 import { Icon } from "@/components/ui/Icon";
 import { APP_NAME } from "@/lib/config";
@@ -6,13 +7,15 @@ import { t } from "@/messages/en";
 import { LogoMark } from "./LogoMark";
 
 interface AppHeaderProps {
+  menuButtonRef: RefObject<HTMLButtonElement | null>;
   onOpenMenu: () => void;
 }
 
-export function AppHeader({ onOpenMenu }: AppHeaderProps) {
+export function AppHeader({ menuButtonRef, onOpenMenu }: AppHeaderProps) {
   return (
     <header className="sticky top-0 z-30 flex h-[var(--app-header-height)] items-center gap-3 bg-brand px-4 text-white lg:px-5">
       <button
+        ref={menuButtonRef}
         type="button"
         onClick={onOpenMenu}
         aria-label={t.nav.openMenu}

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listDirectories } from "./fs";
 import { getHealth } from "./health";
 import { createProject, deleteProject, getProject, listProjects, updateProject } from "./projects";
@@ -29,6 +29,8 @@ export function useDirectories(path: string | undefined, enabled: boolean) {
     queryFn: () => listDirectories(path),
     enabled,
     staleTime: 10_000,
+    // Keep showing the folder being left while the next one loads, so the dialog doesn't jump.
+    placeholderData: keepPreviousData,
   });
 }
 

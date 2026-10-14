@@ -8,10 +8,11 @@ import { t } from "@/messages/en";
 
 interface LayerRulesEditorProps {
   rules: LayerRule[];
+  errors?: Record<number, string>;
   onChange: (rules: LayerRule[]) => void;
 }
 
-export function LayerRulesEditor({ rules, onChange }: LayerRulesEditorProps) {
+export function LayerRulesEditor({ rules, errors = {}, onChange }: LayerRulesEditorProps) {
   const update = (index: number, patch: Partial<LayerRule>) =>
     onChange(rules.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)));
   const remove = (index: number) => onChange(rules.filter((_, i) => i !== index));
@@ -31,6 +32,8 @@ export function LayerRulesEditor({ rules, onChange }: LayerRulesEditorProps) {
             <li key={index} className="grid grid-cols-[1fr_auto] gap-2 sm:grid-cols-[1fr_180px_auto]">
               <Input
                 aria-label={`${t.newProject.ruleGlobLabel} ${index + 1}`}
+                invalid={Boolean(errors[index])}
+                aria-describedby={errors[index] ? `rule-${index}-error` : undefined}
                 placeholder={t.newProject.ruleGlobPlaceholder}
                 value={rule.glob}
                 onChange={(event) => update(index, { glob: event.target.value })}
@@ -55,6 +58,11 @@ export function LayerRulesEditor({ rules, onChange }: LayerRulesEditorProps) {
               >
                 <Icon icon={Trash2} size={18} />
               </button>
+              {errors[index] && (
+                <p id={`rule-${index}-error`} className="col-span-full text-small text-error">
+                  {errors[index]}
+                </p>
+              )}
             </li>
           ))}
         </ol>

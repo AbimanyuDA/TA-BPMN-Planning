@@ -36,12 +36,13 @@ export function NewProjectPage() {
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    const layerRules = rules.filter((rule) => rule.glob.trim() !== "");
+    const sentRows = rules.flatMap((rule, row) => (rule.glob.trim() === "" ? [] : [row]));
+    const layerRules = sentRows.map((row) => rules[row] as LayerRule);
     create.mutate(
       { name: name.trim(), root_path: rootPath.trim(), layer_rules: layerRules },
       {
         onSuccess: (project) => navigate(`/projects/${project.id}`),
-        onError: (error) => setErrors(toProjectFormErrors(error)),
+        onError: (error) => setErrors(toProjectFormErrors(error, sentRows)),
       },
     );
   }
@@ -112,7 +113,7 @@ export function NewProjectPage() {
           </Field>
 
           <div className="border-t border-line pt-6">
-            <LayerRulesEditor rules={rules} onChange={setRules} />
+            <LayerRulesEditor rules={rules} errors={errors.rules} onChange={setRules} />
           </div>
 
           <div className="flex flex-col-reverse gap-3 border-t border-line pt-6 sm:flex-row sm:justify-end">

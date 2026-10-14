@@ -16,6 +16,8 @@ Every error response has the same body:
 
 | Status | Code | When |
 |---|---|---|
+| 403 | `HOST_NOT_ALLOWED` | `Host` header is not 127.0.0.1, localhost or ::1 (blocks DNS rebinding) |
+| 403 | `ORIGIN_NOT_ALLOWED` | a write, or any folder listing, sent from an origin not in `CORS_ORIGINS` |
 | 403 | `LOCAL_ONLY` | folder browser called from another machine |
 | 403 | `FOLDER_NOT_READABLE` | folder browser cannot list a folder |
 | 404 | `NOT_FOUND` | unknown route |
@@ -23,7 +25,7 @@ Every error response has the same body:
 | 404 | `FOLDER_NOT_FOUND` | folder browser path does not exist |
 | 409 | `PROJECT_EXISTS` | folder already registered; `details.project_id` names the existing project |
 | 422 | `INVALID_INPUT` | body failed validation; `details.fields` is `[{ field, message }]`, e.g. `body.name` |
-| 422 | `PATH_NOT_ABSOLUTE`, `FOLDER_NOT_FOUND`, `NOT_A_FOLDER`, `FOLDER_NOT_READABLE` | project `root_path` problems |
+| 422 | `PATH_NOT_ABSOLUTE`, `FOLDER_NOT_FOUND`, `NOT_A_FOLDER`, `FOLDER_NOT_READABLE`, `PATH_NOT_USABLE` | project `root_path` problems (`PATH_NOT_USABLE`: the OS refused it, e.g. name too long) |
 | 503 | `NEO4J_UNAVAILABLE`, `NEO4J_AUTH_FAILED` | graph database down or credentials wrong |
 | 500 | `INTERNAL_ERROR` | anything unexpected; details stay in the server log |
 
@@ -34,6 +36,7 @@ Every error response has the same body:
 ```json
 { "status": "ok", "neo4j": "up" }
 { "status": "degraded", "neo4j": "down" }
+{ "status": "degraded", "neo4j": "auth_failed" }
 ```
 
 ## Projects
@@ -56,8 +59,9 @@ Layer = "ui" | "style" | "api" | "usecase" | "db" | "state" | "test" | "docs" | 
 | DELETE | `/projects/{id}` | | `204`; the folder on disk is not touched |
 
 Rules: `name` is 1–80 characters after trimming. `root_path` must be absolute, exist, be a folder and
-be readable; it is stored resolved (symlinks followed) and cannot be changed later. One project per
-folder. A `glob` is relative to the project root and may not contain `..`. Unknown fields are rejected.
+be readable; it is stored normalised and resolved (symlinks followed) and cannot be changed later. One
+project per folder, also when two paths differ only in letter case on a case-insensitive disk. A
+`glob` is relative to the project root and may not contain `..`. Unknown fields are rejected.
 
 ## Folder browser
 

@@ -19,12 +19,12 @@ export class ApiError extends Error {
     this.details = details;
   }
 
-  /** Field-level messages from a 422, keyed by the last path segment ("body.name" -> "name"). */
+  /** Field-level messages from a 422, keyed by path without "body." ("body.layer_rules.0.glob" -> "layer_rules.0.glob"). */
   fieldErrors(): Record<string, string> {
     const fields = this.details.fields;
     if (!Array.isArray(fields)) return {};
     return Object.fromEntries(
-      (fields as FieldError[]).map(({ field, message }) => [field.split(".").at(-1) ?? field, message]),
+      (fields as FieldError[]).map(({ field, message }) => [field.replace(/^body\./, ""), message]),
     );
   }
 }

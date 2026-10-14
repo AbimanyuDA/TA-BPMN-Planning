@@ -13,6 +13,13 @@ export function HealthBanner() {
       </Alert>
     );
   }
+  if (health.data?.neo4j === "auth_failed") {
+    return (
+      <Alert tone="error" title={t.health.neo4jAuthTitle} className="mb-6">
+        {t.health.neo4jAuthBody}
+      </Alert>
+    );
+  }
   if (health.data?.neo4j === "down") {
     return (
       <Alert tone="error" title={t.health.neo4jDownTitle} className="mb-6">
