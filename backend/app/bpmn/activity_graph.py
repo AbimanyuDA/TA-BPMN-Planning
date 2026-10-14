@@ -98,9 +98,9 @@ class _Builder:
         self._warnings: list[str] = []
 
     def build(self) -> ActivityGraph:
-        back_edges = _back_edges(self._process)
+        loops = back_edges(self._process)
         self._cut_mixed_gateways()
-        self._separate_adjacent_gateways(back_edges)
+        self._separate_adjacent_gateways(loops)
         relations = (
             self._direct_relations() + self._gateway_relations() + self._boundary_relations()
         )
@@ -138,7 +138,7 @@ class _Builder:
                 for e in self._edges
             ] + [Flow(f"{tau}:in", join_id, tau), Flow(f"{tau}:out", tau, split_id)]
 
-    def _separate_adjacent_gateways(self, back_edges: set[str]) -> None:
+    def _separate_adjacent_gateways(self, loops: set[str]) -> None:
         separated: list[Flow] = []
         for edge in self._edges:
             source, target = self._gateways.get(edge.source), self._gateways.get(edge.target)
@@ -147,7 +147,7 @@ class _Builder:
                 continue
             tau = f"tau:{source.bpmn_id}>{target.bpmn_id}"
             self._activities[tau] = _invisible(
-                tau, self._invisible_kind(edge, source, target, back_edges)
+                tau, self._invisible_kind(edge, source, target, loops)
             )
             separated += [
                 Flow(edge.id, edge.source, tau, edge.name, edge.condition),
@@ -156,9 +156,9 @@ class _Builder:
         self._edges = separated
 
     def _invisible_kind(
-        self, edge: Flow, source: _Gateway, target: _Gateway, back_edges: set[str]
+        self, edge: Flow, source: _Gateway, target: _Gateway, loops: set[str]
     ) -> InvisibleKind:
-        if edge.id in back_edges:
+        if edge.id in loops:
             return "redo"
         is_split = len(self._outs(source.id)) > 1
         is_join = len(self._ins(target.id)) > 1
@@ -250,7 +250,7 @@ def _resource(edge: Flow, source: str) -> Flow:
     return Flow(edge.id, source, edge.target, edge.name, edge.condition)
 
 
-def _back_edges(process: BpmnProcess) -> set[str]:
+def back_edges(process: BpmnProcess) -> set[str]:
     """Flows that close a cycle, found by depth-first search from the start events.
 
     Visiting order follows document order, so the result is deterministic.
