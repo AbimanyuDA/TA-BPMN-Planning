@@ -5,7 +5,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "re
 import type BaseViewer from "bpmn-js/lib/BaseViewer";
 import { cn } from "@/lib/cn";
 
-export type MarkerKind = "added" | "changed" | "review";
+export type MarkerKind = "added" | "changed" | "review" | "mapped" | "partial" | "unmapped" | "selected";
 
 export interface BpmnCanvasHandle {
   focus: (elementId: string) => void;
@@ -19,6 +19,8 @@ interface BpmnCanvasProps {
   /** Called after a successful import with bpmn-js's own export, the reference for "unchanged". */
   onReady?: (xml: string) => void;
   onError?: (message: string | null) => void;
+  /** View mode: called with the BPMN id of a clicked shape. */
+  onElementClick?: (elementId: string) => void;
   label: string;
   className?: string;
 }
@@ -67,6 +69,10 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
   added: "cp-added",
   changed: "cp-changed",
   review: "cp-review",
+  mapped: "cp-mapped",
+  partial: "cp-partial",
+  unmapped: "cp-unmapped",
+  selected: "cp-selected",
 };
 
 /**
@@ -74,7 +80,7 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
  * out through `onChange` with the exported XML.
  */
 export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function BpmnCanvas(
-  { xml, mode, markers = {}, onChange, onReady, onError, label, className },
+  { xml, mode, markers = {}, onChange, onReady, onError, onElementClick, label, className },
   ref,
 ) {
   const container = useRef<HTMLDivElement>(null);
@@ -84,10 +90,12 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
   const onChangeRef = useRef(onChange);
   const onErrorRef = useRef(onError);
   const onReadyRef = useRef(onReady);
+  const onClickRef = useRef(onElementClick);
   useEffect(() => {
     onChangeRef.current = onChange;
     onErrorRef.current = onError;
     onReadyRef.current = onReady;
+    onClickRef.current = onElementClick;
   });
 
   useEffect(() => {
@@ -116,6 +124,10 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
         if (!cancelled) onErrorRef.current?.(error instanceof Error ? error.message : String(error));
         return;
       }
+      viewer.on("element.click", (event: { element?: { id?: string } }) => {
+        const id = event.element?.id;
+        if (id) onClickRef.current?.(id);
+      });
       if (mode === "edit") {
         viewer.on("commandStack.changed", async () => {
           try {

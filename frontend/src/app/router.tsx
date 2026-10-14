@@ -17,6 +17,10 @@ export const router = createBrowserRouter([
         path: "processes/:processId",
         lazy: async () => ({ Component: (await import("@/features/processes/ProcessPage")).ProcessPage }),
       },
+      {
+        path: "processes/:processId/mapping",
+        lazy: async () => ({ Component: (await import("@/features/mapping/MappingPage")).MappingPage }),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

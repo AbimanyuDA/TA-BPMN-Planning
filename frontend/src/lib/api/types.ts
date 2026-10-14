@@ -233,3 +233,133 @@ export interface SearchResponse {
   hits: SearchHit[];
   warnings: string[];
 }
+
+// --- baseline mapping -----------------------------------------------------------------------
+
+/** The layers mapped per task, in display order. */
+export const MAPPED_LAYERS = ["ui", "style", "api", "usecase", "db", "state", "test"] as const;
+export type MappedLayer = (typeof MAPPED_LAYERS)[number];
+
+export type TargetKind = "symbol" | "route" | "table" | "file";
+export type LinkStatus = "suggested" | "confirmed" | "rejected";
+export type LinkSource = "manual" | "agent" | "trace" | "import";
+export type LayerState = "confirmed" | "not_applicable" | "suggested" | "missing";
+
+export interface Target {
+  kind: TargetKind;
+  ref: string;
+}
+
+export interface CodeLocation {
+  path: string;
+  start_line: number;
+  end_line: number;
+  symbol: string | null;
+  layer: string | null;
+}
+
+export interface TraceLink {
+  id: string;
+  activity_id: string;
+  layer: MappedLayer;
+  target: Target;
+  status: LinkStatus;
+  source: LinkSource;
+  confidence: number | null;
+  reason: string;
+  location: CodeLocation | null;
+  stale: boolean;
+  updated_at: string;
+}
+
+export interface Exemption {
+  status: "suggested" | "confirmed";
+  source: LinkSource;
+  reason: string;
+  updated_at: string;
+}
+
+export interface LayerMapping {
+  layer: MappedLayer;
+  state: LayerState;
+  links: TraceLink[];
+  exemption: Exemption | null;
+}
+
+export interface MappedActivity {
+  id: string;
+  name: string;
+  type: string;
+  lane: string | null;
+  layers: LayerMapping[];
+  decided: number;
+}
+
+export interface MappingSummary {
+  activities: number;
+  decided: number;
+  total: number;
+  suggested: number;
+  stale: number;
+}
+
+export interface Mapping {
+  process_id: string;
+  snapshot_id: string | null;
+  indexed_at: string | null;
+  activities: MappedActivity[];
+  orphans: TraceLink[];
+  summary: MappingSummary;
+  job: Job | null;
+  model: string | null;
+}
+
+export interface LinkCreate {
+  activity_id: string;
+  layer: MappedLayer;
+  target: Target;
+  reason?: string;
+}
+
+export interface LinkUpdate {
+  status?: LinkStatus;
+  target?: Target;
+  reason?: string;
+}
+
+export interface TargetOption {
+  target: Target;
+  layer: string;
+  location: CodeLocation;
+}
+
+export interface ImportResult {
+  links: number;
+  exemptions: number;
+  skipped_activities: string[];
+}
+
+export interface MapperResult {
+  tasks: number;
+  mapped: number;
+  suggested_links: number;
+  suggested_exemptions: number;
+  invalid_picks: number;
+  checked_by_model: boolean;
+  model: string | null;
+  usage: { calls: number; input_tokens: number; output_tokens: number };
+  failures: { activity_id: string; error: string }[];
+}
+
+export interface LlmRole {
+  role: "fast" | "planner" | "reviewer";
+  setting: string;
+  model: string;
+  provider: string;
+  ready: boolean;
+  problem: string | null;
+}
+
+export interface LlmCheck {
+  roles: { role: string; model: string; ok: boolean; message: string }[];
+}

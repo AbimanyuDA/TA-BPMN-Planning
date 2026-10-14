@@ -18,7 +18,8 @@ export default defineConfig({
   projects: [{ name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome" } }],
   webServer: [
     {
-      command: `uv run uvicorn app.main:create_app --factory --host 127.0.0.1 --port ${BACKEND_PORT}`,
+      // The real app with a scripted language model, see backend/tests/e2e_app.py.
+      command: `uv run uvicorn tests.e2e_app:create --factory --host 127.0.0.1 --port ${BACKEND_PORT}`,
       cwd: "../backend",
       url: `http://127.0.0.1:${BACKEND_PORT}/api/v1/health`,
       env: {

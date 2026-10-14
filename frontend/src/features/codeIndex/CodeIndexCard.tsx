@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { Status } from "@/components/ui/Status";
 import { Tag } from "@/components/ui/Tag";
+import { useJobProgress } from "@/hooks/useJobProgress";
 import { errorMessage } from "@/lib/api/errors";
 import { queryKeys, useCancelJob, useIndexStatus, useStartIndex } from "@/lib/api/queries";
 import type { Job, Snapshot } from "@/lib/api/types";
@@ -12,7 +13,6 @@ import { formatDateTime } from "@/lib/format";
 import { isRunning } from "@/lib/jobs/jobState";
 import { t } from "@/messages/en";
 import { LayerBars } from "./LayerBars";
-import { useJobProgress } from "./useJobProgress";
 
 const LINK_ORDER = ["routes", "requests", "tables", "table_uses", "style_uses", "trace_mentions", "calls"];
 

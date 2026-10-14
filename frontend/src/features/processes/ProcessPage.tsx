@@ -1,4 +1,4 @@
-import { RotateCcw, Save } from "lucide-react";
+import { ListChecks, RotateCcw, Save } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -116,6 +116,9 @@ function Workspace({ process }: { process: Process }) {
         title={process.name}
         actions={
           <>
+            <Button variant="secondary" icon={ListChecks} to={`/processes/${process.id}/mapping`}>
+              {t.mapping.open}
+            </Button>
             {(process.draft || dirty) && (
               <Button variant="secondary" icon={RotateCcw} onClick={() => setConfirmDiscard(true)}>
                 {t.workspace.discardDraft}

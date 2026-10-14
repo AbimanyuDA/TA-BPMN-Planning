@@ -18,8 +18,8 @@ code for evidence and write the plan. The full design is in [docs/design.md](doc
 | M1 | Projects, folder browser, app shell, Neo4j | done |
 | M2 | BPMN → activity graph, diff, impact rules, editor with live diff | done |
 | M3 | Code indexing, cross-layer links, hybrid search | done |
-| M4 | LLM providers, mapping agent, baseline mapping UI | next |
-| M5 | Planning agents and plan view | |
+| M4 | LLM providers, mapping agent, baseline mapping UI | done |
+| M5 | Planning agents and plan view | next |
 | M6 | Plan revision chat, evaluation harness | |
 
 ## Requirements
@@ -45,6 +45,12 @@ time takes about two and a half minutes on a laptop CPU; re-indexing reuses unch
 Code parsers (tree-sitter grammars) are also fetched on first use. To have them all in place
 before going offline, run `uv run python -m app.indexing.grammars` in `backend/` once. An index
 run that cannot get a parser says so and indexes those files as plain text.
+
+The Agent Mapper uses Google Gemini by default. Put your key in `.env` as `GOOGLE_API_KEY` and
+restart the backend; without a key, everything except the model check still works, and
+suggestions only include code that cites a task's BPMN id. Models are set per role
+(`MODEL_FAST`, `MODEL_PLANNER`, `MODEL_REVIEWER`) as `provider:model`; Anthropic, OpenAI and
+Ollama work too once their LangChain package is installed.
 
 Both servers listen on 127.0.0.1 only. The backend can list folders on this machine, so it must not be
 reachable from the network.

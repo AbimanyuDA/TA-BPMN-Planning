@@ -168,6 +168,8 @@ IndexStats = {
   by_layer: { [layer]: number }, by_language: { [language]: number }, by_parse_mode: { AST, TEXT },
   skipped: { [reason]: number },   // e.g. secret, gitignored, binary, too large
   truncated: boolean,
+  redacted_secrets: number,        // credential values replaced before anything was stored
+  warnings: string[],              // e.g. truncation, files that fell back to plain text
   links: { routes, requests, tables, table_uses, style_uses, trace_mentions, imports, calls }
 }
 SearchHit = {
@@ -187,4 +189,65 @@ SearchHit = {
 | GET | `/jobs/{id}/events` | `text/event-stream`, one `data: Job` per change until the job ends |
 | POST | `/jobs/{id}/cancel` | `202`; the job stops at its next progress report |
 
-Deleting a project also deletes its index.
+An index run fails, keeping the previous snapshot, with `ROOT_MISSING` when the folder is gone and
+`NOTHING_TO_INDEX` when it yields no files. Deleting a project stops its jobs and deletes its index.
+
+## Baseline mapping
+
+Links between the baseline's tasks and the code that implements them, per layer (`ui`, `style`,
+`api`, `usecase`, `db`, `state`, `test`). A link names its target by a reference that survives
+re-indexing; it is resolved against the current snapshot on every read.
+
+```ts
+Target = { kind: "symbol", ref: "path/to/file.go::Name" }
+       | { kind: "route", ref: "POST /orders/{}/submit" }   // normalised like the index does
+       | { kind: "table", ref: "orders" } | { kind: "file", ref: "path/to/file" }
+TraceLink = {
+  id, activity_id, layer, target: Target,
+  status: "suggested" | "confirmed" | "rejected",
+  source: "manual" | "agent" | "trace" | "import",
+  confidence: number | null, reason: string,
+  location: { path, start_line, end_line, symbol, layer } | null,
+  stale: boolean,                  // indexed, but the target is no longer there
+  updated_at
+}
+Exemption = { status: "suggested" | "confirmed", source, reason, updated_at }   // "not applicable"
+Mapping = {
+  process_id, snapshot_id | null, indexed_at | null,
+  activities: [{ id, name, type, lane, decided, layers: [{ layer, state, links: TraceLink[], exemption }] }],
+  orphans: TraceLink[],            // links to tasks the baseline no longer has
+  summary: { activities, decided, total, suggested, stale },
+  job: Job | null,                 // the latest suggestion job
+  model: string | null             // the model that checks suggestions, null when none is set up
+}
+```
+
+`state` per layer is `confirmed` (a confirmed link), `not_applicable` (a confirmed exemption),
+`suggested` (only suggestions) or `missing`.
+
+| Method | Path | Success |
+|---|---|---|
+| GET | `/processes/{id}/mapping` | `200 Mapping` |
+| POST | `/processes/{id}/mapping/links` | `201 TraceLink` (confirmed, manual); `404 ACTIVITY_NOT_FOUND`, `422 TARGET_NOT_FOUND`, `409 INDEX_MISSING` |
+| PATCH | `/processes/{id}/mapping/links/{link_id}` | `200 TraceLink`; body `{ status?, target?, reason? }`; a new target makes the link manual; `409 LINK_EXISTS` |
+| DELETE | `/processes/{id}/mapping/links/{link_id}` | `204` |
+| POST | `/processes/{id}/mapping/not-applicable` | `201`; body `{ activity_id, layer, reason }` |
+| DELETE | `/processes/{id}/mapping/not-applicable/{activity_id}/{layer}` | `204`; `404 EXEMPTION_NOT_FOUND` |
+| POST | `/processes/{id}/mapping/suggest` | `202 Job` (kind `mapping:{process_id}`); body `{ activity_ids: string[] \| null }` |
+| GET | `/processes/{id}/mapping/export` | `200` the mapping file (`format: "bpmn-change-planner/mapping"`, `version: 1`) |
+| POST | `/processes/{id}/mapping/import` | `200 { links, exemptions, skipped_activities }`; `422 LAYER_NOT_MAPPED` |
+| GET | `/projects/{id}/targets?q=&layer=&limit=` | `200 { items: [{ target, layer, location }] }` from the current index |
+
+A suggestion job never touches a confirmed, rejected or hand-made link, and a rejected suggestion
+does not come back. Its result is
+`{ tasks, mapped, suggested_links, suggested_exemptions, candidates, invalid_picks, checked_by_model, model, prompt, usage: { calls, input_tokens, output_tokens }, failures }`.
+
+## Language models
+
+Models are configured per role in `.env` as `provider:model` (`MODEL_FAST`, `MODEL_PLANNER`,
+`MODEL_REVIEWER`); keys are read from `.env` only and never returned.
+
+| Method | Path | Success |
+|---|---|---|
+| GET | `/llm/status` | `200 { roles: [{ role, setting, model, provider, ready, problem }] }` |
+| POST | `/llm/check` | `200 { roles: [{ role, model, ok, message }] }`, one tiny call per distinct model |
