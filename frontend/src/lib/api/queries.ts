@@ -1,7 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listDirectories } from "./fs";
 import { getHealth } from "./health";
-import { fingerprint } from "@/lib/hash";
 import {
   addProcess,
   deleteProcess,
@@ -141,16 +140,13 @@ export function useDeleteProcess(projectId: string) {
   });
 }
 
-/** Diff of `body.to_xml` against the baseline. Keyed by content, so an unchanged diagram is not re-sent. */
-export function useDiff(processId: string, body: DiffRequest | null) {
+/**
+ * Diff of `body.to_xml` against the baseline. Keyed by `xmlKey` (a fingerprint the caller
+ * computes once per XML), so an unchanged diagram is not re-sent.
+ */
+export function useDiff(processId: string, body: DiffRequest | null, xmlKey: string | null) {
   return useQuery({
-    queryKey: [
-      "diff",
-      processId,
-      body ? fingerprint(body.to_xml) : null,
-      body?.confirmed ?? {},
-      body?.rejected ?? [],
-    ],
+    queryKey: ["diff", processId, xmlKey, body?.confirmed ?? {}, body?.rejected ?? []],
     queryFn: ({ signal }) => diffProcess(processId, body as DiffRequest, signal),
     enabled: body !== null,
     staleTime: Infinity,

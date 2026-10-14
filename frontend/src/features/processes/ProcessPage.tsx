@@ -1,10 +1,11 @@
 import { RotateCcw, Save } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
+import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { Status } from "@/components/ui/Status";
 import { ApiError, errorMessage } from "@/lib/api/errors";
 import { getProcessXml } from "@/lib/api/processes";
@@ -51,24 +52,27 @@ function Workspace({ process }: { process: Process }) {
   const startVersion = process.draft ? "draft" : "baseline";
   const start = useProcessXml(process.id, startVersion);
   const [tab, setTab] = useState<Tab>("edit");
-  const baseline = useProcessXml(process.id, "baseline", tab === "baseline");
+  // Once opened, the baseline viewer stays mounted next to the editor, like the editor itself.
+  const [baselineOpened, setBaselineOpened] = useState(false);
+  const baseline = useProcessXml(process.id, "baseline", baselineOpened);
 
-  // The editor is loaded once with `editorXml`; edits only flow out, so re-renders never reset it.
+  // The editor is loaded once with `editorXml` and stays mounted across tab switches; edits only
+  // flow out, so re-renders never reset it.
   const [editorXml, setEditorXml] = useState<string | null>(null);
   const [canvasKey, setCanvasKey] = useState(0);
+  // bpmn-js's own export right after import: "unchanged" means equal to this or to the last save.
+  const [importedXml, setImportedXml] = useState<string | null>(null);
   const [editedXml, setEditedXml] = useState<string | null>(null);
   const [savedXml, setSavedXml] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [discardError, setDiscardError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const canvas = useRef<BpmnCanvasHandle>(null);
 
-  if (editorXml === null && start.data) {
-    setEditorXml(start.data);
-    setSavedXml(process.draft ? start.data : null);
-  }
+  if (editorXml === null && start.data) setEditorXml(start.data);
 
   const currentXml = editedXml ?? editorXml;
-  const dirty = editedXml !== null && editedXml !== (savedXml ?? editorXml);
+  const dirty = editedXml !== null && editedXml !== (savedXml ?? importedXml);
   const live = useLiveDiff(process.id, currentXml);
   const markers = useMemo(() => (live.diff ? markersFor(live.diff) : {}), [live.diff]);
 
@@ -79,13 +83,26 @@ function Workspace({ process }: { process: Process }) {
     if (editedXml) save.mutate(editedXml, { onSuccess: () => setSavedXml(editedXml) });
   }
 
+  function selectTab(next: Tab) {
+    if (next === "baseline") setBaselineOpened(true);
+    setTab(next);
+  }
+
   async function discardDraft() {
-    await discard.mutateAsync();
-    setConfirmDiscard(false);
-    setEditorXml(baseline.data ?? (await getProcessXml(process.id, "baseline")));
-    setEditedXml(null);
-    setSavedXml(null);
-    setCanvasKey((key) => key + 1);
+    setDiscardError(null);
+    try {
+      await discard.mutateAsync();
+      const baselineXml = baseline.data ?? (await getProcessXml(process.id, "baseline"));
+      setEditorXml(baselineXml);
+      setEditedXml(null);
+      setSavedXml(null);
+      setImportedXml(null);
+      setCanvasKey((key) => key + 1);
+      live.reset();
+      setConfirmDiscard(false);
+    } catch (error) {
+      setDiscardError(errorMessage(error));
+    }
   }
 
   return (
@@ -112,23 +129,16 @@ function Workspace({ process }: { process: Process }) {
       />
 
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div role="tablist" aria-label={t.workspace.tabsLabel} className="inline-flex rounded-pill border border-line-strong p-0.5">
-          {(["edit", "baseline"] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              role="tab"
-              aria-selected={tab === value}
-              onClick={() => setTab(value)}
-              className={cn(
-                "h-8 rounded-pill px-4 text-small font-semibold",
-                tab === value ? "bg-brand text-white" : "text-ink-2 hover:bg-gray-50",
-              )}
-            >
-              {value === "edit" ? t.workspace.editTab : t.workspace.baselineTab}
-            </button>
-          ))}
-        </div>
+        <SegmentedTabs
+          tabs={[
+            { value: "edit", label: t.workspace.editTab },
+            { value: "baseline", label: t.workspace.baselineTab },
+          ]}
+          value={tab}
+          onChange={selectTab}
+          label={t.workspace.tabsLabel}
+          idPrefix="diagram"
+        />
         <SaveStatus dirty={dirty} process={process} />
       </div>
 
@@ -136,21 +146,26 @@ function Workspace({ process }: { process: Process }) {
       {importError && <Alert tone="error" title={t.workspace.importFailed} className="mb-3">{importError}</Alert>}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <div className="h-[calc(100dvh-280px)] min-h-[520px] overflow-hidden rounded-card border border-line">
-          {tab === "edit" && editorXml && (
-            <BpmnCanvas
-              key={canvasKey}
-              ref={canvas}
-              xml={editorXml}
-              mode="edit"
-              markers={markers}
-              onChange={setEditedXml}
-              onError={setImportError}
-              label={t.workspace.canvasEdit}
-            />
+        <div className="relative h-[calc(100dvh-280px)] min-h-[520px] overflow-hidden rounded-card border border-line">
+          {editorXml && (
+            <TabPanel id="edit" active={tab === "edit"}>
+              <BpmnCanvas
+                key={canvasKey}
+                ref={canvas}
+                xml={editorXml}
+                mode="edit"
+                markers={markers}
+                onChange={setEditedXml}
+                onReady={setImportedXml}
+                onError={setImportError}
+                label={t.workspace.canvasEdit}
+              />
+            </TabPanel>
           )}
-          {tab === "baseline" && baseline.data && (
-            <BpmnCanvas xml={baseline.data} mode="view" label={t.workspace.canvasBaseline} />
+          {baseline.data && (
+            <TabPanel id="baseline" active={tab === "baseline"}>
+              <BpmnCanvas xml={baseline.data} mode="view" label={t.workspace.canvasBaseline} />
+            </TabPanel>
           )}
         </div>
         <aside className="flex max-h-[calc(100dvh-280px)] min-h-[520px] flex-col overflow-hidden rounded-card border border-line bg-gray-25">
@@ -160,7 +175,7 @@ function Workspace({ process }: { process: Process }) {
             error={live.error}
             onDecide={live.decide}
             onShow={(id) => {
-              setTab("edit");
+              selectTab("edit");
               canvas.current?.focus(id);
             }}
           />
@@ -185,11 +200,26 @@ function Workspace({ process }: { process: Process }) {
           }
         >
           <p className="text-body">{t.workspace.discardBody}</p>
-          {discard.isError && <Alert tone="error" title={errorMessage(discard.error)} className="mt-3" />}
+          {discardError && <Alert tone="error" title={discardError} className="mt-3" />}
         </Dialog>
       )}
       <LeaveGuard dirty={dirty} />
     </>
+  );
+}
+
+/** Both diagrams stay mounted; the inactive one is hidden but keeps its size and its state. */
+function TabPanel({ id, active, children }: { id: string; active: boolean; children: ReactNode }) {
+  return (
+    <div
+      role="tabpanel"
+      id={`diagram-panel-${id}`}
+      aria-labelledby={`diagram-tab-${id}`}
+      inert={!active}
+      className={cn("absolute inset-0", !active && "invisible")}
+    >
+      {children}
+    </div>
   );
 }
 

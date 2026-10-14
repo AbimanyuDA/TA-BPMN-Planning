@@ -16,7 +16,9 @@ interface BpmnCanvasProps {
   mode: "edit" | "view";
   markers?: Record<string, MarkerKind[]>;
   onChange?: (xml: string) => void;
-  onError?: (message: string) => void;
+  /** Called after a successful import with bpmn-js's own export, the reference for "unchanged". */
+  onReady?: (xml: string) => void;
+  onError?: (message: string | null) => void;
   label: string;
   className?: string;
 }
@@ -72,7 +74,7 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
  * out through `onChange` with the exported XML.
  */
 export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function BpmnCanvas(
-  { xml, mode, markers = {}, onChange, onError, label, className },
+  { xml, mode, markers = {}, onChange, onReady, onError, label, className },
   ref,
 ) {
   const container = useRef<HTMLDivElement>(null);
@@ -81,9 +83,11 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
   const [ready, setReady] = useState(0);
   const onChangeRef = useRef(onChange);
   const onErrorRef = useRef(onError);
+  const onReadyRef = useRef(onReady);
   useEffect(() => {
     onChangeRef.current = onChange;
     onErrorRef.current = onError;
+    onReadyRef.current = onReady;
   });
 
   useEffect(() => {
@@ -104,14 +108,22 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
         fitReadable(viewer.get<Canvas>("canvas"), mode === "edit");
         applied.current = {};
         setReady((n) => n + 1);
+        onErrorRef.current?.(null);
+        const exported = await viewer.saveXML({ format: true });
+        if (!cancelled && exported.xml) onReadyRef.current?.(exported.xml);
       } catch (error) {
-        onErrorRef.current?.(error instanceof Error ? error.message : String(error));
+        // A viewer destroyed mid-import (tab switch, unmount) is not an import failure.
+        if (!cancelled) onErrorRef.current?.(error instanceof Error ? error.message : String(error));
         return;
       }
       if (mode === "edit") {
         viewer.on("commandStack.changed", async () => {
-          const result = await viewer?.saveXML({ format: true });
-          if (!cancelled && result?.xml) onChangeRef.current?.(result.xml);
+          try {
+            const result = await viewer?.saveXML({ format: true });
+            if (!cancelled && result?.xml) onChangeRef.current?.(result.xml);
+          } catch (error) {
+            if (!cancelled) onErrorRef.current?.(error instanceof Error ? error.message : String(error));
+          }
         });
       }
     }

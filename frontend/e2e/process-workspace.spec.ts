@@ -46,6 +46,19 @@ test("editing a process shows the changes against the baseline", async ({ page }
   await panel.getByText('Added "Notify requester" (Operator).').click();
   await expect(panel.getByText("What the plan must cover")).toBeVisible();
 
+  // Switching to the baseline and back keeps the unsaved edit in the editor.
+  await page.getByRole("tab", { name: "Baseline" }).click();
+  await expect(page.getByRole("region", { name: "Baseline diagram, read only" })).toBeVisible();
+  await page.getByRole("tab", { name: "Baseline" }).press("ArrowLeft");
+  await expect(page.getByRole("tab", { name: "Edit" })).toHaveAttribute("aria-selected", "true");
+  await expect(editor.locator(".cp-added")).toHaveCount(1);
+  await expect(editor.getByText("Notify requester")).toBeVisible();
+
+  // "Show on diagram" from the baseline tab brings the editor back.
+  await page.getByRole("tab", { name: "Baseline" }).click();
+  await panel.getByRole("button", { name: "Show on diagram" }).first().click();
+  await expect(page.getByRole("tab", { name: "Edit" })).toHaveAttribute("aria-selected", "true");
+
   for (const width of WIDTHS) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForFunction((w) => window.innerWidth === w, width);
