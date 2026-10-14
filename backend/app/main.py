@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import install_error_handlers
+from app.core.request_guard import make_request_guard
 from app.graphstore.driver import GraphStore, Neo4jGraphStore
 
 
@@ -33,6 +34,8 @@ def create_app(settings: Settings | None = None, graph: GraphStore | None = None
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Added last so it runs first, before CORS and routing.
+    app.middleware("http")(make_request_guard(settings.cors_origin_list))
     install_error_handlers(app)
     app.include_router(api_router)
     return app

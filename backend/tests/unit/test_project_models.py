@@ -80,3 +80,28 @@ def test_resolve_project_root_rejects_unreadable_folder(tmp_path: Path) -> None:
         assert caught.value.code == "FOLDER_NOT_READABLE"
     finally:
         locked.chmod(0o755)
+
+
+def test_resolve_project_root_normalizes_dot_dot(tmp_path: Path) -> None:
+    (tmp_path / "repo").mkdir()
+
+    assert resolve_project_root(f"{tmp_path}/repo/sub/..") == (tmp_path / "repo").resolve()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any folder")
+def test_folder_inside_unreadable_parent_is_not_readable(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    (locked / "inner").mkdir(parents=True)
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(InvalidInput) as caught:
+            resolve_project_root(str(locked / "inner"))
+        assert caught.value.code == "FOLDER_NOT_READABLE"
+    finally:
+        locked.chmod(0o755)
+
+
+def test_absurdly_long_path_is_rejected_cleanly() -> None:
+    with pytest.raises(InvalidInput) as caught:
+        resolve_project_root("/" + "a" * 5000)
+    assert caught.value.code == "PATH_NOT_USABLE"

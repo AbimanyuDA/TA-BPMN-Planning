@@ -3,12 +3,12 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from tests.fakes import FakeGraphStore, make_settings
+from tests.fakes import FakeGraphStore, local_client, make_settings
 
 
 def client(host: str) -> TestClient:
     app = create_app(settings=make_settings(), graph=FakeGraphStore())
-    return TestClient(app, client=(host, 50000))
+    return local_client(app, peer=host)
 
 
 def test_local_client_gets_folder_listing(tmp_path: Path) -> None:

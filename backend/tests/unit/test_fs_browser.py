@@ -80,3 +80,26 @@ def test_unreadable_folder_is_forbidden(home: Path) -> None:
         assert caught.value.code == "FOLDER_NOT_READABLE"
     finally:
         locked.chmod(0o755)
+
+
+def test_dot_dot_is_normalized_before_listing(home: Path) -> None:
+    listing = list_directories(f"{home}/Project/api/..", home=home)
+
+    assert listing.path == str(home / "Project")
+    assert listing.parent == str(home)
+
+
+def test_folder_inside_unreadable_parent_is_forbidden(home: Path) -> None:
+    locked = home / "locked"
+    (locked / "inner").mkdir(parents=True)
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(Forbidden):
+            list_directories(str(locked / "inner"), home=home)
+    finally:
+        locked.chmod(0o755)
+
+
+def test_absurdly_long_path_is_invalid_input(home: Path) -> None:
+    with pytest.raises(InvalidInput):
+        list_directories("/" + "a" * 5000, home=home)

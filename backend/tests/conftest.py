@@ -6,9 +6,7 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.graphstore.driver import Neo4jGraphStore
 from app.main import create_app
-from tests.fakes import make_settings
-
-LOCAL_CLIENT = ("127.0.0.1", 50000)
+from tests.fakes import local_client, make_settings
 
 
 @pytest.fixture
@@ -17,7 +15,7 @@ def test_settings() -> Settings:
 
 
 async def _wipe(store: Neo4jGraphStore) -> None:
-    if not await store.ping():
+    if await store.status() != "up":
         pytest.fail(
             "neo4j-test is not reachable on 127.0.0.1:7688. "
             "Start it with `docker compose --profile test up -d neo4j-test`, "
@@ -41,5 +39,5 @@ def api(graph: Neo4jGraphStore, test_settings: Settings) -> Iterator[TestClient]
     # `graph` runs first so the database is already empty; the app opens its own driver
     # inside the TestClient's event loop.
     app = create_app(settings=test_settings)
-    with TestClient(app, client=LOCAL_CLIENT) as client:
+    with local_client(app) as client:
         yield client

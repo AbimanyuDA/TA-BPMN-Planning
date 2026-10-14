@@ -1,5 +1,5 @@
 import logging
-from typing import Any, LiteralString, Protocol
+from typing import Any, Literal, LiteralString, Protocol
 
 from neo4j import (
     AsyncDriver,
@@ -17,8 +17,11 @@ from app.graphstore.schema import SCHEMA_STATEMENTS
 logger = logging.getLogger(__name__)
 
 
+Neo4jStatus = Literal["up", "down", "auth_failed"]
+
+
 class GraphStore(Protocol):
-    async def ping(self) -> bool: ...
+    async def status(self) -> Neo4jStatus: ...
 
     async def read(self, query: LiteralString, **params: Any) -> EagerResult: ...
 
@@ -48,12 +51,14 @@ class Neo4jGraphStore:
         )
         return cls(driver, settings.neo4j_uri)
 
-    async def ping(self) -> bool:
+    async def status(self) -> Neo4jStatus:
         try:
             await self._driver.verify_connectivity()
+        except neo4j_errors.AuthError:
+            return "auth_failed"
         except (neo4j_errors.Neo4jError, neo4j_errors.DriverError, OSError):
-            return False
-        return True
+            return "down"
+        return "up"
 
     async def read(self, query: LiteralString, **params: Any) -> EagerResult:
         return await self._execute(query, params, RoutingControl.READ)

@@ -45,7 +45,13 @@ async def test_unreachable_database_says_how_to_start_it() -> None:
     assert "docker compose up -d neo4j" in caught.value.message
 
 
-async def test_ping_is_false_instead_of_raising() -> None:
+async def test_status_is_down_instead_of_raising() -> None:
     store = store_failing_with(neo4j_errors.ServiceUnavailable("down"))
 
-    assert await store.ping() is False
+    assert await store.status() == "down"
+
+
+async def test_status_reports_wrong_credentials() -> None:
+    store = store_failing_with(neo4j_errors.AuthError("unauthorized"))
+
+    assert await store.status() == "auth_failed"

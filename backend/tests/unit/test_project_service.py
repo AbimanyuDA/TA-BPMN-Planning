@@ -77,3 +77,16 @@ async def test_delete_removes_project_but_not_folder(tmp_path: Path) -> None:
 
     assert await service.list_all() == []
     assert tmp_path.is_dir()
+
+
+async def test_same_folder_with_different_letter_case_is_a_conflict(tmp_path: Path) -> None:
+    repo = tmp_path / "Repo"
+    repo.mkdir()
+    other_case = tmp_path / "repo"
+    if not other_case.exists():
+        pytest.skip("filesystem is case-sensitive")
+    service = make_service()
+    await service.create(ProjectCreate(name="ERP", root_path=str(repo)))
+
+    with pytest.raises(Conflict):
+        await service.create(ProjectCreate(name="Again", root_path=str(other_case)))
