@@ -146,3 +146,45 @@ GatewayRule = {
 
 Keys are BPMN element ids. Invisible tasks have keys of the form `tau:<gateway>>` + `<gateway>` (for
 example `tau:GW-A>GW-B`), or `tau:<gateway>` for a gateway that both joins and splits.
+
+## Code index and search
+
+Indexing runs as a background job. Each run writes a new snapshot of the project's code and
+replaces the previous snapshot only when it completes, so a failed or stopped run leaves the last
+index in use.
+
+```ts
+Job = {
+  id, kind: "index", project_id,
+  status: "queued" | "running" | "done" | "failed" | "cancelled",
+  stage: "queued" | "scanning" | "parsing" | "linking" | "embedding" | "saving" | "done" | ...,
+  progress: number,            // 0..1 over the whole job
+  message: string, created_at, finished_at | null, error | null,
+  result: { snapshot_id, stats } // when done
+}
+Snapshot = { id, project_id, status: "ready", created_at, finished_at, embedding_model, stats: IndexStats }
+IndexStats = {
+  files, symbols, chunks, reused_vectors,
+  by_layer: { [layer]: number }, by_language: { [language]: number }, by_parse_mode: { AST, TEXT },
+  skipped: { [reason]: number },   // e.g. secret, gitignored, binary, too large
+  truncated: boolean,
+  links: { routes, requests, tables, table_uses, style_uses, trace_mentions, imports, calls }
+}
+SearchHit = {
+  chunk_id, symbol_id, path, symbol, kind, layer, start_line, end_line,
+  snippet: string,                 // first 30 lines of the chunk
+  score: number,                   // reciprocal rank fusion, k = 60
+  fulltext_rank: number | null, vector_rank: number | null
+}
+```
+
+| Method | Path | Success |
+|---|---|---|
+| POST | `/projects/{id}/index` | `202 Job`; `409 CONFLICT` with `details.job_id` if one is already running |
+| GET | `/projects/{id}/index` | `200 { snapshot: Snapshot \| null, job: Job \| null }` (latest job) |
+| GET | `/projects/{id}/search?q=&layer=&k=` | `200 { hits: SearchHit[], warnings: string[] }`; `409 INDEX_MISSING` before the first index |
+| GET | `/jobs/{id}` | `200 Job`; `404 JOB_NOT_FOUND` (jobs are kept in memory until restart) |
+| GET | `/jobs/{id}/events` | `text/event-stream`, one `data: Job` per change until the job ends |
+| POST | `/jobs/{id}/cancel` | `202`; the job stops at its next progress report |
+
+Deleting a project also deletes its index.

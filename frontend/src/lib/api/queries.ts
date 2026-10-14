@@ -1,4 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { cancelJob, getIndexStatus, searchCode, startIndex } from "./codeIndex";
 import { listDirectories } from "./fs";
 import { getHealth } from "./health";
 import {
@@ -13,7 +14,7 @@ import {
   saveDraft,
 } from "./processes";
 import { createProject, deleteProject, getProject, listProjects, updateProject } from "./projects";
-import type { DiffRequest, ProcessCreate, ProjectUpdate, VersionKind } from "./types";
+import type { DiffRequest, Layer, ProcessCreate, ProjectUpdate, VersionKind } from "./types";
 
 export const queryKeys = {
   health: ["health"] as const,
@@ -24,6 +25,9 @@ export const queryKeys = {
   processes: (projectId: string) => ["projects", projectId, "processes"] as const,
   process: (id: string) => ["processes", id] as const,
   processXml: (id: string, version: VersionKind) => ["processes", id, "xml", version] as const,
+  index: (projectId: string) => ["projects", projectId, "index"] as const,
+  search: (projectId: string, query: string, layer: Layer | null) =>
+    ["projects", projectId, "search", query, layer] as const,
 };
 
 export function useHealth() {
@@ -152,5 +156,31 @@ export function useDiff(processId: string, body: DiffRequest | null, xmlKey: str
     staleTime: Infinity,
     placeholderData: keepPreviousData,
     retry: false,
+  });
+}
+
+export function useIndexStatus(projectId: string) {
+  return useQuery({ queryKey: queryKeys.index(projectId), queryFn: () => getIndexStatus(projectId) });
+}
+
+export function useStartIndex(projectId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => startIndex(projectId),
+    onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.index(projectId) }),
+  });
+}
+
+export function useCancelJob() {
+  return useMutation({ mutationFn: cancelJob });
+}
+
+export function useCodeSearch(projectId: string, query: string, layer: Layer | null) {
+  return useQuery({
+    queryKey: queryKeys.search(projectId, query, layer),
+    queryFn: ({ signal }) => searchCode(projectId, query, layer, signal),
+    enabled: query.trim().length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
   });
 }

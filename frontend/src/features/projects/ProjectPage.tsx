@@ -9,6 +9,8 @@ import { ApiError, errorMessage } from "@/lib/api/errors";
 import { useProject } from "@/lib/api/queries";
 import type { Project } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
+import { CodeIndexCard } from "@/features/codeIndex/CodeIndexCard";
+import { CodeSearch } from "@/features/codeIndex/CodeSearch";
 import { ProcessesCard } from "@/features/processes/ProcessesCard";
 import { t } from "@/messages/en";
 import { DeleteProjectDialog } from "./DeleteProjectDialog";
@@ -60,6 +62,8 @@ export function ProjectPage() {
       />
       <div className="flex flex-col gap-6">
         <ProcessesCard projectId={data.id} />
+        <CodeIndexCard projectId={data.id} />
+        <CodeSearch projectId={data.id} />
         <ProjectDetails project={data} />
       </div>
       {dialog === "rename" && <RenameProjectDialog project={data} onClose={() => setDialog(null)} />}

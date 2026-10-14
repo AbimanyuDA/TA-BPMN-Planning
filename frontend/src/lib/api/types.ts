@@ -165,3 +165,69 @@ export interface DiffRequest {
   confirmed: Record<string, string>;
   rejected: [string, string][];
 }
+
+// Code index and search (M3)
+
+export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+
+export interface Job {
+  id: string;
+  kind: string;
+  project_id: string;
+  status: JobStatus;
+  stage: string;
+  progress: number;
+  message: string;
+  created_at: string;
+  finished_at: string | null;
+  error: string | null;
+  result: Record<string, unknown>;
+}
+
+export interface IndexStats {
+  files: number;
+  symbols: number;
+  chunks: number;
+  reused_vectors: number;
+  by_layer: Partial<Record<Layer, number>>;
+  by_language: Record<string, number>;
+  by_parse_mode: Record<string, number>;
+  skipped: Record<string, number>;
+  truncated: boolean;
+  links: Record<string, number>;
+}
+
+export interface Snapshot {
+  id: string;
+  project_id: string;
+  status: string;
+  created_at: string;
+  finished_at: string | null;
+  embedding_model: string;
+  stats: IndexStats;
+}
+
+export interface IndexStatus {
+  snapshot: Snapshot | null;
+  job: Job | null;
+}
+
+export interface SearchHit {
+  chunk_id: string;
+  symbol_id: string;
+  path: string;
+  symbol: string;
+  kind: string;
+  layer: Layer;
+  start_line: number;
+  end_line: number;
+  snippet: string;
+  score: number;
+  fulltext_rank: number | null;
+  vector_rank: number | null;
+}
+
+export interface SearchResponse {
+  hits: SearchHit[];
+  warnings: string[];
+}
