@@ -79,10 +79,16 @@ class Neo4jProjectRepository:
         return _first(result.records)
 
     async def delete(self, project_id: str) -> bool:
-        # Later milestones attach snapshots, processes and plans to a project; they are removed
-        # together with it by extending this query, never by touching the project folder.
+        # Everything the tool stored for the project goes with it; the folder stays untouched.
         result = await self._graph.write(
-            "MATCH (p:Project {id: $id}) DETACH DELETE p RETURN count(*) AS deleted",
+            """
+            MATCH (p:Project {id: $id})
+            OPTIONAL MATCH (p)-[:HAS_PROCESS]->(process)
+            OPTIONAL MATCH (process)-[:HAS_VERSION]->(version)
+            OPTIONAL MATCH (version)-[:HAS_ACTIVITY]->(activity)
+            DETACH DELETE activity, version, process, p
+            RETURN count(DISTINCT p) AS deleted
+            """,
             id=project_id,
         )
         return bool(result.records and result.records[0]["deleted"])

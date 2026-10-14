@@ -4,4 +4,7 @@ from typing import LiteralString
 SCHEMA_STATEMENTS: tuple[LiteralString, ...] = (
     "CREATE CONSTRAINT project_id IF NOT EXISTS FOR (p:Project) REQUIRE p.id IS UNIQUE",
     "CREATE CONSTRAINT project_root IF NOT EXISTS FOR (p:Project) REQUIRE p.root_path IS UNIQUE",
+    "CREATE CONSTRAINT process_id IF NOT EXISTS FOR (p:Process) REQUIRE p.id IS UNIQUE",
+    "CREATE CONSTRAINT version_id IF NOT EXISTS FOR (v:ProcessVersion) REQUIRE v.id IS UNIQUE",
+    "CREATE INDEX activity_key IF NOT EXISTS FOR (a:Activity) ON (a.version_id, a.key)",
 )
