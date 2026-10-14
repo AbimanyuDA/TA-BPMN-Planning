@@ -13,12 +13,14 @@ from app.core.request_guard import make_request_guard
 from app.embedding.base import Embedder
 from app.embedding.fastembed_embedder import FastEmbedEmbedder
 from app.graphstore.driver import GraphStore, Neo4jGraphStore
+from app.jobs.runner import JobRunner
 
 
 def create_app(
     settings: Settings | None = None,
     graph: GraphStore | None = None,
     embedder: Embedder | None = None,
+    code_embedder: Embedder | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     # No-op when uvicorn or pytest already configured the root logger.
@@ -30,6 +32,10 @@ def create_app(
         app.state.settings = settings
         app.state.graph = store
         app.state.diff_locks = KeyedLocks()
+        app.state.jobs = JobRunner()
+        app.state.code_embedder = code_embedder or FastEmbedEmbedder(
+            settings.code_embedding_model, cache_dir=settings.model_cache_dir
+        )
         # The model loads on the first diff, not at startup.
         app.state.embedder = embedder or FastEmbedEmbedder(
             settings.embedding_model, cache_dir=settings.model_cache_dir
@@ -37,6 +43,7 @@ def create_app(
         try:
             yield
         finally:
+            await app.state.jobs.shutdown()
             await store.close()
 
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

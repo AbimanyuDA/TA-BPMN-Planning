@@ -288,6 +288,7 @@ def _calls(
     imported: dict[str, set[str]] = defaultdict(set)
     for source, target in imports:
         imported[source].add(target)
+    interface_methods = _go_interface_methods(files, texts)
     calls: set[tuple[str, str, float]] = set()
     for f in files:
         if f.parsed.parse_mode != "AST" or f.file.language in (
@@ -315,4 +316,43 @@ def _calls(
                 ]
                 if len(targets) == 1:
                     calls.add((symbol.id, targets[0].id, 0.8))
+                elif not targets and any(name in interface_methods.get(v, ()) for v in visible):
+                    calls.update(
+                        (symbol.id, impl.id, 0.5) for impl in _implementations(lookup, name, f)
+                    )
     return sorted(calls)
+
+
+_GO_INTERFACE = re.compile(r"type\s+\w+\s+interface\s*\{([^}]*)\}", re.DOTALL)
+_GO_INTERFACE_METHOD = re.compile(r"^\s*([A-Z]\w*)\s*\(", re.MULTILINE)
+MAX_IMPLEMENTATIONS = 3
+
+
+def _go_interface_methods(files: list[IndexedFile], texts: dict[str, str]) -> dict[str, set[str]]:
+    """Method names declared in Go interfaces, per file. Clean architecture calls repositories
+    through such interfaces, so a plain name lookup would stop at the use case."""
+    methods: dict[str, set[str]] = {}
+    for f in files:
+        if f.file.language == "go":
+            found = {
+                m
+                for body in _GO_INTERFACE.findall(texts[f.file.path])
+                for m in _GO_INTERFACE_METHOD.findall(body)
+            }
+            if found:
+                methods[f.file.path] = found
+    return methods
+
+
+def _implementations(lookup: _SymbolLookup, name: str, caller: IndexedFile) -> list[CodeSymbol]:
+    """Go methods with that name outside the caller's file; skipped when there are too many to
+    be a meaningful guess."""
+    candidates = [
+        s
+        for s in lookup.by_name.get(name, [])
+        if s.kind == "method"
+        and s.path.endswith(".go")
+        and not s.path.endswith("_test.go")
+        and s.path != caller.file.path
+    ]
+    return candidates if len(candidates) <= MAX_IMPLEMENTATIONS else []

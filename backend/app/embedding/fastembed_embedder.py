@@ -55,6 +55,7 @@ class FastEmbedEmbedder:
 
     FAILURE_COOLDOWN_S = 60.0
     CACHE_SIZE = 4096
+    BATCH_SIZE = 32
 
     def __init__(
         self,
@@ -83,7 +84,10 @@ class FastEmbedEmbedder:
             missing = [t for t in dict.fromkeys(texts) if t not in self._vectors]
             if missing:
                 model = self._load()
-                for text, vector in zip(missing, model.embed(missing), strict=True):
+                # An explicit small batch: fastembed's default of 256 pads every text in the batch
+                # to the longest one, which made a full index of long code chunks crawl.
+                vectors = model.embed(missing, batch_size=self.BATCH_SIZE)
+                for text, vector in zip(missing, vectors, strict=True):
                     self._vectors[text] = np.asarray(vector, dtype=np.float32)
             for text in texts:
                 self._vectors.move_to_end(text)

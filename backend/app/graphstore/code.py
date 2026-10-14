@@ -1,0 +1,275 @@
+"""The code index in Neo4j: one Snapshot per indexing run, holding File, Symbol and Chunk nodes
+and the links between layers. A new snapshot replaces the previous one only once it is complete.
+"""
+
+import json
+import logging
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from typing import Any, LiteralString
+
+from neo4j import AsyncManagedTransaction
+
+from app.graphstore.driver import GraphStore
+
+logger = logging.getLogger(__name__)
+BATCH = 500
+VECTOR_INDEX = "chunk_embedding"
+FULLTEXT_INDEX = "chunk_text"
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    id: str
+    project_id: str
+    status: str
+    created_at: datetime
+    finished_at: datetime | None
+    embedding_model: str
+    stats: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ChunkHit:
+    chunk_id: str
+    symbol_id: str
+    path: str
+    symbol: str
+    kind: str
+    layer: str
+    start_line: int
+    end_line: int
+    text: str
+    score: float
+
+
+class Neo4jCodeRepository:
+    def __init__(self, graph: GraphStore) -> None:
+        self._graph = graph
+
+    # --- schema ---------------------------------------------------------------------------
+
+    async def ensure_indexes(self, dimension: int) -> None:
+        """The vector index needs the embedding size; a different model means rebuilding it."""
+        result = await self._graph.read(
+            "SHOW INDEXES YIELD name, options WHERE name = $name RETURN options", name=VECTOR_INDEX
+        )
+        if result.records:
+            config = (result.records[0]["options"] or {}).get("indexConfig", {})
+            if config.get("vector.dimensions") != dimension:
+                logger.warning(
+                    "Embedding size changed to %s; rebuilding the vector index", dimension
+                )
+                await self._graph.write("DROP INDEX chunk_embedding IF EXISTS")
+        await self._graph.write(
+            "CREATE VECTOR INDEX chunk_embedding IF NOT EXISTS FOR (c:Chunk) ON c.embedding "
+            "OPTIONS {indexConfig: {`vector.dimensions`: $dimension, "
+            "`vector.similarity_function`: 'cosine'}}",
+            dimension=dimension,
+        )
+        await self._graph.write(
+            "CREATE FULLTEXT INDEX chunk_text IF NOT EXISTS FOR (c:Chunk) "
+            "ON EACH [c.search_text, c.symbol_name]"
+        )
+        for statement in _LOOKUP_INDEXES:
+            await self._graph.write(statement)
+        await self._graph.write("CALL db.awaitIndexes(60)")
+
+    # --- snapshots ------------------------------------------------------------------------
+
+    async def start_snapshot(
+        self, project_id: str, snapshot_id: str, model: str, at: datetime
+    ) -> None:
+        await self._graph.write(
+            """
+            MATCH (p:Project {id: $project_id})
+            CREATE (p)-[:HAS_SNAPSHOT]->(:Snapshot {
+                id: $id, project_id: $project_id, status: 'building', created_at: $at,
+                embedding_model: $model, stats: '{}'
+            })
+            """,
+            project_id=project_id,
+            id=snapshot_id,
+            model=model,
+            at=at,
+        )
+
+    async def finish_snapshot(self, snapshot_id: str, stats: dict[str, Any], at: datetime) -> None:
+        await self._graph.write(
+            "MATCH (s:Snapshot {id: $id}) "
+            "SET s.status = 'ready', s.finished_at = $at, s.stats = $stats",
+            id=snapshot_id,
+            at=at,
+            stats=json.dumps(stats),
+        )
+
+    async def fail_snapshot(self, snapshot_id: str) -> None:
+        await self.delete_snapshot(snapshot_id)
+
+    async def current(self, project_id: str) -> SnapshotInfo | None:
+        result = await self._graph.read(
+            """
+            MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot {status: 'ready'})
+            RETURN s ORDER BY s.finished_at DESC LIMIT 1
+            """,
+            project_id=project_id,
+        )
+        return _snapshot(result.records[0]["s"]) if result.records else None
+
+    async def replace_older(self, project_id: str, keep: str) -> None:
+        result = await self._graph.read(
+            "MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot) "
+            "WHERE s.id <> $keep RETURN s.id AS id",
+            project_id=project_id,
+            keep=keep,
+        )
+        for record in result.records:
+            await self.delete_snapshot(record["id"])
+
+    async def delete_snapshot(self, snapshot_id: str) -> None:
+        # Deleted in slices so a large index never needs one huge transaction.
+        for label in ("Chunk", "Symbol", "File", "ApiRoute", "DbTable", "TraceId"):
+            while True:
+                result = await self._graph.write(
+                    "MATCH (n {snapshot_id: $id}) WHERE $label IN labels(n) "
+                    "WITH n LIMIT 2000 DETACH DELETE n RETURN count(*) AS n",
+                    id=snapshot_id,
+                    label=label,
+                )
+                if not result.records or result.records[0]["n"] == 0:
+                    break
+        await self._graph.write("MATCH (s:Snapshot {id: $id}) DETACH DELETE s", id=snapshot_id)
+
+    async def delete_project_index(self, project_id: str) -> None:
+        result = await self._graph.read(
+            "MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot) RETURN s.id AS id",
+            project_id=project_id,
+        )
+        for record in result.records:
+            await self.delete_snapshot(record["id"])
+
+    async def known_vectors(self, project_id: str, model: str) -> dict[str, list[float]]:
+        """Current vectors by chunk text hash, so unchanged code is not embedded again."""
+        result = await self._graph.read(
+            """
+            MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot)
+            WHERE s.status = 'ready' AND s.embedding_model = $model
+            MATCH (c:Chunk {snapshot_id: s.id}) WHERE c.embedding IS NOT NULL
+            RETURN c.text_hash AS hash, c.embedding AS embedding
+            """,
+            project_id=project_id,
+            model=model,
+        )
+        return {r["hash"]: list(r["embedding"]) for r in result.records}
+
+    # --- writes ---------------------------------------------------------------------------
+
+    async def write_rows(
+        self, query: LiteralString, rows: Sequence[dict[str, Any]], **params: Any
+    ) -> None:
+        for batch in _batches(rows, BATCH):
+
+            async def work(
+                tx: AsyncManagedTransaction, batch: list[dict[str, Any]] = batch
+            ) -> None:
+                await tx.run(query, rows=batch, **params)
+
+            await self._graph.write_transaction(work)
+
+    # --- reads ----------------------------------------------------------------------------
+
+    async def fulltext(
+        self, snapshot_id: str, query: str, layer: str | None, limit: int
+    ) -> list[ChunkHit]:
+        if not query.strip():
+            return []
+        result = await self._graph.read(
+            """
+            CALL db.index.fulltext.queryNodes('chunk_text', $terms, {limit: $fetch})
+            YIELD node, score
+            WHERE node.snapshot_id = $snapshot AND ($layer IS NULL OR node.layer = $layer)
+            RETURN node, score LIMIT $limit
+            """,
+            terms=query,
+            snapshot=snapshot_id,
+            layer=layer,
+            fetch=limit * 20,
+            limit=limit,
+        )
+        return [_hit(r["node"], r["score"]) for r in result.records]
+
+    async def vector(
+        self, snapshot_id: str, vector: list[float], layer: str | None, limit: int
+    ) -> list[ChunkHit]:
+        result = await self._graph.read(
+            """
+            CALL db.index.vector.queryNodes('chunk_embedding', $fetch, $vector) YIELD node, score
+            WHERE node.snapshot_id = $snapshot AND ($layer IS NULL OR node.layer = $layer)
+            RETURN node, score LIMIT $limit
+            """,
+            vector=vector,
+            snapshot=snapshot_id,
+            layer=layer,
+            fetch=limit * 20,
+            limit=limit,
+        )
+        return [_hit(r["node"], r["score"]) for r in result.records]
+
+
+_LOOKUP_INDEXES: tuple[LiteralString, ...] = (
+    "CREATE INDEX file_key IF NOT EXISTS FOR (f:File) ON (f.snapshot_id, f.path)",
+    "CREATE INDEX symbol_key IF NOT EXISTS FOR (s:Symbol) ON (s.snapshot_id, s.id)",
+    "CREATE INDEX chunk_key IF NOT EXISTS FOR (c:Chunk) ON (c.snapshot_id, c.id)",
+    "CREATE INDEX route_key IF NOT EXISTS FOR (r:ApiRoute) ON (r.snapshot_id, r.method, r.path)",
+    "CREATE INDEX table_key IF NOT EXISTS FOR (t:DbTable) ON (t.snapshot_id, t.name)",
+    "CREATE INDEX trace_key IF NOT EXISTS FOR (t:TraceId) ON (t.snapshot_id, t.value)",
+    "CREATE INDEX file_snapshot IF NOT EXISTS FOR (f:File) ON (f.snapshot_id)",
+    "CREATE INDEX symbol_snapshot IF NOT EXISTS FOR (s:Symbol) ON (s.snapshot_id)",
+    "CREATE INDEX chunk_snapshot IF NOT EXISTS FOR (c:Chunk) ON (c.snapshot_id)",
+)
+
+
+def _batches[T](rows: Iterable[T], size: int) -> Iterator[list[T]]:
+    batch: list[T] = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _snapshot(node: Any) -> SnapshotInfo:
+    data = dict(node)
+    finished = data.get("finished_at")
+    return SnapshotInfo(
+        id=data["id"],
+        project_id=data["project_id"],
+        status=data["status"],
+        created_at=data["created_at"].to_native(),
+        finished_at=finished.to_native() if finished else None,
+        embedding_model=data.get("embedding_model", ""),
+        stats=json.loads(data.get("stats") or "{}"),
+    )
+
+
+def _hit(node: Any, score: float) -> ChunkHit:
+    data = dict(node)
+    return ChunkHit(
+        chunk_id=data["id"],
+        symbol_id=data["symbol_id"],
+        path=data["path"],
+        symbol=data["symbol_name"],
+        kind=data["kind"],
+        layer=data["layer"],
+        start_line=data["start_line"],
+        end_line=data["end_line"],
+        text=data["text"],
+        score=float(score),
+    )
+
+
+def as_rows(items: Iterable[Any]) -> list[dict[str, Any]]:
+    return [asdict(item) for item in items]

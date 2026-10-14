@@ -113,3 +113,10 @@ def test_calls_are_linked_only_when_the_name_is_unambiguous_in_scope(links: Code
     assert ("prAction", "ApprovePurchaseRequest") in calls
     assert ("SubmitPurchaseRequest", "CanTransition") in calls
     assert ("create", "respond") in calls
+
+
+def test_calls_through_a_go_interface_reach_the_implementation(links: CodeLinks) -> None:
+    calls = {(a.split("::")[1], b.split("::")[0], b.split("::")[1], c) for a, b, c in links.calls}
+
+    assert ("SubmitPurchaseRequest", STORE, "SetStatus", 0.5) in calls
+    assert ("CreatePurchaseRequest", STORE, "Insert", 0.5) in calls

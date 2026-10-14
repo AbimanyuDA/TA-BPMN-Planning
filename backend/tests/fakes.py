@@ -46,3 +46,27 @@ class FakeGraphStore:
 def local_client(app: FastAPI, peer: str = "127.0.0.1") -> TestClient:
     """A TestClient that looks like the browser on this machine: loopback Host and peer."""
     return TestClient(app, base_url="http://127.0.0.1:8100", client=(peer, 50000))
+
+
+class WordEmbedder:
+    """A deterministic stand-in for a code embedding model: a hashed bag of words. Texts that share
+    words are close, which is all the search tests need."""
+
+    model_id = "fake-words"
+    DIM = 64
+
+    def embed(self, texts: Any) -> Any:
+        import hashlib
+
+        import numpy as np
+
+        from app.indexing.terms import search_terms
+
+        rows = []
+        for text in texts:
+            vector = np.zeros(self.DIM, dtype=np.float32)
+            for word in search_terms(text).split():
+                vector[int(hashlib.md5(word.encode()).hexdigest(), 16) % self.DIM] += 1.0
+            norm = float(np.linalg.norm(vector)) or 1.0
+            rows.append(vector / norm)
+        return np.stack(rows)

@@ -13,7 +13,7 @@ class CountingModel:
     def __init__(self) -> None:
         self.seen: list[str] = []
 
-    def embed(self, texts: list[str]) -> Iterator[np.ndarray]:
+    def embed(self, texts: list[str], batch_size: int = 256) -> Iterator[np.ndarray]:
         self.seen += texts
         return iter(np.eye(8, dtype=np.float32)[: len(texts)])
 

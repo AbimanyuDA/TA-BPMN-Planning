@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     neo4j_password: SecretStr = SecretStr("")
     cors_origins: str = "http://127.0.0.1:5180,http://localhost:5180"
     embedding_model: str = "sentence-transformers/paraphrase-MiniLM-L6-v2"
+    code_embedding_model: str = "jinaai/jina-embeddings-v2-base-code"
     model_cache_dir: Path = REPO_ROOT / "data" / "models"
     match_threshold: float = 0.85
     match_ambiguous_from: float = 0.65
