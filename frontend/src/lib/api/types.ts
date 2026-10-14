@@ -121,7 +121,7 @@ export interface Change {
 export interface MatchPair {
   old_key: string;
   new_key: string;
-  method: "confirmed" | "id" | "name" | "semantic";
+  method: "confirmed" | "id" | "name" | "semantic" | "structure";
   score: number | null;
 }
 
@@ -131,6 +131,7 @@ export interface AmbiguousPair {
   old_name: string;
   new_name: string;
   score: number;
+  basis: "name" | "place";
 }
 
 export interface GatewayRule {

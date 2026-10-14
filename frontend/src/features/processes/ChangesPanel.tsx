@@ -61,7 +61,8 @@ export function ChangesPanel({ diff, comparing, error, onDecide, onShow }: Chang
             }
           >
             <span className="block text-small">
-              "{pair.old_name}" → "{pair.new_name}". {t.changes.ambiguousBody(pair.score.toFixed(2))}
+              "{pair.old_name}" → "{pair.new_name}".{" "}
+              {pair.basis === "place" ? t.changes.ambiguousPlace : t.changes.ambiguousBody(pair.score.toFixed(2))}
             </span>
           </Alert>
         ))}

@@ -22,12 +22,14 @@ def with_composites(
     changes: list[Change], old: ActivityGraph, new: ActivityGraph, matching: Matching
 ) -> list[Change]:
     finder = _Finder(changes, old, new, matching)
+    # Moves come before branch changes: when a task moves in front of a decision, the decision's
+    # outcomes move with it, which is not a branch being added or removed.
     composites = (
         finder.inserts()
         + finder.removals()
+        + finder.moves()
         + finder.branch_changes()
         + finder.parallel_changes()
-        + finder.moves()
     )
     owner: dict[str, str] = {}
     kept: list[Change] = []

@@ -21,9 +21,10 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from app.bpmn.activity_graph import Activity, ActivityGraph
+from app.diff.similarity import EmbeddingScorer, NameScorer
 from app.embedding.base import Embedder, EmbedderUnavailable
 
-MatchMethod = Literal["confirmed", "id", "name", "semantic"]
+MatchMethod = Literal["confirmed", "id", "name", "semantic", "structure"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class AmbiguousPair:
     old_name: str
     new_name: str
     score: float
+    basis: Literal["name", "place"] = "name"  # similar names, or the same place in the flow
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,9 @@ def match_activities(
     *,
     confirmed: Mapping[str, str] | None = None,
     rejected: Iterable[tuple[str, str]] = (),
+    scorer: NameScorer | None = None,
 ) -> Matching:
+    """`scorer` replaces the embedder for the last tier; only experiments set it."""
     state = _State(old, new, set(rejected))
     for old_key, new_key in (confirmed or {}).items():
         if old.has(old_key) and new.has(new_key):
@@ -92,7 +96,11 @@ def match_activities(
     _match_invisible(state)
     _match_by(state, lambda a: a.bpmn_id, "id")
     _match_by(state, lambda a: normalise(a.name) or None, "name")
-    warnings = _match_semantically(state, embedder, settings)
+    if scorer is None and embedder is not None:
+        scorer = EmbeddingScorer(embedder)
+    warnings = _match_semantically(state, scorer, settings)
+    _match_invisible_by_neighbours(state)
+    _propose_same_place(state)
     return Matching(
         pairs=tuple(state.pairs),
         ambiguous=tuple(state.ambiguous),
@@ -110,13 +118,13 @@ class _State:
         self.pairs: list[MatchPair] = []
         self.ambiguous: list[AmbiguousPair] = []
         self._used_old: set[str] = set()
-        self._used_new: set[str] = set()
+        self.used_new: set[str] = set()
 
     def open_old(self) -> list[Activity]:
         return [a for a in self.old.activities if a.key not in self._used_old]
 
     def open_new(self) -> list[Activity]:
-        return [a for a in self.new.activities if a.key not in self._used_new]
+        return [a for a in self.new.activities if a.key not in self.used_new]
 
     def allowed(self, old: Activity, new: Activity) -> bool:
         return old.kind == new.kind and (old.key, new.key) not in self.rejected
@@ -126,7 +134,7 @@ class _State:
     ) -> None:
         self.pairs.append(MatchPair(old_key, new_key, method, score))
         self._used_old.add(old_key)
-        self._used_new.add(new_key)
+        self.used_new.add(new_key)
 
 
 def _match_invisible(state: _State) -> None:
@@ -135,6 +143,104 @@ def _match_invisible(state: _State) -> None:
     for activity in state.open_old():
         if activity.kind == "invisible" and activity.key in new_keys:
             state.pair(activity.key, activity.key, "id")
+
+
+def _propose_same_place(state: _State) -> None:
+    """A task renamed and redrawn has a new id and a new name; nothing above can pair it. If an
+    unpaired task sits in exactly the same place (same type and lane, same paired neighbours), it
+    is offered to a person as an ambiguous pair rather than reported as removed and added."""
+    new_by_old = {p.old_key: p.new_key for p in state.pairs}
+    offered_old = {a.old_key for a in state.ambiguous}
+    offered_new = {a.new_key for a in state.ambiguous}
+    places: dict[tuple[object, ...], list[Activity]] = {}
+    for activity in state.open_new():
+        if activity.kind == "task" and activity.key not in offered_new:
+            places.setdefault(_place(state.new, activity, None), []).append(activity)
+    for activity in state.open_old():
+        if activity.kind != "task" or activity.key in offered_old:
+            continue
+        candidates = places.get(_place(state.old, activity, new_by_old), [])
+        if len(candidates) == 1 and (activity.key, candidates[0].key) not in state.rejected:
+            other = candidates[0]
+            state.ambiguous.append(
+                AmbiguousPair(activity.key, other.key, activity.name, other.name, 0.0, "place")
+            )
+
+
+def _place(
+    graph: ActivityGraph, activity: Activity, translate: Mapping[str, str] | None
+) -> tuple[object, ...]:
+    def keys(found: Iterable[str]) -> frozenset[str]:
+        if translate is None:
+            return frozenset(found)
+        return frozenset(translate.get(k, f"?{k}") for k in found)
+
+    return (
+        activity.type,
+        activity.lane,
+        keys(_visible_neighbours(graph, activity.key, forward=False)),
+        keys(_visible_neighbours(graph, activity.key, forward=True)),
+    )
+
+
+def _visible_neighbours(graph: ActivityGraph, key: str, *, forward: bool) -> set[str]:
+    """The nearest non-invisible activities before or after, looking through invisible tasks
+    (whose own pairing may depend on this task)."""
+    found: set[str] = set()
+    seen = {key}
+    frontier = [key]
+    while frontier:
+        current = frontier.pop()
+        for nxt in graph.successors(current) if forward else graph.predecessors(current):
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            if graph.activity(nxt).kind == "invisible":
+                frontier.append(nxt)
+            else:
+                found.add(nxt)
+    return found
+
+
+def _match_invisible_by_neighbours(state: _State) -> None:
+    """Invisible tasks whose gateway ids changed (a redrawn diagram): pair those of the same kind
+    whose neighbours are already paired. Repeated, since one pair can settle the next in a chain."""
+    while True:
+        new_by_old = {p.old_key: p.new_key for p in state.pairs}
+        signatures: dict[tuple[object, ...], list[str]] = {}
+        for activity in state.open_new():
+            if activity.kind == "invisible":
+                signatures.setdefault(_signature(state.new, activity, None), []).append(
+                    activity.key
+                )
+        progress = False
+        for activity in state.open_old():
+            if activity.kind != "invisible":
+                continue
+            found = signatures.get(_signature(state.old, activity, new_by_old), [])
+            if len(found) == 1 and found[0] not in state.used_new:
+                state.pair(activity.key, found[0], "structure")
+                progress = True
+        if not progress:
+            return
+
+
+def _signature(
+    graph: ActivityGraph, activity: Activity, translate: Mapping[str, str] | None
+) -> tuple[object, ...]:
+    """Kind plus the neighbours of an invisible task, in the new version's keys. A neighbour that
+    is not paired yet makes the signature unmatchable."""
+
+    def keys(found: Iterable[str]) -> frozenset[str]:
+        if translate is None:
+            return frozenset(found)
+        return frozenset(translate.get(k, f"?{k}") for k in found)
+
+    return (
+        activity.invisible_kind,
+        keys(graph.predecessors(activity.key)),
+        keys(graph.successors(activity.key)),
+    )
 
 
 def _match_by(state: _State, key_of: Callable[[Activity], str | None], method: MatchMethod) -> None:
@@ -159,20 +265,19 @@ def _group(
 
 
 def _match_semantically(
-    state: _State, embedder: Embedder | None, settings: MatchSettings
+    state: _State, scorer: NameScorer | None, settings: MatchSettings
 ) -> list[str]:
     olds = [a for a in state.open_old() if a.kind != "invisible" and a.name]
     news = [a for a in state.open_new() if a.kind != "invisible" and a.name]
     if not olds or not news:
         return []
-    if embedder is None:
+    if scorer is None:
         return ["Semantic matching is off; only ids and identical names were compared."]
     try:
-        vectors = embedder.embed([a.name for a in olds] + [a.name for a in news])
+        scores = scorer.scores([a.name for a in olds], [a.name for a in news])
     except EmbedderUnavailable as exc:
         return [f"Semantic matching was skipped: {exc}"]
 
-    scores = vectors[: len(olds)] @ vectors[len(olds) :].T
     allowed = np.array([[state.allowed(o, n) for n in news] for o in olds])
     # Disallowed pairs get a score no assignment would want.
     rows, cols = linear_sum_assignment(np.where(allowed, scores, -1.0), maximize=True)

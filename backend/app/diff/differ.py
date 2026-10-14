@@ -8,6 +8,7 @@ from app.diff.atomic import atomic_changes
 from app.diff.changes import Change
 from app.diff.composite import with_composites
 from app.diff.matcher import Matching, MatchSettings, match_activities
+from app.diff.similarity import NameScorer
 from app.embedding.base import Embedder
 from app.rules.templates import with_checklists
 
@@ -30,10 +31,17 @@ def diff_processes(
     *,
     confirmed: Mapping[str, str] | None = None,
     rejected: Iterable[tuple[str, str]] = (),
+    scorer: NameScorer | None = None,
 ) -> DiffResult:
     old_graph, new_graph = build_activity_graph(old), build_activity_graph(new)
     matching = match_activities(
-        old_graph, new_graph, embedder, settings, confirmed=confirmed, rejected=rejected
+        old_graph,
+        new_graph,
+        embedder,
+        settings,
+        confirmed=confirmed,
+        rejected=rejected,
+        scorer=scorer,
     )
     relations = classify_relations(new)
     review = frozenset(r.element_id for r in relations if r.needs_human_review)

@@ -148,6 +148,7 @@ export const t = {
     failed: "The comparison failed",
     ambiguousTitle: "Same task or a different one?",
     ambiguousBody: (score: string) => `These names are similar (${score}) but not close enough to decide automatically.`,
+    ambiguousPlace: "The new step sits exactly where the old one was, under another name.",
     sameTask: "Same task",
     differentTask: "Different tasks",
     reviewTitle: "Structure needs a decision",

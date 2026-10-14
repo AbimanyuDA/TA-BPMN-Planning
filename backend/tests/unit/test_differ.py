@@ -4,6 +4,8 @@ from app.bpmn.parser import parse_bpmn
 from app.diff.changes import Change
 from app.diff.differ import DiffResult, diff_processes
 from app.diff.matcher import MatchSettings
+from app.plans.context import top_level
+from evaluation.bpmn_edit import BpmnEdit
 from tests.bpmn_builder import bpmn
 from tests.unit.test_matcher import FakeEmbedder, similar
 
@@ -390,3 +392,52 @@ def test_condition_change_is_kept_when_the_routing_type_changes_too() -> None:
     kinds = {(c.type, c.details.get("target")) for c in result.changes}
     assert ("RELATION_TYPE_CHANGED", "B") in kinds
     assert ("CONDITION_CHANGED", "B") in kinds
+
+
+def test_moving_a_task_in_front_of_a_decision_is_one_move_not_branch_changes() -> None:
+    p2p = Path(__file__).parents[1] / "fixtures/bpmn/simple-erp/l2-procure-to-pay.bpmn"
+    edit = BpmnEdit(p2p.read_bytes(), "P2P-L2-001").move(
+        "PUR-PR-002", "PUR-PR-003", "GW-P2P-APPROVED"
+    )
+    old = parse_bpmn(p2p.read_bytes()).process("P2P-L2-001")
+    new = parse_bpmn(edit.xml()).process("P2P-L2-001")
+    assert old and new
+
+    changes = top_level(diff_processes(old, new, None, MatchSettings()).changes)
+
+    assert [c.type for c in changes] == ["MOVE_TASK"]
+
+
+def test_redrawing_a_diagram_with_new_ids_changes_nothing() -> None:
+    p2p = Path(__file__).parents[1] / "fixtures/bpmn/simple-erp/l2-procure-to-pay.bpmn"
+    edit = BpmnEdit(p2p.read_bytes(), "P2P-L2-001")
+    edit.regenerate_ids()
+    old = parse_bpmn(p2p.read_bytes()).process("P2P-L2-001")
+    new = parse_bpmn(edit.xml()).process("P2P-L2-001")
+    assert old and new
+
+    result = diff_processes(old, new, None, MatchSettings())
+
+    assert result.changes == ()
+
+
+def test_a_renamed_and_redrawn_task_is_offered_to_a_person() -> None:
+    p2p = Path(__file__).parents[1] / "fixtures/bpmn/simple-erp/l2-procure-to-pay.bpmn"
+    edit = BpmnEdit(p2p.read_bytes(), "P2P-L2-001").rename("PUR-GR-001", "Record goods receipt")
+    renames = edit.regenerate_ids()
+    old = parse_bpmn(p2p.read_bytes()).process("P2P-L2-001")
+    new = parse_bpmn(edit.xml()).process("P2P-L2-001")
+    assert old and new
+
+    result = diff_processes(old, new, None, MatchSettings())
+    (pair,) = result.matching.ambiguous
+    decided = diff_processes(
+        old, new, None, MatchSettings(), confirmed={pair.old_key: pair.new_key}
+    )
+
+    assert (pair.old_key, pair.new_key, pair.basis) == (
+        "PUR-GR-001",
+        renames["PUR-GR-001"],
+        "place",
+    )
+    assert [c.type for c in top_level(decided.changes)] == ["ACTIVITY_RENAMED"]
