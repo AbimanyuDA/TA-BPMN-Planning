@@ -1,0 +1,50 @@
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+from app.bpmn.activity_graph import build_activity_graph
+from app.bpmn.model import BpmnProcess
+from app.bpmn.relations import GatewayRule, classify_relations
+from app.diff.atomic import atomic_changes
+from app.diff.changes import Change
+from app.diff.composite import with_composites
+from app.diff.matcher import Matching, MatchSettings, match_activities
+from app.embedding.base import Embedder
+from app.rules.templates import with_checklists
+
+_CATEGORY_ORDER = {"composite": 0, "node": 1, "actor": 2, "relation": 3, "data": 4}
+
+
+@dataclass(frozen=True)
+class DiffResult:
+    matching: Matching
+    changes: tuple[Change, ...]
+    relations: tuple[GatewayRule, ...]  # rule base applied to the new version
+    warnings: tuple[str, ...]
+
+
+def diff_processes(
+    old: BpmnProcess,
+    new: BpmnProcess,
+    embedder: Embedder | None,
+    settings: MatchSettings,
+    *,
+    confirmed: Mapping[str, str] | None = None,
+    rejected: Iterable[tuple[str, str]] = (),
+) -> DiffResult:
+    old_graph, new_graph = build_activity_graph(old), build_activity_graph(new)
+    matching = match_activities(
+        old_graph, new_graph, embedder, settings, confirmed=confirmed, rejected=rejected
+    )
+    relations = classify_relations(new)
+    review = frozenset(r.element_id for r in relations if r.needs_human_review)
+
+    changes = atomic_changes(old_graph, new_graph, old, new, matching, review)
+    changes = with_composites(changes, old_graph, new_graph, matching)
+    changes = with_checklists(changes)
+    changes.sort(key=lambda c: (_CATEGORY_ORDER[c.category], c.type, c.id))
+    return DiffResult(
+        matching=matching,
+        changes=tuple(changes),
+        relations=tuple(relations),
+        warnings=tuple(old_graph.warnings + new_graph.warnings + matching.warnings),
+    )
