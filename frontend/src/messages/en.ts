@@ -1,0 +1,101 @@
+import type { Layer } from "@/lib/api/types";
+
+// All UI text lives here so a Bahasa Indonesia file can be added later without touching components.
+export const t = {
+  nav: {
+    label: "Main navigation",
+    newProject: "New project",
+    workspace: "Workspace",
+    projects: "Projects",
+    openMenu: "Open navigation",
+    closeMenu: "Close navigation",
+    apiDocs: "API docs",
+  },
+  health: {
+    neo4jDownTitle: "Neo4j is not running",
+    neo4jDownBody:
+      "Projects can't be loaded or saved until the graph database is up. Run docker compose up -d neo4j in the app folder.",
+    backendDownTitle: "The backend is not reachable",
+    backendDownBody:
+      "Start it from the backend folder with uv run uvicorn app.main:create_app --factory --port 8100.",
+  },
+  common: {
+    cancel: "Cancel",
+    save: "Save",
+    loading: "Loading",
+    retry: "Try again",
+    loadFailed: "Couldn't load this page",
+  },
+  layers: {
+    ui: "UI",
+    style: "Style",
+    api: "API",
+    usecase: "Use case",
+    db: "Database",
+    state: "State",
+    test: "Test",
+    docs: "Docs",
+    config: "Config",
+  } satisfies Record<Layer, string>,
+  projects: {
+    title: "Projects",
+    count: (n: number) => (n === 1 ? "1 project" : `${n} projects`),
+    emptyTitle: "No projects yet",
+    emptyBody:
+      "A project is a website folder on this computer. Register one, then map its features to a BPMN process.",
+    columns: { name: "Name", folder: "Folder", created: "Created" },
+  },
+  newProject: {
+    title: "New project",
+    intro: "Point the planner at the root folder of a website repository. It only ever reads from it.",
+    nameLabel: "Project name",
+    namePlaceholder: "e.g. Simple ERP",
+    nameHelper: "Shown in the project list.",
+    folderLabel: "Project folder",
+    folderPlaceholder: "/Users/you/Project/simple-erp",
+    folderHelper: "Absolute path to the repository root.",
+    browse: "Browse",
+    rulesTitle: "Layer rules",
+    rulesOptional: "Optional",
+    rulesHelper:
+      "Files are sorted into layers by path and content. Add a rule for folders that don't follow common naming.",
+    ruleGlobLabel: "Path pattern",
+    ruleGlobPlaceholder: "backend/internal/*/usecase/**",
+    ruleLayerLabel: "Layer",
+    addRule: "Add rule",
+    removeRule: (n: number) => `Remove rule ${n}`,
+    submit: "Create project",
+    submitting: "Creating",
+    existsAction: "Open existing project",
+  },
+  folderBrowser: {
+    title: "Choose project folder",
+    places: "Places",
+    up: "Up one level",
+    empty: "No subfolders here.",
+    truncated: "Only the first 2,000 folders are shown.",
+    select: "Use this folder",
+    projectHint: "Looks like a project root",
+  },
+  project: {
+    folder: "Folder",
+    created: "Created",
+    updated: "Last updated",
+    layerRules: "Layer rules",
+    noRules: "None. Layers are guessed from file paths and contents.",
+    rename: "Rename",
+    nameLabel: "Project name",
+    delete: "Delete project",
+    deleting: "Deleting",
+    deleteTitle: "Delete this project?",
+    deleteBody: (name: string, path: string) =>
+      `${name} is removed from the planner. The folder ${path} stays on disk, untouched.`,
+    notFoundTitle: "Project not found",
+    notFoundBody: "It may have been deleted. Go back to the project list.",
+    backToList: "Back to projects",
+  },
+  notFound: {
+    title: "Page not found",
+    body: "The address doesn't match any page in the planner.",
+  },
+} as const;
