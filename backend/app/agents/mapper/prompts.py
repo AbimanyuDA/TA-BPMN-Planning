@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.mapper.candidates import Candidate, TaskContext, by_layer
 from app.core.layers import Layer
+from app.indexing.secrets import redact
 from app.llm.base import Message
 
 PROMPT_VERSION = "mapper/1"
@@ -51,7 +52,9 @@ class MapperAnswer(BaseModel):
 
 
 def messages(task: TaskContext, candidates: Sequence[Candidate]) -> list[Message]:
-    return [Message("system", SYSTEM), Message("user", user_prompt(task, candidates))]
+    # The index is already redacted; this second pass covers an index built by an older version.
+    text, _ = redact(user_prompt(task, candidates), "text")
+    return [Message("system", SYSTEM), Message("user", text)]
 
 
 def user_prompt(task: TaskContext, candidates: Sequence[Candidate]) -> str:
@@ -74,7 +77,7 @@ def user_prompt(task: TaskContext, candidates: Sequence[Candidate]) -> str:
         lines.append(f"\n## {layer}")
         for c in items:
             where = f"{c.location.path}:{c.location.start_line}-{c.location.end_line}"
-            lines.append(f"[{c.key}] {c.target.kind} {c.target.ref} ({where})")
+            lines.append(f"[{c.key}] {c.target.kind} {_short(c.target.ref)} ({where})")
             lines.append("    found because: " + "; ".join(c.signals))
             if c.excerpt in shown:
                 lines.append(f"    (same code as {shown[c.excerpt]})")
@@ -84,3 +87,8 @@ def user_prompt(task: TaskContext, candidates: Sequence[Candidate]) -> str:
                 lines += [f"    {line}" for line in c.excerpt.splitlines()]
                 lines.append("    ```")
     return "\n".join(lines)
+
+
+def _short(ref: str, limit: int = 120) -> str:
+    """CSS symbols are named by their selector list, which can run for a whole file."""
+    return ref if len(ref) <= limit else ref[: limit - 1] + "…"

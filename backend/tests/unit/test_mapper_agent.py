@@ -12,7 +12,7 @@ from app.agents.mapper.candidates import (
     task_context,
 )
 from app.agents.mapper.graph import MapperAgent
-from app.agents.mapper.prompts import MapperAnswer, NotApplicable, Pick, user_prompt
+from app.agents.mapper.prompts import MapperAnswer, NotApplicable, Pick, messages, user_prompt
 from app.bpmn.activity_graph import build_activity_graph
 from app.bpmn.parser import parse_bpmn
 from app.core.layers import Layer
@@ -215,3 +215,12 @@ def test_prompt_shows_shared_code_once() -> None:
 
     assert text.count("func Submit() {}") == 1
     assert "(same code as c1)" in text
+
+
+def test_messages_to_the_model_are_redacted() -> None:
+    leaky = candidate("backend/db.go::Open", Layer.DB, 0.9)
+    leaky = Candidate(**{**leaky.__dict__, "excerpt": 'dsn := "postgres://erp:hunter2@db/erp"'})
+
+    text = messages(TASK, merge_candidates([leaky]))[-1].content
+
+    assert "hunter2" not in text

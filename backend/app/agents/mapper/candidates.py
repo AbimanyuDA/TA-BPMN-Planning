@@ -39,6 +39,8 @@ class Candidate:
     signals: tuple[str, ...]
     score: float
     cites_task: bool = False
+    # Reached in the code graph from code that cites the task: ranked before mere search hits.
+    anchored: bool = False
     key: str = ""  # c1, c2, ... assigned once the list is final
 
 
@@ -78,7 +80,7 @@ def _named_neighbours(graph: ActivityGraph, key: str, *, forward: bool) -> tuple
 
 def merge_candidates(found: Iterable[Candidate]) -> list[Candidate]:
     """One entry per target: the best score, a small bonus for each extra independent signal,
-    then the strongest few per layer, numbered c1, c2, ... in a stable order."""
+    then the strongest few per layer (code tied to the task's id first), numbered c1, c2, ..."""
     by_target: dict[str, Candidate] = {}
     for candidate in found:
         if candidate.layer not in MAPPED_LAYERS:
@@ -94,12 +96,13 @@ def merge_candidates(found: Iterable[Candidate]) -> list[Candidate]:
             signals=signals,
             score=min(1.0, max(current.score, candidate.score) + 0.05),
             cites_task=current.cites_task or candidate.cites_task,
+            anchored=current.anchored or candidate.anchored,
             excerpt=best.excerpt or current.excerpt or candidate.excerpt,
         )
     kept: list[Candidate] = []
     for layer in MAPPED_LAYERS:
         in_layer = [c for c in by_target.values() if c.layer == layer]
-        in_layer.sort(key=lambda c: (-c.score, c.target.key))
+        in_layer.sort(key=lambda c: (not (c.anchored or c.cites_task), -c.score, c.target.key))
         kept.extend(in_layer[:PER_LAYER])
     return [replace(c, key=f"c{index}") for index, c in enumerate(kept, start=1)]
 

@@ -6,32 +6,41 @@ normalisation, so a path that only looks like an API call creates no link.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
+
+from app.indexing.mounts import chi_route_blocks, fastapi_prefixes
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 
+# `r.Post("/x", h.create)`, also after middleware: `r.With(auth).Post(...)`.
 _CHI = re.compile(
-    r"\b\w+\.(Get|Post|Put|Patch|Delete|Head|Options)\(\s*\"(/[^\"]*)\"\s*,\s*([\w.]+)"
+    r"(?:\b\w+|\))\.(Get|Post|Put|Patch|Delete|Head|Options)"
+    r"\(\s*\"(/[^\"]{0,500})\"\s*,\s*([\w.]+)"
 )
-_CHI_METHOD = re.compile(r"\b\w+\.Method(?:Func)?\(\s*\"(\w+)\"\s*,\s*\"(/[^\"]*)\"\s*,\s*([\w.]+)")
+_CHI_METHOD = re.compile(
+    r"\b\w+\.Method(?:Func)?\(\s*\"(\w+)\"\s*,\s*\"(/[^\"]{0,500})\"\s*,\s*([\w.]+)"
+)
 _NET_HTTP = re.compile(
-    r"\.(?:HandleFunc|Handle)\(\s*\"(?:(GET|POST|PUT|PATCH|DELETE)\s+)?(/[^\"]*)\"\s*,\s*([\w.]+)"
+    r"\.(?:HandleFunc|Handle)\(\s*\"(?:(GET|POST|PUT|PATCH|DELETE)\s+)?(/[^\"]{0,500})\"\s*,\s*([\w.]+)"
 )
-_DECORATOR = re.compile(r"@\w+\.(get|post|put|patch|delete)\(\s*[\"'](/[^\"']*)[\"']")
+_DECORATOR = re.compile(r"@(\w+)\.(get|post|put|patch|delete)\(\s*[\"'](/[^\"']{0,500})[\"']")
 _EXPRESS = re.compile(
-    r"\b(?:app|router|server|r)\.(get|post|put|patch|delete)\(\s*[\"'`](/[^\"'`]*)[\"'`]"
+    r"\b(?:app|router|server|r)\.(get|post|put|patch|delete)\(\s*[\"'`](/[^\"'`]{0,500})[\"'`]"
 )
 _SERVER_FRAMEWORKS = re.compile(
     r"""from\s+["'](express|fastify|koa|hono|@koa/router)["']|require\(["']express["']\)"""
 )
 
-_PATH_LITERAL = re.compile(r"""(["'`])(/[^"'`\s]*)\1""")
+_PATH_LITERAL = re.compile(r"""(["'`])(/[^"'`\s]{0,500})\1""")
+# `method: "POST"`, or a call on an HTTP client (`api.post(`, `axios.get(`); a bare `.get(` is
+# far more often a map or a URLSearchParams.
 _METHOD_HINT = re.compile(
-    r"""method\s*:\s*["'](GET|POST|PUT|PATCH|DELETE)["']|\.(get|post|put|patch|delete)\s*\(""",
+    r"""method\s*:\s*["'](GET|POST|PUT|PATCH|DELETE)["']"""
+    r"""|\b(?:api|axios|http|client|fetcher|request|ky|instance|\$http)\.(get|post|put|patch|delete)\s*[<(]""",
     re.IGNORECASE,
 )
-_PARAM = re.compile(r"\$\{[^}]*\}|\{[^}/]*\}|:[A-Za-z_]\w*|<[^>/]*>")
+_PARAM = re.compile(r"\$\{[^}]{0,200}\}|\{[^}/]{0,200}\}|:[A-Za-z_]\w*|<[^>/]{0,200}>")
 _PREFIX = re.compile(r"^/api(?:/v\d+)?(?=/|$)")
 
 
@@ -77,14 +86,17 @@ def registrations(language: str, text: str) -> list[RouteRegistration]:
                     text, match.start(), match.group(1) or "ANY", match.group(2), match.group(3)
                 )
             )
+        blocks = chi_route_blocks(text)
+        found = [replace(reg, path=blocks.prefix(reg.line) + reg.path) for reg in found]
     elif language == "python":
+        prefixes = fastapi_prefixes(text)
         for match in _DECORATOR.finditer(text):
             found.append(
                 _registration(
                     text,
                     match.start(),
-                    match.group(1),
                     match.group(2),
+                    prefixes.get(match.group(1), "") + match.group(3),
                     _next_def(text, match.end()),
                 )
             )
@@ -110,10 +122,14 @@ def path_literals(text: str) -> list[PathLiteral]:
 
 
 def route_matches(literal: str, route: str) -> bool:
-    """Segment-wise equality where {} on either side matches any one segment."""
+    """Segment-wise equality where {} on either side matches any one segment, as long as at least
+    one real segment is equal: a route that is all parameters (`/{}`) matches nothing."""
     left, right = literal.split("/"), route.split("/")
-    return len(left) == len(right) and all(
-        a == b or "{}" in (a, b) for a, b in zip(left, right, strict=True)
+    if len(left) != len(right):
+        return False
+    pairs = list(zip(left, right, strict=True))
+    return all(a == b or "{}" in (a, b) for a, b in pairs) and any(
+        a == b and a not in ("", "{}") for a, b in pairs
     )
 
 
@@ -136,9 +152,13 @@ def _next_def(text: str, offset: int) -> str:
 
 
 def _method_near(lines: list[str], line: int) -> str | None:
-    """An HTTP method written next to the path (`method: "POST"` or `.post(`), if any."""
+    """An HTTP method written in the same statement as the path (`method: "POST"` or `.post(`):
+    on its line, or on the next two while the statement has not ended."""
     for number in range(line, min(line + 3, len(lines) + 1)):
-        match = _METHOD_HINT.search(lines[number - 1])
+        text = lines[number - 1]
+        match = _METHOD_HINT.search(text)
         if match:
             return (match.group(1) or match.group(2)).upper()
+        if text.rstrip().endswith((";", "}", ")")):
+            return None
     return None

@@ -48,7 +48,7 @@ def test_index_reports_stats_per_layer_and_links(api: TestClient, project_id: st
 
     stats = job["result"]["stats"]  # type: ignore[index]
     assert stats["by_layer"]["api"] >= 2 and stats["by_layer"]["ui"] >= 2
-    assert stats["skipped"]["secret"] >= 3
+    assert stats["skipped"]["secret"] >= 2 and stats["redacted_secrets"] >= 1
     assert stats["links"]["routes"] == 3
     status = api.get(f"/api/v1/projects/{project_id}/index").json()
     assert status["snapshot"]["status"] == "ready"

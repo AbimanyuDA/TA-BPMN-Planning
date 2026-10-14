@@ -102,7 +102,7 @@ def test_long_symbols_are_split_into_overlapping_chunks(tmp_path: Path) -> None:
     body = "\n".join(f"    x{i} := {i}" for i in range(400))
     path = tmp_path / "big.go"
     path.write_text(f"package main\n\nfunc Big() {{\n{body}\n}}\n")
-    file = ScannedFile("big.go", path, "go", path.stat().st_size, "h")
+    file = ScannedFile("big.go", path, "go", path.stat().st_size, "h", text=path.read_text())
 
     result = parse_file(file)
 
@@ -115,7 +115,7 @@ def test_long_symbols_are_split_into_overlapping_chunks(tmp_path: Path) -> None:
 def test_unparseable_or_unknown_files_fall_back_to_text_windows(tmp_path: Path) -> None:
     path = tmp_path / "Makefile"
     path.write_text("\n".join(f"target{i}:\n\techo {i}" for i in range(80)))
-    file = ScannedFile("Makefile", path, "text", path.stat().st_size, "h")
+    file = ScannedFile("Makefile", path, "text", path.stat().st_size, "h", text=path.read_text())
 
     result = parse_file(file)
 

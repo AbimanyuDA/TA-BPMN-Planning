@@ -8,10 +8,14 @@ the code excerpt it points to.
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 
 from app.core.layers import Layer
-from app.indexing.chunker import CodeSymbol, ParsedFile
-from app.indexing.imports import ImportResolver, called_names
+from app.indexing.calls import CallResolver, go_receiver
+from app.indexing.chunker import CodeSymbol
+from app.indexing.imports import ImportResolver
+from app.indexing.indexed import IndexedFile
+from app.indexing.mounts import Mounts, go_mounts
 from app.indexing.routes import (
     Source,
     handler_name,
@@ -20,24 +24,18 @@ from app.indexing.routes import (
     registrations,
     route_matches,
 )
-from app.indexing.scanner import ScannedFile
 
 _GENERIC_TRACE = re.compile(r"\b[A-Z]{2,6}-[A-Z]{2,6}-\d{3}\b")
 _WRITE = re.compile(
     r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO)\s+\"?([A-Za-z_]\w*)", re.IGNORECASE
 )
 _READ = re.compile(r"\b(?:FROM|JOIN)\s+\"?([A-Za-z_]\w*)", re.IGNORECASE)
-_CLASS_ATTR = re.compile(r"""\bclass(?:Name)?\s*=\s*(\{[^}]*\}|"[^"]*"|'[^']*')""")
+_CLASS_ATTR = re.compile(
+    r"""\bclass(?:Name)?\s*=\s*(\{[^}]{0,2000}\}|"[^"]{0,2000}"|'[^']{0,2000}')"""
+)
 _QUOTED = re.compile(r"""["'`]([^"'`]+)["'`]""")
 FRONTEND_LAYERS = frozenset({Layer.UI, Layer.API, Layer.STATE})
 FRONTEND_LANGUAGES = frozenset({"tsx", "typescript", "javascript", "vue", "svelte", "html"})
-
-
-@dataclass(frozen=True)
-class IndexedFile:
-    file: ScannedFile
-    layer: Layer
-    parsed: ParsedFile
 
 
 @dataclass(frozen=True)
@@ -78,8 +76,8 @@ def extract_links(
 ) -> CodeLinks:
     texts = {f.file.path: f.file.read_text() for f in files}
     lookup = _SymbolLookup(files)
-    routes = _routes(files, texts, lookup)
     resolver = ImportResolver(set(texts), texts)
+    routes = _routes(files, texts, lookup, go_mounts(texts, resolver))
     imports = _imports(files, resolver)
     links = CodeLinks(
         routes=tuple(routes),
@@ -91,7 +89,7 @@ def extract_links(
         style_uses=tuple(_style_uses(files, texts, lookup)),
         trace_mentions=tuple(_trace_mentions(files, texts, lookup, known_trace_ids)),
         imports=tuple(imports),
-        calls=tuple(_calls(files, texts, lookup, resolver, imports)),
+        calls=tuple(_calls(files, texts, resolver, imports)),
     )
     stats = {
         "routes": len({(r.method, r.normalised) for r in links.routes}),
@@ -143,27 +141,33 @@ class _SymbolLookup:
         return next((s for s in self.by_file.get(path, []) if s.name == name), None)
 
 
-def _routes(files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLookup) -> list[Route]:
+def _routes(
+    files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLookup, mounts: Mounts
+) -> list[Route]:
     routes = []
     for f in files:
         if f.layer == Layer.TEST:
             continue
         for reg in registrations(f.file.language, texts[f.file.path]):
             where = lookup.at(f.file.path, reg.line)
-            handler = (
-                lookup.in_file(f.file.path, handler_name(reg.handler)) if reg.handler else None
-            )
-            if where:
-                routes.append(
-                    Route(
-                        reg.method,
-                        reg.path,
-                        normalise_route(reg.path),
-                        "code",
-                        where.id,
-                        handler.id if handler else None,
-                    )
+            if not where:
+                continue
+            path = reg.path
+            if f.file.language == "go":
+                receiver = go_receiver(where)
+                path = mounts.go_prefix(f.file.path, receiver[1] if receiver else None, where.name)
+                path += reg.path
+            handler = _handler(lookup, f.file.path, reg.handler) if reg.handler else None
+            routes.append(
+                Route(
+                    reg.method,
+                    path,
+                    normalise_route(path),
+                    "code",
+                    where.id,
+                    handler.id if handler else None,
                 )
+            )
         for symbol in f.parsed.symbols:
             if symbol.kind == "api_operation":
                 method, _, path = symbol.name.partition(" ")
@@ -171,18 +175,40 @@ def _routes(files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLook
     return routes
 
 
+def _handler(lookup: _SymbolLookup, path: str, expression: str) -> CodeSymbol | None:
+    """The handler in the registering file, or else the only one of that name in its Go
+    package (routes are often registered in a router file apart from the handlers)."""
+    name = handler_name(expression)
+    found = lookup.in_file(path, name)
+    if found or not path.endswith(".go"):
+        return found
+    directory = str(PurePosixPath(path).parent)
+    same_package = [
+        s
+        for s in lookup.by_name.get(name, [])
+        if str(PurePosixPath(s.path).parent) == directory and not s.path.endswith("_test.go")
+    ]
+    return same_package[0] if len(same_package) == 1 else None
+
+
 def _requests(
     files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLookup, routes: list[Route]
 ) -> list[RouteRequest]:
     served = [r for r in routes if r.source == "code"]
+    # A file that registers routes is server code; its path literals are not requests.
+    registering = {r.symbol_id.split("::", 1)[0] for r in served}
     best: dict[tuple[str, str, str], RouteRequest] = {}
     for f in files:
-        if f.file.language not in FRONTEND_LANGUAGES or f.layer not in FRONTEND_LAYERS:
+        if (
+            f.file.language not in FRONTEND_LANGUAGES
+            or f.layer not in FRONTEND_LAYERS
+            or f.file.path in registering
+        ):
             continue
         for literal in path_literals(texts[f.file.path]):
             matches = [r for r in served if route_matches(literal.normalised, r.normalised)]
             if literal.method:
-                matches = [r for r in matches if r.method in (literal.method, "ANY")] or matches
+                matches = [r for r in matches if r.method in (literal.method, "ANY")]
             symbol = lookup.at(f.file.path, literal.line)
             if not symbol:
                 continue
@@ -281,78 +307,11 @@ def _imports(files: list[IndexedFile], resolver: ImportResolver) -> list[tuple[s
 def _calls(
     files: list[IndexedFile],
     texts: dict[str, str],
-    lookup: _SymbolLookup,
     resolver: ImportResolver,
     imports: list[tuple[str, str]],
 ) -> list[tuple[str, str, float]]:
-    imported: dict[str, set[str]] = defaultdict(set)
-    for source, target in imports:
-        imported[source].add(target)
-    interface_methods = _go_interface_methods(files, texts)
-    calls: set[tuple[str, str, float]] = set()
+    calls = CallResolver(files, texts, resolver, imports)
+    found: set[tuple[str, str, float]] = set()
     for f in files:
-        if f.parsed.parse_mode != "AST" or f.file.language in (
-            "css",
-            "scss",
-            "sql",
-            "markdown",
-            "yaml",
-            "json",
-        ):
-            continue
-        visible = {f.file.path} | imported[f.file.path]
-        if f.file.language == "go":
-            visible |= set(resolver.go_package(f.file.path))
-        lines = texts[f.file.path].splitlines()
-        for symbol in f.parsed.symbols:
-            if symbol.kind in ("module", "text_window"):
-                continue
-            body = "\n".join(lines[symbol.start_line - 1 : symbol.end_line])
-            for name in called_names(body) - {symbol.name}:
-                targets = [
-                    s
-                    for s in lookup.by_name.get(name, [])
-                    if s.path in visible and s.id != symbol.id
-                ]
-                if len(targets) == 1:
-                    calls.add((symbol.id, targets[0].id, 0.8))
-                elif not targets and any(name in interface_methods.get(v, ()) for v in visible):
-                    calls.update(
-                        (symbol.id, impl.id, 0.5) for impl in _implementations(lookup, name, f)
-                    )
-    return sorted(calls)
-
-
-_GO_INTERFACE = re.compile(r"type\s+\w+\s+interface\s*\{([^}]*)\}", re.DOTALL)
-_GO_INTERFACE_METHOD = re.compile(r"^\s*([A-Z]\w*)\s*\(", re.MULTILINE)
-MAX_IMPLEMENTATIONS = 3
-
-
-def _go_interface_methods(files: list[IndexedFile], texts: dict[str, str]) -> dict[str, set[str]]:
-    """Method names declared in Go interfaces, per file. Clean architecture calls repositories
-    through such interfaces, so a plain name lookup would stop at the use case."""
-    methods: dict[str, set[str]] = {}
-    for f in files:
-        if f.file.language == "go":
-            found = {
-                m
-                for body in _GO_INTERFACE.findall(texts[f.file.path])
-                for m in _GO_INTERFACE_METHOD.findall(body)
-            }
-            if found:
-                methods[f.file.path] = found
-    return methods
-
-
-def _implementations(lookup: _SymbolLookup, name: str, caller: IndexedFile) -> list[CodeSymbol]:
-    """Go methods with that name outside the caller's file; skipped when there are too many to
-    be a meaningful guess."""
-    candidates = [
-        s
-        for s in lookup.by_name.get(name, [])
-        if s.kind == "method"
-        and s.path.endswith(".go")
-        and not s.path.endswith("_test.go")
-        and s.path != caller.file.path
-    ]
-    return candidates if len(candidates) <= MAX_IMPLEMENTATIONS else []
+        found |= calls.calls(f, texts[f.file.path])
+    return sorted(found)

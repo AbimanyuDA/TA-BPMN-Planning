@@ -15,8 +15,9 @@ from anyio import to_thread
 from app.embedding.base import Embedder
 from app.graphstore.code import Neo4jCodeRepository
 from app.indexing.chunker import parse_file
+from app.indexing.indexed import IndexedFile
 from app.indexing.layers import classify
-from app.indexing.links import CodeLinks, IndexedFile, extract_links
+from app.indexing.links import CodeLinks, extract_links
 from app.indexing.scanner import ScanReport, scan
 from app.indexing.terms import search_terms
 from app.jobs.runner import JobContext
@@ -188,6 +189,7 @@ def _stats(
         "by_parse_mode": dict(Counter(f.parsed.parse_mode for f in files)),
         "skipped": dict(Counter(reason for _, reason in report.skipped)),
         "truncated": report.truncated,
+        "redacted_secrets": report.redactions,
         "links": links.stats,
     }
 

@@ -1,9 +1,7 @@
-"""Which files import which, and which functions call which.
+"""Which files import which.
 
 Imports are resolved for relative and `@/` TypeScript paths and for Go packages under the module
-in go.mod. A call becomes a link only when the called name is defined exactly once among the files
-the caller can see (its own file, its Go package, the files it imports); anything ambiguous is
-left out rather than guessed.
+in go.mod. Calls are resolved in `calls.py`, using these imports for what a caller can see.
 """
 
 import re
@@ -12,33 +10,6 @@ from pathlib import PurePosixPath
 
 _TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js")
 _GO_MODULE = re.compile(r"^module\s+(\S+)", re.MULTILINE)
-_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-_KEYWORDS = frozenset(
-    {
-        "if",
-        "for",
-        "switch",
-        "return",
-        "func",
-        "function",
-        "while",
-        "catch",
-        "new",
-        "typeof",
-        "super",
-        "await",
-        "async",
-        "def",
-        "class",
-        "print",
-        "len",
-        "make",
-        "append",
-        "string",
-        "int",
-        "error",
-    }
-)
 
 
 class ImportResolver:
@@ -67,6 +38,10 @@ class ImportResolver:
             return [target] if target else []
         return []
 
+    def go_import(self, spec: str) -> list[str]:
+        """The files of the package an import path names, if it is part of this repository."""
+        return self._go(f'"{spec}"') if spec else []
+
     def go_package(self, path: str) -> list[str]:
         return self._go_dirs.get(str(PurePosixPath(path).parent), [])
 
@@ -91,10 +66,6 @@ class ImportResolver:
         if normal in self._paths:
             return normal
         return next((normal + ext for ext in _TS_EXTENSIONS if normal + ext in self._paths), None)
-
-
-def called_names(text: str) -> set[str]:
-    return {name for name in _CALL.findall(text) if name not in _KEYWORDS}
 
 
 def _module_specifier(source: str) -> str:

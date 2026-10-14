@@ -1,17 +1,19 @@
 """Decides which files of a project may be read at all.
 
-Skipped: what .gitignore excludes, dependency and build folders, hidden files, lockfiles, binaries,
-files over the size limit, and anything that looks like a secret. A skipped file is only named in
-the report, never read into memory past the check.
+Skipped: what .gitignore excludes, dependency and build folders, hidden files, lockfiles, file types
+that are not source or text, binaries, files over the size limit, and secret files. Credentials
+inside the files that are kept are redacted (see `secrets.py`). A skipped file is only named in the
+report; its content is never kept.
 """
 
 import hashlib
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pathspec
+
+from app.indexing.secrets import ENV_TEMPLATES, is_secret_file, must_skip, redact
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 20_000
@@ -50,19 +52,6 @@ LOCKFILES = frozenset(
         "Gemfile.lock",
     }
 )
-ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
-SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".crt", ".der")
-SECRET_NAMES = frozenset(
-    {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".npmrc", ".netrc", ".pypirc"}
-)
-SECRET_CONTENT = re.compile(
-    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    rb"|\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
-    rb"|\bsk-[A-Za-z0-9-]{20,}"
-    rb"|\bAKIA[0-9A-Z]{16}\b"
-    rb"|\bgh[pousr]_[A-Za-z0-9]{36}\b"
-    rb"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-)
 LANGUAGES = {
     ".go": "go",
     ".ts": "typescript",
@@ -93,7 +82,21 @@ LANGUAGES = {
     ".graphql": "graphql",
     ".prisma": "prisma",
 }
-TEXT_NAMES = frozenset({"Dockerfile", "Makefile", "Procfile"})
+# Plain-text files that are worth indexing; anything else (logs, data dumps, images) is not read.
+TEXT_EXTENSIONS = {
+    ".txt": "text",
+    ".properties": "properties",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".conf": "ini",
+    ".xml": "xml",
+    ".gradle": "text",
+    ".tf": "text",
+}
+TEXT_NAMES = frozenset(
+    {"Dockerfile", "Makefile", "Procfile", "go.mod", "go.work", "Gemfile", "Pipfile", "Jenkinsfile"}
+)
+BINARY_PROBE = 8192
 
 
 @dataclass(frozen=True)
@@ -103,9 +106,12 @@ class ScannedFile:
     language: str
     size: int
     sha256: str
+    # Read once during the scan, with credentials already redacted; never re-read from disk.
+    text: str = field(repr=False, default="")
+    redactions: int = 0
 
     def read_text(self) -> str:
-        return self.absolute.read_bytes().decode("utf-8", errors="replace")
+        return self.text
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,10 @@ class ScanReport:
     files: tuple[ScannedFile, ...]
     skipped: tuple[tuple[str, str], ...] = field(default=())  # (path, reason)
     truncated: bool = False
+
+    @property
+    def redactions(self) -> int:
+        return sum(f.redactions for f in self.files)
 
 
 def scan(
@@ -143,18 +153,28 @@ def scan(
             if reason:
                 skipped.append((relative, reason))
                 continue
-            data = path.read_bytes()
-            content_reason = _content_reason(data)
-            if content_reason:
-                skipped.append((relative, content_reason))
+            data = _read_bounded(path, max_file_bytes)
+            if data is None:
+                skipped.append((relative, "too large"))
                 continue
+            if b"\x00" in data[:BINARY_PROBE]:
+                skipped.append((relative, "binary"))
+                continue
+            language = language_of(name)
+            text = data.decode("utf-8", errors="replace")
+            if must_skip(text):
+                skipped.append((relative, "secret"))
+                continue
+            clean, redactions = redact(text, language)
             files.append(
                 ScannedFile(
                     path=relative,
                     absolute=path,
-                    language=language_of(name),
+                    language=language,
                     size=len(data),
-                    sha256=hashlib.sha256(data).hexdigest(),
+                    sha256=hashlib.sha256(clean.encode()).hexdigest(),
+                    text=clean,
+                    redactions=redactions,
                 )
             )
             if len(files) >= max_files:
@@ -163,9 +183,20 @@ def scan(
 
 
 def language_of(name: str) -> str:
+    """The parser language, or "" for a file type that is not indexed."""
     if name in TEXT_NAMES:
         return "text"
-    return LANGUAGES.get(Path(name).suffix.lower(), "text")
+    if name in ENV_TEMPLATES:
+        return "dotenv"
+    suffix = Path(name).suffix.lower()
+    return LANGUAGES.get(suffix) or TEXT_EXTENSIONS.get(suffix, "")
+
+
+def _read_bounded(path: Path, max_bytes: int) -> bytes | None:
+    """At most max_bytes; None when the file is larger (it may have grown since the stat)."""
+    with path.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    return None if len(data) > max_bytes else data
 
 
 def _reason_to_skip(
@@ -173,9 +204,7 @@ def _reason_to_skip(
 ) -> str | None:
     if path.is_symlink() or not path.is_file():
         return "not a regular file"
-    if name.startswith(".env") and name not in ENV_TEMPLATES:
-        return "secret"
-    if name in SECRET_NAMES or name.lower().endswith(SECRET_SUFFIXES):
+    if is_secret_file(name):
         return "secret"
     if name.startswith(".") and name not in ENV_TEMPLATES:
         return "hidden"
@@ -183,16 +212,10 @@ def _reason_to_skip(
         return "gitignored"
     if name in LOCKFILES or name.endswith((".min.js", ".min.css", ".map")):
         return "generated"
+    if not language_of(name):
+        return "not a source or text file"
     if path.stat().st_size > max_bytes:
         return "too large"
-    return None
-
-
-def _content_reason(data: bytes) -> str | None:
-    if b"\x00" in data[:8192]:
-        return "binary"
-    if SECRET_CONTENT.search(data):
-        return "secret"
     return None
 
 

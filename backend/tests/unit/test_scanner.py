@@ -20,16 +20,14 @@ def test_indexes_source_and_skips_what_must_never_be_read(tmp_path: Path) -> Non
         "secrets/key.pem",
         "server.log",
         "frontend/logo.png",
-        "frontend/config.ts",
     ):
         assert never not in paths, never
     reasons = dict(report.skipped)
     assert reasons[".env"] == "secret"
     assert reasons["secrets/key.pem"] == "secret"
-    assert reasons["frontend/config.ts"] == "secret"
     assert reasons["build/"] == "gitignored"
     assert reasons["node_modules/"] == "dependency or build folder"
-    assert reasons["frontend/logo.png"] == "binary"
+    assert reasons["frontend/logo.png"] == "not a source or text file"
 
 
 def test_secret_values_never_appear_in_the_report(tmp_path: Path) -> None:
@@ -39,6 +37,8 @@ def test_secret_values_never_appear_in_the_report(tmp_path: Path) -> None:
 
     assert SECRET not in repr(report)
     assert all(SECRET not in f.read_text() for f in report.files)
+    config = next(f for f in report.files if f.path == "frontend/config.ts")
+    assert "sk-live" not in config.read_text() and config.redactions == 1
 
 
 def test_files_carry_language_size_and_hash(tmp_path: Path) -> None:

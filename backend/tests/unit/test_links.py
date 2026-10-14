@@ -3,8 +3,9 @@ from pathlib import Path
 import pytest
 
 from app.indexing.chunker import parse_file
+from app.indexing.indexed import IndexedFile
 from app.indexing.layers import classify
-from app.indexing.links import CodeLinks, IndexedFile, extract_links, normalise_route
+from app.indexing.links import CodeLinks, extract_links, normalise_route
 from app.indexing.scanner import scan
 from tests.repo_factory import make_repo
 

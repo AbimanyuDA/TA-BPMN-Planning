@@ -24,7 +24,9 @@ HANDLER_ROUTE = "POST /purchase-requests/{}/{}"
 def pick_everything(schema: Any, messages: list[Any]) -> MapperAnswer:
     """A model that accepts every candidate: shows what retrieval found, unfiltered."""
     ids = re.findall(r"^\[(c\d+)\]", messages[-1].content, flags=re.MULTILINE)
-    return MapperAnswer(picks=[Pick(candidate=i, confidence=0.8, reason="looks right") for i in ids])
+    return MapperAnswer(
+        picks=[Pick(candidate=i, confidence=0.8, reason="looks right") for i in ids]
+    )
 
 
 def make_client(test_settings: Settings, llm: Any = None) -> TestClient:
@@ -86,7 +88,11 @@ def test_mapping_starts_empty_for_every_task(api: TestClient, repo: Path) -> Non
 
     assert len(mapping["activities"]) == 13
     assert mapping["summary"] == {
-        "activities": 13, "decided": 0, "total": 91, "suggested": 0, "stale": 0,
+        "activities": 13,
+        "decided": 0,
+        "total": 91,
+        "suggested": 0,
+        "stale": 0,
     }
     assert mapping["snapshot_id"] and mapping["model"] is None and mapping["job"] is None
 
@@ -111,9 +117,12 @@ def test_manual_link_resolves_to_the_handler(api: TestClient, repo: Path) -> Non
     link = created.json()
     assert link["target"]["ref"] == HANDLER_ROUTE
     assert link["location"]["symbol"] == "prAction" and not link["stale"]
-    assert layer(api.get(f"/api/v1/processes/{process_id}/mapping").json(), "PUR-PR-002", "api")[
-        "state"
-    ] == "confirmed"
+    assert (
+        layer(api.get(f"/api/v1/processes/{process_id}/mapping").json(), "PUR-PR-002", "api")[
+            "state"
+        ]
+        == "confirmed"
+    )
 
 
 def test_unknown_code_and_missing_index_are_clear_errors(api: TestClient, repo: Path) -> None:
@@ -175,13 +184,15 @@ def test_suggest_with_a_model_follows_the_code_graph(
         for name in ("ui", "api", "usecase", "db", "test")
     }
     assert HANDLER_ROUTE in refs["api"]
-    assert "backend/internal/purchasing/application/service.go::SubmitPurchaseRequest" in refs[
-        "usecase"
-    ]
+    assert (
+        "backend/internal/purchasing/application/service.go::SubmitPurchaseRequest"
+        in refs["usecase"]
+    )
     assert "purchase_requests" in refs["db"]
-    assert "frontend/features/purchasing/purchase-request-panel.tsx::PurchaseRequestPanel" in refs[
-        "ui"
-    ]
+    assert (
+        "frontend/features/purchasing/purchase-request-panel.tsx::PurchaseRequestPanel"
+        in refs["ui"]
+    )
     prompt = llm.calls[0][-1].content
     assert 'Step: PUR-PR-002 "Submit purchase request"' in prompt
 
@@ -256,3 +267,33 @@ def test_llm_status_never_returns_keys(api: TestClient) -> None:
     assert all(not r["ready"] and "GOOGLE_API_KEY" in r["problem"] for r in roles)
     checked = api.post("/api/v1/llm/check").json()["roles"]
     assert all(not r["ok"] for r in checked)
+
+
+def test_a_task_cited_only_in_the_store_reaches_its_route(
+    graph: Neo4jGraphStore, test_settings: Settings, repo: Path
+) -> None:
+    store = repo / "backend/internal/purchasing/adapter/postgres/store.go"
+    store.write_text(
+        store.read_text().replace(
+            "func (s Store) Insert(",
+            "// Insert writes the receipt (PUR-GR-002).\nfunc (s Store) Insert(",
+        )
+    )
+    with make_client(test_settings, ScriptedLLM(pick_everything)) as api:
+        _, process_id = setup_project(api, repo)
+        wait(
+            api,
+            api.post(
+                f"/api/v1/processes/{process_id}/mapping/suggest",
+                json={"activity_ids": ["PUR-GR-002"]},
+            ).json(),
+        )
+        mapping = api.get(f"/api/v1/processes/{process_id}/mapping").json()
+
+    refs = {
+        link["target"]["ref"]
+        for lv in next(a for a in mapping["activities"] if a["id"] == "PUR-GR-002")["layers"]
+        for link in lv["links"]
+    }
+    assert "backend/internal/purchasing/application/service.go::CreatePurchaseRequest" in refs
+    assert "POST /purchase-requests" in refs

@@ -305,13 +305,21 @@ def _sql_statement(file: ScannedFile, lines: list[str], start: int, end: int) ->
 
 # --- Markdown ---------------------------------------------------------------------------------
 
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+def _heading(line: str) -> str | None:
+    """The title of an ATX heading (`## Title ##`), without regex backtracking on long lines."""
+    if not line.startswith("#"):
+        return None
+    hashes = len(line) - len(line.lstrip("#"))
+    rest = line[hashes:]
+    if hashes > 6 or not rest[:1].isspace():
+        return None
+    title = rest.strip().rstrip("#").strip()
+    return title or None
 
 
 def _markdown_symbols(file: ScannedFile, lines: list[str]) -> list[CodeSymbol]:
-    starts = [
-        (n, m.group(2)) for n, line in enumerate(lines, start=1) if (m := _HEADING.match(line))
-    ]
+    starts = [(n, title) for n, line in enumerate(lines, start=1) if (title := _heading(line))]
     if not starts:
         return []
     symbols = []
