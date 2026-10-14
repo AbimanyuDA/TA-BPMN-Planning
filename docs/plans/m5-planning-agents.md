@@ -94,3 +94,24 @@ stay in English.
   against neo4j-test.
 - E2E: generate a plan from the workspace with the scripted model, then read it and export it.
 - A real run on Simple-ERP with Gemini, checked by hand, before calling M5 done.
+
+## What the first real runs changed
+
+Runs on Simple-ERP with Gemini (inserting "Check budget" into P2P) showed three gaps, each closed
+with something deterministic rather than a longer prompt:
+
+- **The database refused the plan.** The first plans added a `BUDGET_CHECKED` status in code
+  only, but `purchase_requests.status` has a `CHECK (status IN (...))` constraint. Evidence now
+  includes the tables the linked code reaches (through calls, up to three hops) with their
+  `CREATE TABLE` and every `ALTER TABLE` migration. `app/plans/contracts.py` then flags any value
+  a sketch writes to such a column without a migration step that allows it, and sends the
+  db+state group back once. The next run planned migration `000010_...` with its down file.
+- **Required items were waved off.** The analyst once marked the screen of a user task "not
+  applicable". For inserted or added tasks, a user task's screen, endpoint and transition, and a
+  service task's automation and transition, cannot be excused. Items still missing after
+  planning go back to their group once, like high review findings.
+- **Timeouts.** Planner calls with thinking and long sketches took up to 160 s; the call timeout
+  is now 300 s (`LLM_TIMEOUT_SECONDS`).
+
+Plans vary between runs because Gemini 3 runs at its default temperature, as Google advises.
+Evaluation (E3) therefore repeats each scenario and reports the spread.

@@ -19,8 +19,8 @@ code for evidence and write the plan. The full design is in [docs/design.md](doc
 | M2 | BPMN → activity graph, diff, impact rules, editor with live diff | done |
 | M3 | Code indexing, cross-layer links, hybrid search | done |
 | M4 | LLM providers, mapping agent, baseline mapping UI | done |
-| M5 | Planning agents and plan view | next |
-| M6 | Plan revision chat, evaluation harness | |
+| M5 | Planning agents and plan view | done |
+| M6 | Plan revision chat, evaluation harness | next |
 
 ## Requirements
 

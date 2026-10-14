@@ -251,3 +251,40 @@ Models are configured per role in `.env` as `provider:model` (`MODEL_FAST`, `MOD
 |---|---|---|
 | GET | `/llm/status` | `200 { roles: [{ role, setting, model, provider, ready, problem }] }` |
 | POST | `/llm/check` | `200 { roles: [{ role, model, ok, message }] }`, one tiny call per distinct model |
+
+## Change plans
+
+A plan is made for the process's saved draft, as a background job. It is immutable; every run
+makes a new version.
+
+```ts
+PlanRequest = {
+  confirmed: { [old_key]: new_key },     // the match decisions from the changes panel
+  rejected: [old_key, new_key][],
+  gateway_notes: { [gateway_id]: string } // how unclear gateways should behave
+}
+Plan = {
+  id, process_id, version, status: "complete" | "partial", snapshot_id, language, summary,
+  changes: [{ id, type, summary, needs_human }],
+  steps: [{
+    id, change_ids, layer, action: "CREATE" | "MODIFY" | "DELETE",
+    target: { path, symbol | null }, title, description, rationale,
+    evidence: [{ id, path, start_line, end_line, quote, kind, symbol, layer }],
+    code_sketch: { language, content } | null,
+    depends_on, acceptance_criteria, confidence, trust, checklist_items
+  }],
+  checklist_coverage: [{ change_id, item_id, layer, text, status, step_ids, reason }],
+  review: { findings: [{ severity, message, step_ids, layer }], passed_checks },
+  validation: { dropped: [{ what, reason, detail }], notes },   // what the validator removed
+  assumptions, open_questions, risks, user_constraints,
+  run: { models, prompt_version, input_tokens, output_tokens, calls, latency_ms, trace },
+  created_at
+}
+```
+
+| Method | Path | Success |
+|---|---|---|
+| POST | `/processes/{id}/plans` | `202 Job` (kind `plan:{process_id}`); `409 NO_DRAFT`, `409 NO_CHANGES`, `409 INDEX_MISSING`, `409 PLAN_BLOCKED` with `details.blockers: [{ kind, id, message }]`, `503 LLM_NOT_CONFIGURED` |
+| GET | `/processes/{id}/plans` | `200 { items: [{ id, version, status, created_at, steps, changes, missing }], job }` |
+| GET | `/plans/{id}` | `200 Plan`; `404 PLAN_NOT_FOUND` |
+| GET | `/plans/{id}/markdown` | `200 text/markdown`, the plan rendered from its JSON |

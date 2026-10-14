@@ -1,0 +1,150 @@
+import { Download } from "lucide-react";
+import { useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { Alert } from "@/components/ui/Alert";
+import { Button } from "@/components/ui/Button";
+import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
+import { Select } from "@/components/ui/Select";
+import { Status } from "@/components/ui/Status";
+import { downloadJson } from "@/features/mapping/transfer";
+import { ApiError, errorMessage } from "@/lib/api/errors";
+import { usePlan, usePlans } from "@/lib/api/planQueries";
+import { getPlanMarkdown } from "@/lib/api/plans";
+import { useProcess, useProject } from "@/lib/api/queries";
+import { PLAN_LAYER_ORDER, type Plan } from "@/lib/api/types";
+import { formatDateTime } from "@/lib/format";
+import { t } from "@/messages/en";
+import { PlanOverview } from "./PlanOverview";
+import { PlanTrace } from "./PlanTrace";
+import { StepCard } from "./StepCard";
+
+type Tab = "overview" | "steps" | "trace";
+const TABS: Tab[] = ["overview", "steps", "trace"];
+
+export function PlanPage() {
+  const { planId = "" } = useParams();
+  const plan = usePlan(planId);
+
+  if (plan.isPending) {
+    return <div className="h-[560px] animate-pulse rounded-card bg-gray-25" aria-busy="true" aria-label={t.common.loading} />;
+  }
+  if (plan.isError) {
+    const missing = plan.error instanceof ApiError && plan.error.status === 404;
+    return <Alert tone={missing ? "warning" : "error"} title={t.common.loadFailed}>{errorMessage(plan.error)}</Alert>;
+  }
+  return <PlanView plan={plan.data} />;
+}
+
+function PlanView({ plan }: { plan: Plan }) {
+  const process = useProcess(plan.process_id);
+  const project = useProject(process.data?.project_id ?? "", Boolean(process.data));
+  const versions = usePlans(plan.process_id);
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const tab: Tab = TABS.includes(params.get("tab") as Tab) ? (params.get("tab") as Tab) : "overview";
+  const [exportError, setExportError] = useState<string | null>(null);
+  const done = plan.checklist_coverage.filter((c) => c.status === "addressed").length;
+  const na = plan.checklist_coverage.filter((c) => c.status === "not_applicable").length;
+  const missing = plan.checklist_coverage.length - done - na;
+  const processName = process.data?.name ?? "…";
+
+  async function exportMarkdown() {
+    setExportError(null);
+    try {
+      const text = await getPlanMarkdown(plan.id);
+      const url = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `plan-v${plan.version}.md`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setExportError(errorMessage(error));
+    }
+  }
+
+  return (
+    <>
+      <PageHeader
+        crumbs={[
+          { label: t.projects.title, to: "/" },
+          { label: project.data?.name ?? "…", to: process.data ? `/projects/${process.data.project_id}` : undefined },
+          { label: processName, to: `/processes/${plan.process_id}` },
+          { label: t.plans.crumb(plan.version) },
+        ]}
+        title={t.plans.title(plan.version)}
+        actions={
+          <>
+            {(versions.data?.items.length ?? 0) > 1 && (
+              <Select
+                aria-label={t.plans.version}
+                value={plan.id}
+                onChange={(event) => navigate(`/plans/${event.target.value}`)}
+                className="w-56"
+              >
+                {versions.data?.items.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {t.plans.versionOption(v.version, formatDateTime(v.created_at))}
+                  </option>
+                ))}
+              </Select>
+            )}
+            <Button variant="secondary" icon={Download} onClick={() => void exportMarkdown()}>
+              {t.plans.exportMarkdown}
+            </Button>
+            <Button variant="secondary" icon={Download} onClick={() => downloadJson(plan, `plan-v${plan.version}.json`)}>
+              {t.plans.exportJson}
+            </Button>
+          </>
+        }
+      />
+
+      <div className="mb-5 flex flex-wrap items-center gap-x-6 gap-y-2">
+        <Status tone={plan.status === "complete" ? "success" : "warning"}>{t.plans.status[plan.status]}</Status>
+        <span className="text-small text-ink">{t.plans.counts(plan.steps.length, plan.changes.length)}</span>
+        <span className="text-small text-ink-2">{t.plans.coverageCounts(done, na, missing)}</span>
+        <span className="text-small text-ink-3">{formatDateTime(plan.created_at)}</span>
+      </div>
+      {plan.status === "partial" && <Alert tone="warning" title={t.plans.partialNote} className="mb-5" />}
+      {exportError && <Alert tone="error" title={exportError} className="mb-5" />}
+
+      <SegmentedTabs
+        tabs={TABS.map((value) => ({ value, label: t.plans.tabs[value] }))}
+        value={tab}
+        onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
+        label={t.plans.tabsLabel}
+        idPrefix="plan"
+      />
+
+      <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
+        {tab === "overview" && <PlanOverview plan={plan} />}
+        {tab === "steps" && <Steps plan={plan} />}
+        {tab === "trace" && <PlanTrace plan={plan} />}
+      </div>
+    </>
+  );
+}
+
+function Steps({ plan }: { plan: Plan }) {
+  return (
+    <div className="flex flex-col gap-8">
+      {PLAN_LAYER_ORDER.map((layer) => {
+        const steps = plan.steps.filter((s) => s.layer === layer);
+        if (steps.length === 0) return null;
+        return (
+          <section key={layer} aria-labelledby={`layer-${layer}`}>
+            <h2 id={`layer-${layer}`} className="mb-3 text-h3 text-heading">
+              {t.layers[layer]}
+            </h2>
+            <div className="flex flex-col gap-4">
+              {steps.map((step) => (
+                <StepCard key={step.id} step={step} />
+              ))}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
+}

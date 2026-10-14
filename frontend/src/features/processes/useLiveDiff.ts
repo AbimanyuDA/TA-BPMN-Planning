@@ -9,6 +9,8 @@ const DEBOUNCE_MS = 500;
 
 interface LiveDiff {
   diff: DiffResult | undefined;
+  /** The match decisions so far, sent along when a plan is made. */
+  decisions: { confirmed: Record<string, string>; rejected: [string, string][] };
   comparing: boolean;
   error: string | null;
   decide: (pair: AmbiguousPair, same: boolean) => void;
@@ -36,6 +38,7 @@ export function useLiveDiff(processId: string, xml: string | null): LiveDiff {
   return {
     reset,
     diff: query.data,
+    decisions: { confirmed, rejected },
     comparing: query.isFetching || settled !== xml,
     error: query.error ? errorMessage(query.error) : null,
     decide,

@@ -363,3 +363,119 @@ export interface LlmRole {
 export interface LlmCheck {
   roles: { role: string; model: string; ok: boolean; message: string }[];
 }
+
+// --- change plans ---------------------------------------------------------------------------
+
+export const PLAN_LAYER_ORDER = ["db", "state", "usecase", "api", "ui", "style", "test"] as const;
+export type PlanLayer = (typeof PLAN_LAYER_ORDER)[number];
+export type PlanAction = "CREATE" | "MODIFY" | "DELETE";
+export type Trust = "confirmed_baseline" | "suggested" | "inferred";
+export type CoverageStatus = "addressed" | "not_applicable" | "missing";
+export type Severity = "high" | "medium" | "low";
+
+export interface PlanEvidence {
+  id: string;
+  path: string;
+  start_line: number;
+  end_line: number;
+  quote: string;
+  kind: "baseline" | "suggested" | "graph" | "search" | "exemplar";
+  symbol: string | null;
+  layer: string | null;
+}
+
+export interface PlanStep {
+  id: string;
+  change_ids: string[];
+  layer: PlanLayer;
+  action: PlanAction;
+  target: { path: string; symbol: string | null };
+  title: string;
+  description: string;
+  rationale: string;
+  evidence: PlanEvidence[];
+  code_sketch: { language: string; content: string } | null;
+  depends_on: string[];
+  acceptance_criteria: string[];
+  confidence: number;
+  trust: Trust;
+  checklist_items: string[];
+}
+
+export interface PlanCoverage {
+  change_id: string;
+  item_id: string;
+  layer: PlanLayer;
+  text: string;
+  status: CoverageStatus;
+  step_ids: string[];
+  reason: string | null;
+}
+
+export interface PlanFinding {
+  severity: Severity;
+  message: string;
+  step_ids: string[];
+  layer: PlanLayer | null;
+}
+
+export interface PlanTraceEntry {
+  node: string;
+  summary: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  calls: number;
+}
+
+export interface Plan {
+  id: string;
+  process_id: string;
+  version: number;
+  parent_version: number | null;
+  status: "complete" | "partial";
+  snapshot_id: string;
+  language: string;
+  summary: string;
+  changes: { id: string; type: string; summary: string; needs_human: boolean }[];
+  assumptions: string[];
+  open_questions: string[];
+  risks: string[];
+  user_constraints: string[];
+  steps: PlanStep[];
+  checklist_coverage: PlanCoverage[];
+  review: { findings: PlanFinding[]; passed_checks: string[] };
+  validation: { dropped: { what: string; reason: string; detail: string }[]; notes: string[] };
+  run: {
+    models: Record<string, string>;
+    prompt_version: string;
+    input_tokens: number;
+    output_tokens: number;
+    calls: number;
+    latency_ms: number;
+    trace: PlanTraceEntry[];
+  };
+  created_at: string;
+}
+
+export interface PlanListItem {
+  id: string;
+  version: number;
+  status: "complete" | "partial";
+  created_at: string;
+  steps: number;
+  changes: number;
+  missing: number;
+}
+
+export interface PlanBlocker {
+  kind: "ambiguous_pair" | "gateway_note";
+  id: string;
+  message: string;
+}
+
+export interface PlanRequest {
+  confirmed: Record<string, string>;
+  rejected: [string, string][];
+  gateway_notes: Record<string, string>;
+}

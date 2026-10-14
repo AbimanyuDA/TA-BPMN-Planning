@@ -21,6 +21,7 @@ import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
 import { t } from "@/messages/en";
 import { BpmnCanvas, type BpmnCanvasHandle } from "./BpmnCanvas";
+import { PlanBar } from "@/features/plans/PlanBar";
 import { ChangesPanel } from "./ChangesPanel";
 import { LeaveGuard } from "./LeaveGuard";
 import { markersFor } from "./markers";
@@ -145,6 +146,12 @@ function Workspace({ process }: { process: Process }) {
         <SaveStatus dirty={dirty} process={process} />
       </div>
 
+      <PlanBar
+        processId={process.id}
+        draftSaved={Boolean(process.draft) && !dirty}
+        undecided={live.diff?.matching.ambiguous.length ?? 0}
+        decisions={live.decisions}
+      />
       {save.isError && <Alert tone="error" title={errorMessage(save.error)} className="mb-3" />}
       {importError && <Alert tone="error" title={t.workspace.importFailed} className="mb-3">{importError}</Alert>}
 
