@@ -1,14 +1,30 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listDirectories } from "./fs";
 import { getHealth } from "./health";
+import { fingerprint } from "@/lib/hash";
+import {
+  addProcess,
+  deleteProcess,
+  diffProcess,
+  discardDraft,
+  getProcess,
+  getProcessXml,
+  listBpmnFiles,
+  listProcesses,
+  saveDraft,
+} from "./processes";
 import { createProject, deleteProject, getProject, listProjects, updateProject } from "./projects";
-import type { ProjectUpdate } from "./types";
+import type { DiffRequest, ProcessCreate, ProjectUpdate, VersionKind } from "./types";
 
 export const queryKeys = {
   health: ["health"] as const,
   projects: ["projects"] as const,
   project: (id: string) => ["projects", id] as const,
   directories: (path: string | undefined) => ["directories", path ?? "~"] as const,
+  bpmnFiles: (projectId: string) => ["projects", projectId, "bpmn-files"] as const,
+  processes: (projectId: string) => ["projects", projectId, "processes"] as const,
+  process: (id: string) => ["processes", id] as const,
+  processXml: (id: string, version: VersionKind) => ["processes", id, "xml", version] as const,
 };
 
 export function useHealth() {
@@ -19,8 +35,8 @@ export function useProjects() {
   return useQuery({ queryKey: queryKeys.projects, queryFn: listProjects });
 }
 
-export function useProject(id: string) {
-  return useQuery({ queryKey: queryKeys.project(id), queryFn: () => getProject(id) });
+export function useProject(id: string, enabled = true) {
+  return useQuery({ queryKey: queryKeys.project(id), queryFn: () => getProject(id), enabled });
 }
 
 export function useDirectories(path: string | undefined, enabled: boolean) {
@@ -61,5 +77,84 @@ export function useDeleteProject() {
       client.removeQueries({ queryKey: queryKeys.project(id) });
       return client.invalidateQueries({ queryKey: queryKeys.projects });
     },
+  });
+}
+
+export function useBpmnFiles(projectId: string, enabled: boolean) {
+  return useQuery({ queryKey: queryKeys.bpmnFiles(projectId), queryFn: () => listBpmnFiles(projectId), enabled });
+}
+
+export function useProcesses(projectId: string) {
+  return useQuery({ queryKey: queryKeys.processes(projectId), queryFn: () => listProcesses(projectId) });
+}
+
+export function useAddProcess(projectId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (data: ProcessCreate) => addProcess(projectId, data),
+    onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.processes(projectId) }),
+  });
+}
+
+export function useProcess(id: string) {
+  return useQuery({ queryKey: queryKeys.process(id), queryFn: () => getProcess(id) });
+}
+
+export function useProcessXml(id: string, version: VersionKind, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.processXml(id, version),
+    queryFn: () => getProcessXml(id, version),
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
+export function useSaveDraft(id: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (xml: string) => saveDraft(id, xml),
+    onSuccess: (process, xml) => {
+      client.setQueryData(queryKeys.process(id), process);
+      client.setQueryData(queryKeys.processXml(id, "draft"), xml);
+      return client.invalidateQueries({ queryKey: queryKeys.processes(process.project_id) });
+    },
+  });
+}
+
+export function useDiscardDraft(id: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => discardDraft(id),
+    onSuccess: (process) => {
+      client.setQueryData(queryKeys.process(id), process);
+      client.removeQueries({ queryKey: queryKeys.processXml(id, "draft") });
+      return client.invalidateQueries({ queryKey: queryKeys.processes(process.project_id) });
+    },
+  });
+}
+
+export function useDeleteProcess(projectId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: deleteProcess,
+    onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.processes(projectId) }),
+  });
+}
+
+/** Diff of `body.to_xml` against the baseline. Keyed by content, so an unchanged diagram is not re-sent. */
+export function useDiff(processId: string, body: DiffRequest | null) {
+  return useQuery({
+    queryKey: [
+      "diff",
+      processId,
+      body ? fingerprint(body.to_xml) : null,
+      body?.confirmed ?? {},
+      body?.rejected ?? [],
+    ],
+    queryFn: ({ signal }) => diffProcess(processId, body as DiffRequest, signal),
+    enabled: body !== null,
+    staleTime: Infinity,
+    placeholderData: keepPreviousData,
+    retry: false,
   });
 }

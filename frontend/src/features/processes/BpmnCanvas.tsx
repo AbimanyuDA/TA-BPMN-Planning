@@ -1,0 +1,167 @@
+import "bpmn-js/dist/assets/diagram-js.css";
+import "bpmn-js/dist/assets/bpmn-js.css";
+import "bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import type BaseViewer from "bpmn-js/lib/BaseViewer";
+import { cn } from "@/lib/cn";
+
+export type MarkerKind = "added" | "changed" | "review";
+
+export interface BpmnCanvasHandle {
+  focus: (elementId: string) => void;
+}
+
+interface BpmnCanvasProps {
+  xml: string;
+  mode: "edit" | "view";
+  markers?: Record<string, MarkerKind[]>;
+  onChange?: (xml: string) => void;
+  onError?: (message: string) => void;
+  label: string;
+  className?: string;
+}
+
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+interface Viewbox extends Box {
+  scale: number;
+  inner: Box;
+  outer: Box;
+}
+interface Canvas {
+  zoom: (level?: string | number) => number;
+  viewbox: (box?: Box) => Viewbox;
+  addMarker: (element: unknown, marker: string) => void;
+  removeMarker: (element: unknown, marker: string) => void;
+  scrollToElement: (element: unknown) => void;
+}
+interface ElementRegistry {
+  get: (id: string) => unknown;
+}
+
+// Below this scale task labels become unreadable; wide processes are scrolled instead.
+const MIN_READABLE_SCALE = 0.6;
+// Width of the modeler's palette, kept clear so no shape starts underneath it.
+const PALETTE_CLEARANCE = 120;
+
+function fitReadable(canvas: Canvas, editing: boolean) {
+  canvas.zoom("fit-viewport");
+  const view = canvas.viewbox();
+  const scale = Math.max(Math.min(view.scale, 1), MIN_READABLE_SCALE);
+  const left = editing ? PALETTE_CLEARANCE / scale : 24 / scale;
+  canvas.viewbox({
+    x: view.inner.x - left,
+    y: view.inner.y - 24 / scale,
+    width: view.outer.width / scale,
+    height: view.outer.height / scale,
+  });
+}
+
+const MARKER_CLASS: Record<MarkerKind, string> = {
+  added: "cp-added",
+  changed: "cp-changed",
+  review: "cp-review",
+};
+
+/**
+ * The only component that touches bpmn-js. The diagram is imported once per `xml` value; edits flow
+ * out through `onChange` with the exported XML.
+ */
+export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function BpmnCanvas(
+  { xml, mode, markers = {}, onChange, onError, label, className },
+  ref,
+) {
+  const container = useRef<HTMLDivElement>(null);
+  const instance = useRef<BaseViewer | null>(null);
+  const applied = useRef<Record<string, MarkerKind[]>>({});
+  const [ready, setReady] = useState(0);
+  const onChangeRef = useRef(onChange);
+  const onErrorRef = useRef(onError);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+    onErrorRef.current = onError;
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    let viewer: BaseViewer | null = null;
+
+    async function load() {
+      const Viewer =
+        mode === "edit"
+          ? (await import("bpmn-js/lib/Modeler")).default
+          : (await import("bpmn-js/lib/NavigatedViewer")).default;
+      if (cancelled || !container.current) return;
+      viewer = new Viewer({ container: container.current });
+      instance.current = viewer;
+      try {
+        await viewer.importXML(xml);
+        if (cancelled) return;
+        fitReadable(viewer.get<Canvas>("canvas"), mode === "edit");
+        applied.current = {};
+        setReady((n) => n + 1);
+      } catch (error) {
+        onErrorRef.current?.(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      if (mode === "edit") {
+        viewer.on("commandStack.changed", async () => {
+          const result = await viewer?.saveXML({ format: true });
+          if (!cancelled && result?.xml) onChangeRef.current?.(result.xml);
+        });
+      }
+    }
+
+    void load();
+    return () => {
+      cancelled = true;
+      viewer?.destroy();
+      instance.current = null;
+    };
+  }, [xml, mode]);
+
+  useEffect(() => {
+    const viewer = instance.current;
+    if (!viewer) return;
+    const canvas = viewer.get<Canvas>("canvas");
+    const registry = viewer.get<ElementRegistry>("elementRegistry");
+    const toggle = (set: Record<string, MarkerKind[]>, add: boolean) => {
+      for (const [id, kinds] of Object.entries(set)) {
+        const element = registry.get(id);
+        if (!element) continue;
+        for (const kind of kinds) {
+          if (add) canvas.addMarker(element, MARKER_CLASS[kind]);
+          else canvas.removeMarker(element, MARKER_CLASS[kind]);
+        }
+      }
+    };
+    toggle(applied.current, false);
+    toggle(markers, true);
+    applied.current = markers;
+  }, [markers, ready]);
+
+  useImperativeHandle(ref, () => ({
+    focus(elementId: string) {
+      const viewer = instance.current;
+      const element = viewer?.get<ElementRegistry>("elementRegistry").get(elementId);
+      if (!viewer || !element) return;
+      const canvas = viewer.get<Canvas>("canvas");
+      canvas.scrollToElement(element);
+      canvas.addMarker(element, "cp-focus");
+      window.setTimeout(() => canvas.removeMarker(element, "cp-focus"), 1600);
+    },
+  }));
+
+  return (
+    <div
+      ref={container}
+      role="region"
+      aria-label={label}
+      className={cn("bpmn-canvas h-full min-h-[480px] w-full bg-white", className)}
+    />
+  );
+});

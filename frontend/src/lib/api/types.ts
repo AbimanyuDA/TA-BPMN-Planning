@@ -56,3 +56,112 @@ export interface Health {
   status: "ok" | "degraded";
   neo4j: "up" | "down" | "auth_failed";
 }
+
+// Processes and diffs (M2)
+
+export type VersionKind = "baseline" | "draft";
+
+export interface BpmnFile {
+  path: string;
+  processes: { id: string; name: string }[];
+  error: string | null;
+}
+
+export interface ProcessVersion {
+  id: string;
+  kind: VersionKind;
+  xml_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Process {
+  id: string;
+  project_id: string;
+  bpmn_process_id: string;
+  name: string;
+  source_path: string | null;
+  created_at: string;
+  baseline: ProcessVersion;
+  draft: ProcessVersion | null;
+}
+
+export interface ProcessCreate {
+  source_path?: string;
+  xml?: string;
+  file_name?: string;
+  bpmn_process_id: string;
+  name?: string;
+}
+
+export type ChecklistLayer = "ui" | "style" | "api" | "usecase" | "db" | "state" | "test";
+
+export interface ChecklistItem {
+  id: string;
+  layer: ChecklistLayer;
+  text: string;
+}
+
+export type ChangeCategory = "node" | "relation" | "data" | "actor" | "composite";
+
+export interface Change {
+  id: string;
+  type: string;
+  category: ChangeCategory;
+  summary: string;
+  old_key: string | null;
+  new_key: string | null;
+  details: Record<string, unknown>;
+  needs_human: boolean;
+  parts: string[];
+  covered_by: string | null;
+  checklist: ChecklistItem[];
+}
+
+export interface MatchPair {
+  old_key: string;
+  new_key: string;
+  method: "confirmed" | "id" | "name" | "semantic";
+  score: number | null;
+}
+
+export interface AmbiguousPair {
+  old_key: string;
+  new_key: string;
+  old_name: string;
+  new_name: string;
+  score: number;
+}
+
+export interface GatewayRule {
+  element_id: string;
+  element_type: string;
+  category: "structural" | "stack" | "review";
+  rule_id: string | null;
+  rule_name: string;
+  paired_with: string | null;
+  change_pattern: "skip" | "redo" | null;
+  stack: string | null;
+  needs_human_review: boolean;
+  rationale: string;
+  citation: string;
+}
+
+export interface DiffResult {
+  matching: {
+    pairs: MatchPair[];
+    ambiguous: AmbiguousPair[];
+    unmatched_old: string[];
+    unmatched_new: string[];
+    warnings: string[];
+  };
+  changes: Change[];
+  relations: GatewayRule[];
+  warnings: string[];
+}
+
+export interface DiffRequest {
+  to_xml: string;
+  confirmed: Record<string, string>;
+  rejected: [string, string][];
+}

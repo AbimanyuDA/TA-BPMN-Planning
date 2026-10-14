@@ -16,8 +16,8 @@ code for evidence and write the plan. The full design is in [docs/design.md](doc
 | Milestone | Scope | State |
 |---|---|---|
 | M1 | Projects, folder browser, app shell, Neo4j | done |
-| M2 | BPMN → activity graph, diff, impact rules | next |
-| M3 | Code indexing and hybrid search | |
+| M2 | BPMN → activity graph, diff, impact rules, editor with live diff | done |
+| M3 | Code indexing and hybrid search | next |
 | M4 | LLM providers, mapping agent, baseline mapping UI | |
 | M5 | Planning agents and plan view | |
 | M6 | Plan revision chat, evaluation harness | |
@@ -37,6 +37,9 @@ cd frontend && pnpm install && pnpm dev     # in a second terminal
 
 Open http://127.0.0.1:5180. The API's interactive docs are at http://127.0.0.1:8100/docs.
 
+The first diff downloads the SBERT model (`paraphrase-MiniLM-L6-v2`, about 90 MB) into `data/models`;
+after that everything runs offline.
+
 Both servers listen on 127.0.0.1 only. The backend can list folders on this machine, so it must not be
 reachable from the network.
 
@@ -47,6 +50,7 @@ docker compose --profile test up -d neo4j-test     # throwaway database for test
 
 cd backend
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest --cov
+# -m "not model" skips the tests that load the real SBERT model
 
 cd frontend
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm e2e

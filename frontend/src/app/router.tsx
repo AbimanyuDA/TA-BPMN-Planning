@@ -12,6 +12,11 @@ export const router = createBrowserRouter([
       { index: true, element: <ProjectsPage /> },
       { path: "projects/new", element: <NewProjectPage /> },
       { path: "projects/:projectId", element: <ProjectPage /> },
+      {
+        // bpmn-js is large, so the editor page loads on demand.
+        path: "processes/:processId",
+        lazy: async () => ({ Component: (await import("@/features/processes/ProcessPage")).ProcessPage }),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

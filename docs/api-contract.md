@@ -80,3 +80,69 @@ folder.
 `entries` are visible child folders, sorted case-insensitively, at most 2,000. `markers` lists which of
 `.git`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`, `pom.xml`, `Cargo.toml` the
 folder contains. `shortcuts` are Home plus Desktop, Documents and Downloads when they exist.
+
+## Processes
+
+A process is one BPMN process (one pool) that the project implements. When it is registered, its BPMN
+becomes the **baseline**. Edits are saved as a single **draft**. Diffs always compare against the
+baseline.
+
+```ts
+Process = {
+  id: string, project_id: string, bpmn_process_id: string, name: string,
+  source_path: string | null,          // file in the repo, or the uploaded file's name
+  created_at: string,
+  baseline: ProcessVersion, draft: ProcessVersion | null
+}
+ProcessVersion = { id, kind: "baseline" | "draft", xml_hash, created_at, updated_at }
+BpmnFile = { path: string, processes: { id, name }[], error: string | null }
+```
+
+| Method | Path | Body | Success |
+|---|---|---|---|
+| GET | `/projects/{id}/bpmn-files` | | `200 { items: BpmnFile[] }` — `.bpmn` files under the project, dependency/build folders skipped |
+| GET | `/projects/{id}/processes` | | `200 { items: Process[] }` |
+| POST | `/projects/{id}/processes` | `{ source_path, bpmn_process_id, name? }` or `{ xml, file_name?, bpmn_process_id, name? }` | `201 Process` |
+| GET | `/processes/{id}` | | `200 Process` |
+| DELETE | `/processes/{id}` | | `204` |
+| GET | `/processes/{id}/xml?version=baseline\|draft` | | `200 { xml }` |
+| GET | `/processes/{id}/graph?version=…` | | `200 { activity_graph, gateway_rules, warnings }` |
+| PUT | `/processes/{id}/draft` | `{ xml }` | `200 Process` |
+| DELETE | `/processes/{id}/draft` | | `200 Process` (draft removed) |
+| POST | `/processes/{id}/diff` | `{ to_xml, confirmed?: {old: new}, rejected?: [old, new][] }` | `200 DiffResult`; nothing is stored |
+
+Errors: `PROCESS_EXISTS` (409, `details.process_id`), `PROCESS_NOT_IN_FILE` (422, `details.available`),
+`PATH_OUTSIDE_PROJECT`, `FILE_NOT_FOUND`, `FILE_NOT_READABLE`, and the BPMN codes `BPMN_INVALID_XML`,
+`BPMN_NOT_BPMN`, `BPMN_DTD_NOT_ALLOWED` and `BPMN_TOO_LARGE` (all 422). `PROCESS_NOT_FOUND` and
+`VERSION_NOT_FOUND` are 404.
+
+### Diff result
+
+```ts
+DiffResult = {
+  matching: {
+    pairs: { old_key, new_key, method: "confirmed" | "id" | "name" | "semantic", score }[],
+    ambiguous: { old_key, new_key, old_name, new_name, score }[],   // a person decides
+    unmatched_old: string[], unmatched_new: string[], warnings: string[]
+  },
+  changes: Change[],          // composites first, then node, actor, relation, data
+  relations: GatewayRule[],   // rule base applied to the new version
+  warnings: string[]
+}
+Change = {
+  id, type, category: "composite" | "node" | "actor" | "relation" | "data",
+  summary: string, old_key, new_key, details: object,
+  needs_human: boolean,
+  parts: string[],            // composite: atomic change ids it explains
+  covered_by: string | null,  // atomic: the composite that explains it
+  checklist: { id, layer: "ui"|"style"|"api"|"usecase"|"db"|"state"|"test", text }[]
+}
+GatewayRule = {
+  element_id, element_type, category: "structural" | "stack" | "review",
+  rule_id: "R1".."R10" | null, rule_name, paired_with, change_pattern: "skip" | "redo" | null,
+  stack: string | null, needs_human_review: boolean, rationale, citation
+}
+```
+
+Keys are BPMN element ids. Invisible tasks have keys of the form `tau:<gateway>>` + `<gateway>` (for
+example `tau:GW-A>GW-B`), or `tau:<gateway>` for a gateway that both joins and splits.

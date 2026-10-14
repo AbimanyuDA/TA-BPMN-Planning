@@ -9,6 +9,7 @@ import { ApiError, errorMessage } from "@/lib/api/errors";
 import { useProject } from "@/lib/api/queries";
 import type { Project } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
+import { ProcessesCard } from "@/features/processes/ProcessesCard";
 import { t } from "@/messages/en";
 import { DeleteProjectDialog } from "./DeleteProjectDialog";
 import { RenameProjectDialog } from "./RenameProjectDialog";
@@ -57,7 +58,10 @@ export function ProjectPage() {
           </>
         }
       />
-      <ProjectDetails project={data} />
+      <div className="flex flex-col gap-6">
+        <ProcessesCard projectId={data.id} />
+        <ProjectDetails project={data} />
+      </div>
       {dialog === "rename" && <RenameProjectDialog project={data} onClose={() => setDialog(null)} />}
       {dialog === "delete" && <DeleteProjectDialog project={data} onClose={() => setDialog(null)} />}
     </>
