@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, ScanSearch, Square } from "lucide-react";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
@@ -5,9 +6,10 @@ import { Card } from "@/components/ui/Card";
 import { Status } from "@/components/ui/Status";
 import { Tag } from "@/components/ui/Tag";
 import { errorMessage } from "@/lib/api/errors";
-import { useCancelJob, useIndexStatus, useStartIndex } from "@/lib/api/queries";
+import { queryKeys, useCancelJob, useIndexStatus, useStartIndex } from "@/lib/api/queries";
 import type { Job, Snapshot } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
+import { isRunning } from "@/lib/jobs/jobState";
 import { t } from "@/messages/en";
 import { LayerBars } from "./LayerBars";
 import { useJobProgress } from "./useJobProgress";
@@ -15,16 +17,28 @@ import { useJobProgress } from "./useJobProgress";
 const LINK_ORDER = ["routes", "requests", "tables", "table_uses", "style_uses", "trace_mentions", "calls"];
 
 export function CodeIndexCard({ projectId }: { projectId: string }) {
+  const client = useQueryClient();
   const status = useIndexStatus(projectId);
   const start = useStartIndex(projectId);
   const cancel = useCancelJob();
-  const job = useJobProgress(projectId, status.data?.job ?? null);
-  const running = job?.status === "queued" || job?.status === "running";
+  const job = useJobProgress(status.data?.job ?? null, () => {
+    void client.invalidateQueries({ queryKey: queryKeys.index(projectId) });
+  });
+  const running = isRunning(job);
+  const stopping = running && (cancel.isPending || (cancel.isSuccess && cancel.variables === job?.id));
   const snapshot = status.data?.snapshot ?? null;
+  // Between a finished run and the refetch that brings its snapshot, show neither state.
+  const awaitingSnapshot = job?.status === "done" && !snapshot;
 
   const action = running ? (
-    <Button size="sm" variant="secondary" icon={Square} onClick={() => job && cancel.mutate(job.id)}>
-      {t.codeIndex.cancel}
+    <Button
+      size="sm"
+      variant="secondary"
+      icon={Square}
+      onClick={() => job && cancel.mutate(job.id)}
+      disabled={stopping}
+    >
+      {stopping ? t.codeIndex.stopping : t.codeIndex.cancel}
     </Button>
   ) : (
     <Button
@@ -40,8 +54,17 @@ export function CodeIndexCard({ projectId }: { projectId: string }) {
 
   return (
     <Card title={t.codeIndex.title} actions={action} className="max-w-[880px]">
+      {/* Exists before anything changes, so screen readers announce stage changes reliably. */}
+      <p aria-live="polite" className="sr-only">
+        {running && job ? (t.codeIndex.stages[job.stage] ?? job.stage) : ""}
+      </p>
       {status.isError && <Alert tone="error" title={t.common.loadFailed}>{errorMessage(status.error)}</Alert>}
       {start.isError && <Alert tone="error" title={errorMessage(start.error)} className="mb-4" />}
+      {cancel.isError && (
+        <Alert tone="error" title={t.codeIndex.cancelFailed} className="mb-4">
+          {errorMessage(cancel.error)}
+        </Alert>
+      )}
       {running && job && <Progress job={job} />}
       {!running && job?.status === "failed" && (
         <Alert tone="error" title={t.codeIndex.failed} className="mb-4">
@@ -55,6 +78,7 @@ export function CodeIndexCard({ projectId }: { projectId: string }) {
         <Summary snapshot={snapshot} />
       ) : (
         !running &&
+        !awaitingSnapshot &&
         status.isSuccess && (
           <div>
             <p className="text-body font-semibold text-heading">{t.codeIndex.notIndexed}</p>
@@ -68,10 +92,11 @@ export function CodeIndexCard({ projectId }: { projectId: string }) {
 
 function Progress({ job }: { job: Job }) {
   const percent = Math.round(job.progress * 100);
+  const stage = t.codeIndex.stages[job.stage] ?? job.stage;
   return (
     <div className="mb-5">
       <div className="flex items-baseline justify-between gap-3">
-        <p className="text-small font-semibold text-ink">{t.codeIndex.stages[job.stage] ?? job.stage}</p>
+        <p className="text-small font-semibold text-ink">{stage}</p>
         <p className="text-small tabular-nums text-ink-2">{percent}%</p>
       </div>
       <div
@@ -80,7 +105,7 @@ function Progress({ job }: { job: Job }) {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
-        aria-valuetext={`${percent}%: ${job.message}`}
+        aria-valuetext={`${percent}%, ${stage}`}
         className="mt-2 h-2 overflow-hidden rounded-pill bg-gray-50"
       >
         <div
@@ -88,51 +113,72 @@ function Progress({ job }: { job: Job }) {
           style={{ transform: `scaleX(${job.progress})` }}
         />
       </div>
-      <p aria-live="polite" className="mt-2 text-small text-ink-3">
-        {job.message}
-      </p>
+      <p className="mt-2 text-small text-ink-3">{job.message}</p>
     </div>
   );
 }
 
 function Summary({ snapshot }: { snapshot: Snapshot }) {
   const stats = snapshot.stats;
-  const skipped = Object.values(stats.skipped ?? {}).reduce((a, b) => a + b, 0);
+  const skipped = Object.entries(stats.skipped ?? {}).sort((a, b) => b[1] - a[1]);
+  const skippedTotal = skipped.reduce((sum, [, n]) => sum + n, 0);
+  const warnings = stats.warnings ?? [];
   return (
-    <div className="grid gap-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-      <div>
-        <Status tone="success">{t.codeIndex.indexedAt(formatDateTime(snapshot.finished_at ?? snapshot.created_at))}</Status>
-        <p className="mt-3 text-h3 text-heading">
-          {stats.files} <span className="text-body font-normal text-ink-2">{t.codeIndex.files}</span>
-          <span className="mx-2 text-ink-3">·</span>
-          {stats.symbols} <span className="text-body font-normal text-ink-2">{t.codeIndex.symbols}</span>
-        </p>
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {Object.entries(stats.by_language)
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 8)
-            .map(([language, count]) => (
-              <Tag key={language} className="font-mono font-normal">
-                {language} {count}
-              </Tag>
+    <div>
+      {warnings.length > 0 && (
+        <Alert tone="warning" title={t.codeIndex.warningsTitle} className="mb-5">
+          <ul className="list-disc pl-5">
+            {warnings.map((warning) => (
+              <li key={warning}>{warning}</li>
             ))}
-        </div>
-        <p className="mt-6 text-label text-ink-2">{t.codeIndex.links}</p>
-        <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1">
-          {LINK_ORDER.filter((key) => key in stats.links).map((key) => (
-            <div key={key} className="flex justify-between gap-3 border-b border-line py-1">
-              <dt className="text-small text-ink-2">{t.codeIndex.linkLabels[key]}</dt>
-              <dd className="text-small tabular-nums text-ink">{stats.links[key]}</dd>
-            </div>
-          ))}
-        </dl>
-        {skipped > 0 && (
-          <p className="mt-4 text-small text-ink-3" title={Object.entries(stats.skipped).map(([r, n]) => `${r}: ${n}`).join(", ")}>
-            {t.codeIndex.skipped(skipped)}
+          </ul>
+        </Alert>
+      )}
+      <div className="grid gap-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        <div>
+          <Status tone="success">{t.codeIndex.indexedAt(formatDateTime(snapshot.finished_at ?? snapshot.created_at))}</Status>
+          <p className="mt-3 text-h3 text-heading">
+            {stats.files} <span className="text-body font-normal text-ink-2">{t.codeIndex.files}</span>
+            <span className="mx-2 text-ink-3">·</span>
+            {stats.symbols} <span className="text-body font-normal text-ink-2">{t.codeIndex.symbols}</span>
           </p>
-        )}
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {Object.entries(stats.by_language)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 8)
+              .map(([language, count]) => (
+                <Tag key={language} className="font-mono font-normal">
+                  {language} {count}
+                </Tag>
+              ))}
+          </div>
+          <p className="mt-6 text-label text-ink-2">{t.codeIndex.links}</p>
+          <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1">
+            {LINK_ORDER.filter((key) => key in stats.links).map((key) => (
+              <div key={key} className="flex justify-between gap-3 border-b border-line py-1">
+                <dt className="text-small text-ink-2">{t.codeIndex.linkLabels[key]}</dt>
+                <dd className="text-small tabular-nums text-ink">{stats.links[key]}</dd>
+              </div>
+            ))}
+          </dl>
+          {skippedTotal > 0 && (
+            <details className="mt-4 text-small text-ink-3">
+              <summary className="cursor-pointer rounded-control hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-brand">
+                {t.codeIndex.skipped(skippedTotal)}
+              </summary>
+              <ul className="mt-2 flex flex-col gap-0.5 pl-4">
+                {skipped.map(([reason, n]) => (
+                  <li key={reason}>{t.codeIndex.skippedReason(reason, n)}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {(stats.redacted_secrets ?? 0) > 0 && (
+            <p className="mt-2 text-small text-ink-3">{t.codeIndex.redacted(stats.redacted_secrets ?? 0)}</p>
+          )}
+        </div>
+        <LayerBars counts={stats.by_layer} />
       </div>
-      <LayerBars counts={stats.by_layer} />
     </div>
   );
 }

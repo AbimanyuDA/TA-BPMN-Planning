@@ -42,6 +42,10 @@ offline: SBERT `paraphrase-MiniLM-L6-v2` (about 90 MB) for matching BPMN activit
 `jina-embeddings-v2-base-code` (about 640 MB) for code search. Indexing Simple-ERP for the first
 time takes about two and a half minutes on a laptop CPU; re-indexing reuses unchanged vectors.
 
+Code parsers (tree-sitter grammars) are also fetched on first use. To have them all in place
+before going offline, run `uv run python -m app.indexing.grammars` in `backend/` once. An index
+run that cannot get a parser says so and indexes those files as plain text.
+
 Both servers listen on 127.0.0.1 only. The backend can list folders on this machine, so it must not be
 reachable from the network.
 

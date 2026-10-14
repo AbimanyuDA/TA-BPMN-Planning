@@ -14,7 +14,8 @@ import {
   saveDraft,
 } from "./processes";
 import { createProject, deleteProject, getProject, listProjects, updateProject } from "./projects";
-import type { DiffRequest, Layer, ProcessCreate, ProjectUpdate, VersionKind } from "./types";
+import { isRunning } from "@/lib/jobs/jobState";
+import type { DiffRequest, IndexStatus, Layer, ProcessCreate, ProjectUpdate, VersionKind } from "./types";
 
 export const queryKeys = {
   health: ["health"] as const,
@@ -26,8 +27,8 @@ export const queryKeys = {
   process: (id: string) => ["processes", id] as const,
   processXml: (id: string, version: VersionKind) => ["processes", id, "xml", version] as const,
   index: (projectId: string) => ["projects", projectId, "index"] as const,
-  search: (projectId: string, query: string, layer: Layer | null) =>
-    ["projects", projectId, "search", query, layer] as const,
+  search: (projectId: string, snapshotId: string | null, query: string, layer: Layer | null) =>
+    ["projects", projectId, "search", snapshotId, query, layer] as const,
 };
 
 export function useHealth() {
@@ -160,14 +161,25 @@ export function useDiff(processId: string, body: DiffRequest | null, xmlKey: str
 }
 
 export function useIndexStatus(projectId: string) {
-  return useQuery({ queryKey: queryKeys.index(projectId), queryFn: () => getIndexStatus(projectId) });
+  return useQuery({
+    queryKey: queryKeys.index(projectId),
+    queryFn: () => getIndexStatus(projectId),
+    // Progress normally arrives over SSE; polling while a job runs covers a lost stream.
+    refetchInterval: (query) => (isRunning(query.state.data?.job) ? 4000 : false),
+  });
 }
 
 export function useStartIndex(projectId: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: () => startIndex(projectId),
-    onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.index(projectId) }),
+    onSuccess: (job) => {
+      // Show the new job at once, so the button cannot be pressed twice before the refetch.
+      client.setQueryData<IndexStatus>(queryKeys.index(projectId), (old) =>
+        old ? { ...old, job } : { snapshot: null, job },
+      );
+      return client.invalidateQueries({ queryKey: queryKeys.index(projectId) });
+    },
   });
 }
 
@@ -175,11 +187,16 @@ export function useCancelJob() {
   return useMutation({ mutationFn: cancelJob });
 }
 
-export function useCodeSearch(projectId: string, query: string, layer: Layer | null) {
+export function useCodeSearch(
+  projectId: string,
+  snapshotId: string | null,
+  query: string,
+  layer: Layer | null,
+) {
   return useQuery({
-    queryKey: queryKeys.search(projectId, query, layer),
+    queryKey: queryKeys.search(projectId, snapshotId, query, layer),
     queryFn: ({ signal }) => searchCode(projectId, query, layer, signal),
-    enabled: query.trim().length > 0,
+    enabled: query.trim().length > 0 && snapshotId !== null,
     placeholderData: keepPreviousData,
     staleTime: 60_000,
   });

@@ -199,8 +199,11 @@ async def test_search_finds_hits_however_many_other_projects_share_the_index(
     # A fetch factor of 1 makes the first page mostly other projects' chunks.
     repo = Neo4jCodeRepository(graph, fetch_factor=1)
     hits = await repo.fulltext(snapshots[0], "purchase request", "db", 3)
+    (vector,) = WordEmbedder().embed(["purchase request status"])
+    nearest = await repo.vector(snapshots[0], [float(x) for x in vector], "db", 3)
 
     assert len(hits) == 3
+    assert len(nearest) == 3 and {h.layer for h in nearest} == {"db"}
 
 
 async def test_deleting_a_project_while_it_indexes_leaves_nothing_behind(

@@ -194,6 +194,8 @@ export interface IndexStats {
   by_parse_mode: Record<string, number>;
   skipped: Record<string, number>;
   truncated: boolean;
+  redacted_secrets?: number;
+  warnings?: string[];
   links: Record<string, number>;
 }
 

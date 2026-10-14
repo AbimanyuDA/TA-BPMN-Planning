@@ -15,11 +15,14 @@ import { t } from "@/messages/en";
 const SNIPPET_LINES = 12;
 
 export function CodeSearch({ projectId }: { projectId: string }) {
-  const indexed = Boolean(useIndexStatus(projectId).data?.snapshot);
+  const snapshotId = useIndexStatus(projectId).data?.snapshot?.id ?? null;
+  const indexed = snapshotId !== null;
   const [draft, setDraft] = useState("");
   const [layer, setLayer] = useState<Layer | "">("");
   const [submitted, setSubmitted] = useState({ query: "", layer: null as Layer | null });
-  const search = useCodeSearch(projectId, submitted.query, submitted.layer);
+  const search = useCodeSearch(projectId, snapshotId, submitted.query, submitted.layer);
+  const hintId = "code-search-needs-index";
+  const resultCount = search.data && submitted.query ? search.data.hits.length : null;
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -36,12 +39,18 @@ export function CodeSearch({ projectId }: { projectId: string }) {
             onChange={(event) => setDraft(event.target.value)}
             placeholder={t.codeSearch.placeholder}
             disabled={!indexed}
+            aria-describedby={indexed ? undefined : hintId}
             maxLength={500}
           />
         </label>
         <label className="flex flex-col gap-1.5 sm:w-44">
           <span className="text-small font-semibold text-ink">{t.codeSearch.layer}</span>
-          <Select value={layer} onChange={(event) => setLayer(event.target.value as Layer | "")} disabled={!indexed}>
+          <Select
+            value={layer}
+            onChange={(event) => setLayer(event.target.value as Layer | "")}
+            disabled={!indexed}
+            aria-describedby={indexed ? undefined : hintId}
+          >
             <option value="">{t.codeSearch.allLayers}</option>
             {LAYERS.map((value) => (
               <option key={value} value={value}>
@@ -55,7 +64,14 @@ export function CodeSearch({ projectId }: { projectId: string }) {
         </Button>
       </form>
 
-      {!indexed && <p className="mt-4 text-small text-ink-3">{t.codeSearch.needsIndex}</p>}
+      {!indexed && (
+        <p id={hintId} className="mt-4 text-small text-ink-3">
+          {t.codeSearch.needsIndex}
+        </p>
+      )}
+      <p aria-live="polite" className="sr-only">
+        {resultCount === null || search.isFetching ? "" : t.codeSearch.found(resultCount)}
+      </p>
       {search.isError && <Alert tone="error" title={errorMessage(search.error)} className="mt-4" />}
       {search.data?.warnings.map((warning) => (
         <Alert key={warning} tone="warning" title={warning} className="mt-4" />

@@ -34,6 +34,8 @@ CODE_LANGUAGES = frozenset(
         "rust",
     }
 )
+# Everything parsed with a tree-sitter grammar: code plus stylesheets.
+AST_LANGUAGES = CODE_LANGUAGES | {"css", "scss"}
 SPLIT_LINES = 150  # symbols longer than this are searched as several chunks
 WINDOW_LINES = 120
 WINDOW_OVERLAP = 20

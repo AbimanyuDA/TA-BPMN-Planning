@@ -22,7 +22,11 @@ export function cancelJob(jobId: string): Promise<void> {
   return request<void>(`/jobs/${enc(jobId)}/cancel`, { method: "POST" });
 }
 
-/** Live job updates over Server-Sent Events; returns a function that stops listening. */
+/**
+ * Live job updates over Server-Sent Events; returns a function that stops listening. EventSource
+ * reconnects by itself after a dropped connection, so only a stream the browser gave up on
+ * (readyState CLOSED, e.g. the job is gone after a backend restart) is reported as an error.
+ */
 export function watchJob(jobId: string, onUpdate: (job: Job) => void, onError: () => void): () => void {
   const source = new EventSource(`${API_BASE_URL}/jobs/${enc(jobId)}/events`);
   source.onmessage = (event: MessageEvent<string>) => {
@@ -31,8 +35,7 @@ export function watchJob(jobId: string, onUpdate: (job: Job) => void, onError: (
     if (job.status === "done" || job.status === "failed" || job.status === "cancelled") source.close();
   };
   source.onerror = () => {
-    source.close();
-    onError();
+    if (source.readyState === EventSource.CLOSED) onError();
   };
   return () => source.close();
 }

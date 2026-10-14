@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 BATCH = 500
 VECTOR_INDEX = "chunk_embedding"
 FULLTEXT_INDEX = "chunk_text"
+VECTOR_PROPERTIES = ("embedding", "snapshot_id", "layer")
 MAX_FETCH = 20_000
 
 
@@ -54,19 +55,25 @@ class Neo4jCodeRepository:
     # --- schema ---------------------------------------------------------------------------
 
     async def ensure_indexes(self, dimension: int) -> None:
-        """The vector index needs the embedding size; a different model means rebuilding it."""
+        """The vector index needs the embedding size, and carries snapshot and layer as filter
+        properties so a search is limited to one project inside the index. An index built for
+        another model or without those filters is rebuilt."""
         result = await self._graph.read(
-            "SHOW INDEXES YIELD name, options WHERE name = $name RETURN options", name=VECTOR_INDEX
+            "SHOW INDEXES YIELD name, properties, options WHERE name = $name "
+            "RETURN properties, options",
+            name=VECTOR_INDEX,
         )
         if result.records:
-            config = (result.records[0]["options"] or {}).get("indexConfig", {})
-            if config.get("vector.dimensions") != dimension:
-                logger.warning(
-                    "Embedding size changed to %s; rebuilding the vector index", dimension
-                )
+            record = result.records[0]
+            config = (record["options"] or {}).get("indexConfig", {})
+            if config.get("vector.dimensions") != dimension or list(
+                record["properties"] or []
+            ) != list(VECTOR_PROPERTIES):
+                logger.warning("Rebuilding the vector index (%s dimensions, filtered)", dimension)
                 await self._graph.write("DROP INDEX chunk_embedding IF EXISTS")
         await self._graph.write(
-            "CREATE VECTOR INDEX chunk_embedding IF NOT EXISTS FOR (c:Chunk) ON c.embedding "
+            "CYPHER 25 CREATE VECTOR INDEX chunk_embedding IF NOT EXISTS FOR (c:Chunk) "
+            "ON c.embedding WITH [c.snapshot_id, c.layer] "
             "OPTIONS {indexConfig: {`vector.dimensions`: $dimension, "
             "`vector.similarity_function`: 'cosine'}}",
             dimension=dimension,
@@ -201,14 +208,19 @@ class Neo4jCodeRepository:
     async def vector(
         self, snapshot_id: str, vector: list[float], layer: str | None, limit: int
     ) -> list[ChunkHit]:
-        return await self._filtered(_VECTOR, snapshot_id, layer, limit, vector=vector)
+        # Filtered inside the index: the k nearest chunks of this snapshot (and layer).
+        query = _VECTOR if layer is None else _VECTOR_IN_LAYER
+        result = await self._graph.read(
+            query, vector=vector, snapshot=snapshot_id, layer=layer, limit=limit
+        )
+        return [_hit(r["node"], r["score"]) for r in result.records]
 
     async def _filtered(
         self, query: LiteralString, snapshot_id: str, layer: str | None, limit: int, **params: Any
     ) -> list[ChunkHit]:
-        """Both indexes span every project and snapshot, and Neo4j filters only after ranking.
-        So fetch more until `limit` hits of this snapshot and layer survive, or the index has
-        nothing more to give."""
+        """The full-text index spans every project and snapshot, and Neo4j filters only after
+        ranking. So fetch more until `limit` hits of this snapshot and layer survive, or the index
+        has nothing more to give."""
         fetch = limit * self._fetch_factor
         while True:
             result = await self._graph.read(
@@ -229,11 +241,18 @@ RETURN size(ranked) AS raw,
                    AND ($layer IS NULL OR h.node.layer = $layer)][..$limit] AS hits
 """
 _VECTOR: LiteralString = """
-CALL db.index.vector.queryNodes('chunk_embedding', $fetch, $vector) YIELD node, score
-WITH collect({node: node, score: score}) AS ranked
-RETURN size(ranked) AS raw,
-       [h IN ranked WHERE h.node.snapshot_id = $snapshot
-                   AND ($layer IS NULL OR h.node.layer = $layer)][..$limit] AS hits
+CYPHER 25
+MATCH (c:Chunk)
+  SEARCH c IN (VECTOR INDEX chunk_embedding FOR $vector WHERE c.snapshot_id = $snapshot
+               LIMIT $limit) SCORE AS score
+RETURN c AS node, score
+"""
+_VECTOR_IN_LAYER: LiteralString = """
+CYPHER 25
+MATCH (c:Chunk)
+  SEARCH c IN (VECTOR INDEX chunk_embedding FOR $vector
+               WHERE c.snapshot_id = $snapshot AND c.layer = $layer LIMIT $limit) SCORE AS score
+RETURN c AS node, score
 """
 
 

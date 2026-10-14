@@ -15,6 +15,7 @@ from anyio import to_thread
 from app.core.errors import InvalidInput
 from app.embedding.base import Embedder
 from app.graphstore.code import Neo4jCodeRepository
+from app.indexing import grammars
 from app.indexing.chunker import parse_file
 from app.indexing.indexed import IndexedFile
 from app.indexing.layers import classify
@@ -66,6 +67,7 @@ async def run_index(
 
     previous = await repo.current(inputs.project.id)
     _progress(ctx, "parsing", 0, f"Parsing {len(report.files)} files")
+    unavailable = await to_thread.run_sync(grammars.ensure, {f.language for f in report.files})
     files = await to_thread.run_sync(_parse_all, report, inputs.project)
 
     _progress(ctx, "linking", 0, "Finding links between layers")
@@ -81,7 +83,7 @@ async def run_index(
         await _write(ctx, repo, snapshot_id, files, links, vectors)
         stats = _stats(report, files, links, reused)
         stats["warnings"] = _warnings(
-            report, files, previous.stats.get("files") if previous else None
+            report, files, previous.stats.get("files") if previous else None, unavailable
         )
         ctx.check_cancelled()
         await repo.finish_snapshot(snapshot_id, stats, datetime.now(UTC))
@@ -205,10 +207,18 @@ def _chunk_row(f: IndexedFile, chunk: Any, vectors: dict[str, list[float]]) -> d
 
 
 def _warnings(
-    report: ScanReport, files: list[IndexedFile], previous_files: int | None
+    report: ScanReport,
+    files: list[IndexedFile],
+    previous_files: int | None,
+    unavailable: list[str],
 ) -> list[str]:
     """What the user should know about this index before trusting it."""
     warnings = []
+    if unavailable:
+        warnings.append(
+            f"No parser could be downloaded for {', '.join(unavailable)}, so those files were "
+            "indexed as plain text. Run `uv run python -m app.indexing.grammars` while online."
+        )
     if report.truncated:
         warnings.append(f"Only the first {len(files)} files were indexed; the folder has more.")
     failed = sum(1 for f in files if f.parsed.error)
