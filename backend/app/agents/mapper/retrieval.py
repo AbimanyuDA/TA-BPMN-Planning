@@ -66,7 +66,7 @@ class Neo4jCandidateSource:
             for rank, hit in enumerate(result.hits, start=1):
                 score = 0.55 - 0.08 * (rank - 1)
                 why = f"search #{rank} in {layer} for '{task.name}'"
-                found.append(_hit_candidate(hit.chunk, score, why))
+                found.append(candidate_from_hit(hit.chunk, score, why))
                 if rank == 1 and layer in SEED_LAYERS and hit.chunk.kind not in WEAK_KINDS:
                     seeds.append(_Seed(hit.chunk.symbol_id, score, why))
 
@@ -223,7 +223,7 @@ def _symbol_candidate(
     )
 
 
-def _hit_candidate(hit: ChunkHit, score: float, why: str) -> Candidate:
+def candidate_from_hit(hit: ChunkHit, score: float, why: str) -> Candidate:
     target = _symbol_target(hit.path, hit.symbol, hit.kind)
     return Candidate(
         layer=Layer.DB if target.kind == "table" else Layer(hit.layer),
