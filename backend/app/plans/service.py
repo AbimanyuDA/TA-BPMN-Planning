@@ -1,0 +1,277 @@
+"""Generating a change plan for a process's saved draft, as a background job."""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Protocol
+from uuid import uuid4
+
+from app.agents.planner.graph import Models, PlannerAgent, PlanningInputs, PlanningResult
+from app.agents.planner.prompts import PROMPT_VERSION
+from app.core.errors import Conflict, NotFound
+from app.diff.changes import Change
+from app.diff.differ import DiffResult
+from app.embedding.base import Embedder
+from app.graphstore.code import ChunkHit, Neo4jCodeRepository
+from app.jobs.runner import Job, JobContext, JobRunner
+from app.mapping.models import LinkView, MappingView
+from app.plans.context import affected_tasks, blockers, relevant_links, top_level
+from app.plans.evidence import EvidenceBook, Inventory, gather
+from app.plans.models import (
+    ChangeRef,
+    Finding,
+    Plan,
+    PlanListItem,
+    PlanRequest,
+    Review,
+    RunInfo,
+    Step,
+    Validation,
+)
+from app.processes.models import DiffRequest, Process
+from app.processes.service import ProcessService
+from app.search.hybrid import hybrid_search
+
+
+def plan_job_kind(process_id: str) -> str:
+    return f"plan:{process_id}"
+
+
+class PlanRepository(Protocol):
+    async def add(self, plan: Plan) -> None: ...
+
+    async def next_version(self, process_id: str) -> int: ...
+
+    async def list_for_process(self, process_id: str) -> list[PlanListItem]: ...
+
+    async def get(self, plan_id: str) -> Plan | None: ...
+
+
+class MappingReader(Protocol):
+    async def view(self, process_id: str) -> MappingView: ...
+
+
+@dataclass(frozen=True)
+class PlanSettings:
+    language: str
+    token_budget: int
+
+
+class IndexReader:
+    """What the evidence step reads from the code index."""
+
+    def __init__(self, code: Neo4jCodeRepository, embedder: Embedder | None) -> None:
+        self._code = code
+        self._embedder = embedder
+
+    async def lines(
+        self, snapshot_id: str, path: str, start: int, end: int
+    ) -> list[tuple[int, str]]:
+        return await self._code.lines(snapshot_id, path, start, end)
+
+    async def tables(self, snapshot_id: str, places: list[tuple[str, int]]) -> list[ChunkHit]:
+        return await self._code.table_definitions(snapshot_id, places)
+
+    async def search(self, snapshot_id: str, query: str, layer: str, limit: int) -> list[ChunkHit]:
+        result = await hybrid_search(
+            self._code, self._embedder, snapshot_id, query, layer=layer, limit=limit
+        )
+        return [hit.chunk for hit in result.hits]
+
+
+class PlanService:
+    def __init__(
+        self,
+        processes: ProcessService,
+        mapping: MappingReader,
+        code: Neo4jCodeRepository,
+        embedder: Embedder | None,
+        plans: PlanRepository,
+        jobs: JobRunner,
+        settings: PlanSettings,
+        models: Callable[[], Models],
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._processes = processes
+        self._mapping = mapping
+        self._code = code
+        self._reader = IndexReader(code, embedder)
+        self._plans = plans
+        self._jobs = jobs
+        self._settings = settings
+        self._models = models
+        self._clock = clock
+
+    async def start(self, process_id: str, request: PlanRequest) -> Job:
+        process = await self._processes.get(process_id)
+        if process.draft is None:
+            raise Conflict(
+                "Save a draft of the process first; the plan is made for the saved draft.",
+                code="NO_DRAFT",
+            )
+        draft_xml = await self._processes.xml(process_id, "draft")
+        diff = await self._processes.diff(
+            process_id,
+            DiffRequest(to_xml=draft_xml, confirmed=request.confirmed, rejected=request.rejected),
+        )
+        open_items = blockers(diff, request.gateway_notes)
+        if open_items:
+            raise Conflict(
+                "Some decisions only a person can make are still open.",
+                code="PLAN_BLOCKED",
+                details={"blockers": [vars(b) for b in open_items]},
+            )
+        changes = tuple(top_level(diff.changes))
+        if not changes:
+            raise Conflict("The draft does not differ from the baseline.", code="NO_CHANGES")
+        snapshot = await self._code.current(process.project_id)
+        if snapshot is None:
+            raise Conflict("Index the project's code before making a plan.", code="INDEX_MISSING")
+        models = self._models()  # raises LLM_NOT_CONFIGURED before the job starts
+
+        async def work(ctx: JobContext) -> dict[str, Any]:
+            plan = await self._run(ctx, process, changes, diff, request, snapshot.id, models)
+            return {
+                "plan_id": plan.id,
+                "version": plan.version,
+                "status": plan.status,
+                "steps": len(plan.steps),
+                "dropped": len(plan.validation.dropped),
+            }
+
+        return self._jobs.start(plan_job_kind(process_id), process.project_id, work)
+
+    def latest_job(self, process: Process) -> Job | None:
+        return self._jobs.latest(process.project_id, plan_job_kind(process.id))
+
+    async def list_for_process(self, process_id: str) -> list[PlanListItem]:
+        await self._processes.get(process_id)
+        return await self._plans.list_for_process(process_id)
+
+    async def get(self, plan_id: str) -> Plan:
+        plan = await self._plans.get(plan_id)
+        if plan is None:
+            raise NotFound(f"Plan {plan_id} does not exist.", code="PLAN_NOT_FOUND")
+        return plan
+
+    # --- the run ------------------------------------------------------------------------------
+
+    async def _run(
+        self,
+        ctx: JobContext,
+        process: Process,
+        changes: tuple[Change, ...],
+        diff: DiffResult,
+        request: PlanRequest,
+        snapshot_id: str,
+        models: Models,
+    ) -> Plan:
+        started = time.monotonic()
+        ctx.update("context", 0.01, "Gathering the code each change touches")
+        old = (await self._processes.graph(process.id, "baseline")).activity_graph
+        new = (await self._processes.graph(process.id, "draft")).activity_graph
+        links = _all_links(await self._mapping.view(process.id))
+        files, symbols = await self._code.inventory(snapshot_id)
+        inventory = Inventory(files, frozenset(symbols))
+        book = EvidenceBook()
+        contexts = {}
+        for change in changes:
+            tasks = affected_tasks(change, old, new, diff.matching)
+            contexts[change.id] = await gather(
+                change, tasks, relevant_links(tasks, links), self._reader, snapshot_id, book
+            )
+        ctx.check_cancelled()
+
+        inputs = PlanningInputs(
+            process=process.name,
+            language=self._settings.language,
+            changes=changes,
+            contexts=contexts,
+            gateway_notes=request.gateway_notes,
+            inventory=inventory,
+            book=book,
+            token_budget=self._settings.token_budget,
+        )
+        result = await PlannerAgent(inputs, models, ctx.update).run()
+        ctx.update("saving", 0.97, "Saving the plan")
+        version = await self._plans.next_version(process.id)
+        plan = self._plan(process, version, changes, request, snapshot_id, models, result, started)
+        await self._plans.add(plan)
+        return plan
+
+    def _plan(
+        self,
+        process: Process,
+        version: int,
+        changes: tuple[Change, ...],
+        request: PlanRequest,
+        snapshot_id: str,
+        models: Models,
+        result: PlanningResult,
+        started: float,
+    ) -> Plan:
+        assembly, review = result.assembly, result.review
+        analyses = result.analyses.values()
+        return Plan(
+            id=uuid4().hex,
+            process_id=process.id,
+            version=version,
+            status="partial" if result.partial_reasons else "complete",
+            snapshot_id=snapshot_id,
+            bpmn_from_hash=process.baseline.xml_hash,
+            bpmn_to_hash=process.draft.xml_hash if process.draft else "",
+            language=self._settings.language,
+            summary=review.summary if review else _fallback_summary(changes, assembly.steps),
+            changes=tuple(
+                ChangeRef(id=c.id, type=c.type, summary=c.summary, needs_human=c.needs_human)
+                for c in changes
+            ),
+            assumptions=_unique(a for x in analyses for a in x.assumptions),
+            open_questions=_unique(q for x in analyses for q in x.open_questions),
+            risks=_unique([*result.risks, *(review.risks if review else [])]),
+            user_constraints=tuple(f"{g}: {n}" for g, n in request.gateway_notes.items()),
+            steps=tuple(assembly.steps),
+            checklist_coverage=tuple(assembly.coverage),
+            review=Review(
+                findings=(
+                    *result.contract_findings,
+                    *(
+                        Finding(severity=f.severity, message=f.message, step_ids=tuple(f.step_ids))
+                        for f in (review.findings if review else [])
+                    ),
+                ),
+                passed_checks=tuple(review.passed_checks) if review else (),
+            ),
+            validation=Validation(
+                dropped=tuple(assembly.dropped),
+                notes=tuple([*assembly.notes, *result.partial_reasons]),
+            ),
+            run=RunInfo(
+                models={
+                    "analyst": models.analyst.model_id,
+                    "planner": models.planner.model_id,
+                    "reviewer": models.reviewer.model_id,
+                },
+                prompt_version=PROMPT_VERSION,
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                calls=result.usage.calls,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                trace=tuple(result.trace),
+            ),
+            created_at=self._clock(),
+        )
+
+
+def _all_links(view: MappingView) -> list[LinkView]:
+    return [link for a in view.activities for layer in a.layers for link in layer.links]
+
+
+def _unique(values: Any) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(v.strip() for v in values if v and v.strip()))
+
+
+def _fallback_summary(changes: tuple[Change, ...], steps: list[Step]) -> str:
+    return f"{len(steps)} steps for {len(changes)} BPMN changes. The review did not run."

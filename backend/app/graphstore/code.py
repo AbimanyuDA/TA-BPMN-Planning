@@ -215,6 +215,75 @@ class Neo4jCodeRepository:
         )
         return [_hit(r["node"], r["score"]) for r in result.records]
 
+    async def lines(
+        self, snapshot_id: str, path: str, start: int, end: int
+    ) -> list[tuple[int, str]]:
+        """Lines `start`..`end` of an indexed file, rebuilt from its chunks (already redacted)."""
+        result = await self._graph.read(
+            """
+            MATCH (c:Chunk {snapshot_id: $snapshot, path: $path})
+            WHERE c.start_line <= $end AND c.end_line >= $start
+            RETURN c.start_line AS start, c.text AS text ORDER BY c.start_line
+            """,
+            snapshot=snapshot_id,
+            path=path,
+            start=start,
+            end=end,
+        )
+        found: dict[int, str] = {}
+        for record in result.records:
+            for offset, line in enumerate(record["text"].splitlines()):
+                number = record["start"] + offset
+                if start <= number <= end:
+                    found.setdefault(number, line)
+        return sorted(found.items())
+
+    async def table_definitions(
+        self, snapshot_id: str, places: list[tuple[str, int]]
+    ) -> list[ChunkHit]:
+        """For the code at these places (path, line): the tables it reads or writes, directly or
+        through what it calls, as their CREATE TABLE and every migration that alters them."""
+        result = await self._graph.read(
+            """
+            UNWIND $places AS place
+            MATCH (s:Symbol {snapshot_id: $snapshot, path: place.path})
+            WHERE s.start_line <= place.line AND s.end_line >= place.line
+            // A handler rarely touches a table itself; its use case or store does.
+            MATCH (s)-[:CALLS*0..3]->(:Symbol)-[:WRITES|READS]->(t:DbTable)
+            WITH DISTINCT t
+            CALL (t) {
+                MATCH (d:Symbol)-[:DEFINES]->(t)
+                MATCH (d)-[:HAS_CHUNK]->(c:Chunk)
+                RETURN c
+                UNION
+                MATCH (c:Chunk {snapshot_id: $snapshot, layer: 'db'})
+                WHERE c.path ENDS WITH '.sql' AND NOT c.path ENDS WITH '.down.sql'
+                  AND c.text CONTAINS ('ALTER TABLE ' + t.name)
+                RETURN c
+            }
+            RETURN DISTINCT c AS node, 1.0 AS score
+            ORDER BY c.path, c.start_line LIMIT 12
+            """,
+            snapshot=snapshot_id,
+            places=[{"path": path, "line": line} for path, line in places],
+        )
+        return [_hit(r["node"], r["score"]) for r in result.records]
+
+    async def inventory(self, snapshot_id: str) -> tuple[dict[str, str], set[str]]:
+        """Every file with its layer, and every symbol as `path::name`."""
+        files = await self._graph.read(
+            "MATCH (f:File {snapshot_id: $snapshot}) RETURN f.path AS path, f.layer AS layer",
+            snapshot=snapshot_id,
+        )
+        symbols = await self._graph.read(
+            "MATCH (s:Symbol {snapshot_id: $snapshot}) RETURN s.path + '::' + s.name AS ref",
+            snapshot=snapshot_id,
+        )
+        return (
+            {r["path"]: r["layer"] for r in files.records},
+            {r["ref"] for r in symbols.records},
+        )
+
     async def _filtered(
         self, query: LiteralString, snapshot_id: str, layer: str | None, limit: int, **params: Any
     ) -> list[ChunkHit]:

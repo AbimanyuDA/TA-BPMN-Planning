@@ -134,7 +134,11 @@ def test_configured_role_builds_once_and_passes_the_key() -> None:
 
     assert first is second and first.model_id == "google_genai:gemini-x"
     assert built == [
-        ("google_genai", "gemini-x", {"google_api_key": "g-key", "timeout": 90.0, "max_retries": 2})
+        (
+            "google_genai",
+            "gemini-x",
+            {"google_api_key": "g-key", "timeout": 300.0, "max_retries": 2},
+        )
     ]
     assert all(s.ready for s in registry.status() if s.provider == "google_genai")
 

@@ -30,8 +30,11 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     ollama_base_url: str = "http://127.0.0.1:11434"
-    llm_timeout_seconds: float = 90.0
+    llm_timeout_seconds: float = 300.0  # planning calls write long code sketches
     llm_max_attempts: int = 2
+    # Change plans: language of the prose (code stays English) and tokens one run may use.
+    plan_language: str = "id"
+    plan_token_budget: int = 600_000
 
     @property
     def cors_origin_list(self) -> list[str]:

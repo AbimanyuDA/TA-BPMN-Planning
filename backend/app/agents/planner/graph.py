@@ -1,0 +1,339 @@
+"""The planning run as a LangGraph graph:
+
+    analyse (one call per change) -> plan (one call per layer group) -> assemble -> review
+        review with high findings -> plan again for those groups (once) -> assemble -> review
+        otherwise -> END
+
+Models only propose; `assemble` checks everything against the index. Calls run concurrently but
+never more than a few at a time, and a run stops calling models once its token budget is spent,
+leaving a plan marked partial rather than failing.
+"""
+
+import asyncio
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel
+
+from app.agents.planner.answers import AnalystAnswer, DraftStep, PlannerAnswer, ReviewAnswer
+from app.agents.planner.prompts import analyst_messages, planner_messages, reviewer_messages
+from app.diff.changes import Change
+from app.llm.base import LLM, LLMFailed, Message, Usage
+from app.plans.assemble import Assembly, assemble
+from app.plans.contracts import allowed_values, unknown_values
+from app.plans.evidence import ChangeContext, EvidenceBook, Inventory
+from app.plans.models import Evidence, Finding, PlanLayer, TraceEntry
+
+GROUPS: tuple[tuple[PlanLayer, ...], ...] = (
+    ("db", "state"),
+    ("api", "usecase"),
+    ("ui", "style"),
+    ("test",),
+)
+MAX_CONCURRENT_CALLS = 3
+MAX_EVIDENCE_PER_GROUP = 30
+
+Progress = Callable[[str, float, str], None]
+
+
+@dataclass(frozen=True)
+class PlanningInputs:
+    process: str
+    language: str
+    changes: tuple[Change, ...]  # top-level, in plan order
+    contexts: Mapping[str, ChangeContext]  # by change id
+    gateway_notes: Mapping[str, str]
+    inventory: Inventory
+    book: EvidenceBook
+    token_budget: int
+
+
+@dataclass(frozen=True)
+class Models:
+    analyst: LLM
+    planner: LLM
+    reviewer: LLM
+
+
+@dataclass
+class PlanningResult:
+    assembly: Assembly
+    review: ReviewAnswer | None
+    analyses: dict[str, AnalystAnswer]
+    risks: list[str]
+    trace: list[TraceEntry]
+    usage: Usage
+    partial_reasons: list[str] = field(default_factory=list)
+    contract_findings: list[Finding] = field(default_factory=list)
+
+
+class _State(TypedDict, total=False):
+    analyses: dict[str, AnalystAnswer]
+    drafts: dict[tuple[PlanLayer, ...], list[DraftStep]]
+    risks: list[str]
+    assembly: Assembly
+    review: ReviewAnswer | None
+    rounds: int
+    feedback: dict[tuple[PlanLayer, ...], list[Finding]]
+    contract: list[Finding]
+
+
+class PlannerAgent:
+    def __init__(self, inputs: PlanningInputs, models: Models, progress: Progress) -> None:
+        self._in = inputs
+        self._models = models
+        self._progress = progress
+        self._aliases = {f"C{i}": c.id for i, c in enumerate(inputs.changes, start=1)}
+        self._by_alias = {a: c for a, c in zip(self._aliases, inputs.changes, strict=True)}
+        self._folders: dict[str, list[str]] = {
+            layer: [_with_latest(f, inputs.inventory) for f in inputs.inventory.folders(layer)]
+            for g in GROUPS
+            for layer in g
+        }
+        self._limit = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
+        self.trace: list[TraceEntry] = []
+        self.usage = Usage()
+        self.partial: list[str] = []
+
+        graph = StateGraph(_State)
+        graph.add_node("analyse", self._analyse)
+        graph.add_node("plan", self._plan)
+        graph.add_node("assemble", self._assemble)
+        graph.add_node("review", self._review)
+        graph.add_edge(START, "analyse")
+        graph.add_edge("analyse", "plan")
+        graph.add_edge("plan", "assemble")
+        graph.add_edge("assemble", "review")
+        graph.add_conditional_edges("review", self._after_review, ["plan", END])
+        self._graph = graph.compile()
+
+    async def run(self) -> PlanningResult:
+        state: _State = await self._graph.ainvoke({"rounds": 0})  # type: ignore[assignment]
+        return PlanningResult(
+            assembly=state["assembly"],
+            review=state.get("review"),
+            analyses=state.get("analyses", {}),
+            risks=state.get("risks", []),
+            trace=self.trace,
+            usage=self.usage,
+            partial_reasons=self.partial,
+            contract_findings=state.get("contract", []),
+        )
+
+    # --- nodes --------------------------------------------------------------------------------
+
+    async def _analyse(self, state: _State) -> _State:
+        self._progress("analysing", 0.05, f"Analysing {len(self._in.changes)} changes")
+
+        async def one(alias: str, change: Change) -> tuple[str, AnalystAnswer | None]:
+            context = self._in.contexts[change.id]
+            messages = analyst_messages(
+                language=self._in.language,
+                process=self._in.process,
+                alias=alias,
+                change=change,
+                tasks=context.tasks,
+                gateway_notes=self._in.gateway_notes,
+                folders=self._folders,
+                evidence=context.evidence,
+            )
+            answer = await self._call(
+                f"analyse {alias}", self._models.analyst, AnalystAnswer, messages
+            )
+            return change.id, answer
+
+        results = await asyncio.gather(*(one(a, c) for a, c in self._by_alias.items()))
+        return {"analyses": {cid: a for cid, a in results if a is not None}}
+
+    async def _plan(self, state: _State) -> _State:
+        feedback = state.get("feedback", {})
+        groups = [g for g in GROUPS if not feedback or g in feedback]
+        self._progress("planning", 0.35 if not feedback else 0.75, "Writing steps per layer")
+        analyses = state.get("analyses", {})
+
+        async def one(
+            group: tuple[PlanLayer, ...],
+        ) -> tuple[tuple[PlanLayer, ...], PlannerAnswer | None]:
+            evidence = self._evidence_for(group, analyses)
+            messages = planner_messages(
+                language=self._in.language,
+                process=self._in.process,
+                layers=group,
+                changes=self._by_alias,
+                analyses=analyses,
+                folders=self._folders,
+                evidence=evidence,
+                feedback=feedback.get(group, []),
+            )
+            return group, await self._call(
+                f"plan {'+'.join(group)}", self._models.planner, PlannerAnswer, messages
+            )
+
+        results = await asyncio.gather(*(one(g) for g in groups))
+        drafts = dict(state.get("drafts", {}))
+        risks = list(state.get("risks", []))
+        for group, answer in results:
+            if answer is not None:
+                drafts[group] = [s for s in answer.steps if s.layer in group]
+                risks += answer.risks
+        return {"drafts": drafts, "risks": risks, "rounds": state.get("rounds", 0) + 1}
+
+    async def _assemble(self, state: _State) -> _State:
+        self._progress(
+            "validating",
+            0.6 if state.get("rounds", 1) == 1 else 0.85,
+            "Checking steps against the index",
+        )
+        started = time.monotonic()
+        drafts = [step for group in GROUPS for step in state.get("drafts", {}).get(group, [])]
+        result = assemble(
+            self._in.changes,
+            self._aliases,
+            state.get("analyses", {}),
+            drafts,
+            self._in.inventory,
+            self._in.book,
+        )
+        self.trace.append(
+            TraceEntry(
+                node="validate",
+                summary=f"{len(result.steps)} steps kept, {len(result.dropped)} items dropped",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        )
+        return {"assembly": result}
+
+    async def _review(self, state: _State) -> _State:
+        self._progress(
+            "reviewing", 0.65 if state.get("rounds", 1) == 1 else 0.9, "Reviewing the plan"
+        )
+        assembly = state["assembly"]
+        missing = [
+            f"{c.change_id} {c.item_id}: {c.text}"
+            for c in assembly.coverage
+            if c.status == "missing"
+        ]
+        messages = reviewer_messages(
+            language=self._in.language,
+            process=self._in.process,
+            changes=self._by_alias,
+            gateway_notes=self._in.gateway_notes,
+            steps=assembly.steps,
+            missing=missing,
+        )
+        review = await self._call("review", self._models.reviewer, ReviewAnswer, messages)
+        # Checked without a model: values the code writes that the database would refuse.
+        contract = unknown_values(assembly.steps, allowed_values(self._in.book.items.values()))
+        contract += _missing_items(assembly)
+        feedback: dict[tuple[PlanLayer, ...], list[Finding]] = {}
+        for finding in contract:
+            layer = finding.layer or "db"
+            group = next(g for g in GROUPS if layer in g)
+            feedback.setdefault(group, []).append(finding)
+        if review is not None:
+            for reported in review.findings:
+                if reported.severity != "high" or reported.layer is None:
+                    continue
+                group = next(g for g in GROUPS if reported.layer in g)
+                feedback.setdefault(group, []).append(
+                    Finding(
+                        severity="high",
+                        message=reported.message,
+                        step_ids=tuple(reported.step_ids),
+                        layer=reported.layer,
+                    )
+                )
+        return {"review": review, "feedback": feedback, "contract": contract}
+
+    def _after_review(self, state: _State) -> Literal["plan", "__end__"]:
+        if state.get("feedback") and state.get("rounds", 0) < 2 and not self._spent():
+            return "plan"
+        return "__end__"
+
+    # --- helpers ------------------------------------------------------------------------------
+
+    def _evidence_for(
+        self, group: tuple[PlanLayer, ...], analyses: Mapping[str, AnalystAnswer]
+    ) -> list[Evidence]:
+        cited = {
+            e.strip().upper()
+            for a in analyses.values()
+            for item in a.items
+            if item.layer in group
+            for e in item.evidence
+        }
+        chosen: dict[str, Evidence] = {}
+        for evidence in self._in.book.items.values():
+            if evidence.id in cited or evidence.layer in group:
+                chosen[evidence.id] = evidence
+        return list(chosen.values())[:MAX_EVIDENCE_PER_GROUP]
+
+    def _spent(self) -> bool:
+        return self.usage.input_tokens + self.usage.output_tokens >= self._in.token_budget
+
+    async def _call[T: BaseModel](
+        self, node: str, llm: LLM, schema: type[T], messages: Sequence[Message]
+    ) -> T | None:
+        if self._spent():
+            self.partial.append(f"{node}: skipped, the token budget was used up")
+            return None
+        async with self._limit:
+            started = time.monotonic()
+            try:
+                reply = await llm.structured(schema, messages)
+            except LLMFailed as exc:
+                self.partial.append(f"{node}: {exc.message}")
+                self.trace.append(
+                    TraceEntry(
+                        node=node, summary=f"failed: {exc.message}", duration_ms=_ms(started)
+                    )
+                )
+                return None
+        self.usage = self.usage + reply.usage
+        self.trace.append(
+            TraceEntry(
+                node=node,
+                summary=_summary(reply.value),
+                duration_ms=_ms(started),
+                input_tokens=reply.usage.input_tokens,
+                output_tokens=reply.usage.output_tokens,
+                calls=reply.usage.calls,
+            )
+        )
+        return reply.value
+
+
+def _missing_items(assembly: Assembly) -> list[Finding]:
+    """Checklist items no step addresses and no accepted reason excuses."""
+    return [
+        Finding(
+            severity="high",
+            message=f"Nothing addresses {c.item_id} ({c.text}) for {c.change_id}. Add the step.",
+            layer=c.layer,
+        )
+        for c in assembly.coverage
+        if c.status == "missing"
+    ]
+
+
+def _with_latest(folder: str, inventory: Inventory) -> str:
+    latest = inventory.latest_files(folder)
+    return f"{folder} (latest: {', '.join(latest)})" if latest else folder
+
+
+def _ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+def _summary(value: BaseModel) -> str:
+    if isinstance(value, AnalystAnswer):
+        return f"{len(value.items)} items, {len(value.not_applicable)} not applicable"
+    if isinstance(value, PlannerAnswer):
+        return f"{len(value.steps)} steps"
+    if isinstance(value, ReviewAnswer):
+        high = sum(f.severity == "high" for f in value.findings)
+        return f"{len(value.findings)} findings, {high} high"
+    return type(value).__name__
