@@ -136,15 +136,11 @@ class Neo4jCodeRepository:
             await self.delete_snapshot(record["id"])
 
     async def delete_snapshot(self, snapshot_id: str) -> None:
-        # Deleted in slices so a large index never needs one huge transaction.
-        for label in ("Chunk", "Symbol", "File", "ApiRoute", "DbTable", "TraceId"):
+        # One static label per query so the (label, snapshot_id) indexes are used, and slices
+        # so a large index never needs one huge transaction.
+        for query in _DELETE_SLICES:
             while True:
-                result = await self._graph.write(
-                    "MATCH (n {snapshot_id: $id}) WHERE $label IN labels(n) "
-                    "WITH n LIMIT 2000 DETACH DELETE n RETURN count(*) AS n",
-                    id=snapshot_id,
-                    label=label,
-                )
+                result = await self._graph.write(query, id=snapshot_id)
                 if not result.records or result.records[0]["n"] == 0:
                     break
         await self._graph.write("MATCH (s:Snapshot {id: $id}) DETACH DELETE s", id=snapshot_id)
@@ -157,19 +153,27 @@ class Neo4jCodeRepository:
         for record in result.records:
             await self.delete_snapshot(record["id"])
 
-    async def known_vectors(self, project_id: str, model: str) -> dict[str, list[float]]:
-        """Current vectors by chunk text hash, so unchanged code is not embedded again."""
-        result = await self._graph.read(
-            """
-            MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot)
-            WHERE s.status = 'ready' AND s.embedding_model = $model
-            MATCH (c:Chunk {snapshot_id: s.id}) WHERE c.embedding IS NOT NULL
-            RETURN c.text_hash AS hash, c.embedding AS embedding
-            """,
-            project_id=project_id,
-            model=model,
-        )
-        return {r["hash"]: list(r["embedding"]) for r in result.records}
+    async def known_vectors(
+        self, project_id: str, model: str, hashes: Sequence[str]
+    ) -> dict[str, list[float]]:
+        """Vectors already computed for these chunk texts, so unchanged code is not embedded
+        again. Asked in batches, so a large project never loads every vector at once."""
+        found: dict[str, list[float]] = {}
+        for batch in _batches(hashes, 1000):
+            result = await self._graph.read(
+                """
+                MATCH (:Project {id: $project_id})-[:HAS_SNAPSHOT]->(s:Snapshot)
+                WHERE s.status = 'ready' AND s.embedding_model = $model
+                MATCH (c:Chunk {snapshot_id: s.id})
+                WHERE c.text_hash IN $hashes AND c.embedding IS NOT NULL
+                RETURN DISTINCT c.text_hash AS hash, c.embedding AS embedding
+                """,
+                project_id=project_id,
+                model=model,
+                hashes=batch,
+            )
+            found.update({r["hash"]: list(r["embedding"]) for r in result.records})
+        return found
 
     # --- writes ---------------------------------------------------------------------------
 
@@ -233,6 +237,11 @@ RETURN size(ranked) AS raw,
 """
 
 
+_DELETE_SLICES: tuple[LiteralString, ...] = tuple(
+    f"MATCH (n:{label} {{snapshot_id: $id}}) WITH n LIMIT 2000 DETACH DELETE n RETURN count(*) AS n"
+    for label in ("Chunk", "Symbol", "File", "ApiRoute", "DbTable", "TraceId")
+)
+
 _LOOKUP_INDEXES: tuple[LiteralString, ...] = (
     "CREATE INDEX file_key IF NOT EXISTS FOR (f:File) ON (f.snapshot_id, f.path)",
     "CREATE INDEX symbol_key IF NOT EXISTS FOR (s:Symbol) ON (s.snapshot_id, s.id)",
@@ -240,6 +249,9 @@ _LOOKUP_INDEXES: tuple[LiteralString, ...] = (
     "CREATE INDEX route_key IF NOT EXISTS FOR (r:ApiRoute) ON (r.snapshot_id, r.method, r.path)",
     "CREATE INDEX table_key IF NOT EXISTS FOR (t:DbTable) ON (t.snapshot_id, t.name)",
     "CREATE INDEX trace_key IF NOT EXISTS FOR (t:TraceId) ON (t.snapshot_id, t.value)",
+    "CREATE INDEX route_snapshot IF NOT EXISTS FOR (r:ApiRoute) ON (r.snapshot_id)",
+    "CREATE INDEX table_snapshot IF NOT EXISTS FOR (t:DbTable) ON (t.snapshot_id)",
+    "CREATE INDEX trace_snapshot IF NOT EXISTS FOR (t:TraceId) ON (t.snapshot_id)",
     "CREATE INDEX file_snapshot IF NOT EXISTS FOR (f:File) ON (f.snapshot_id)",
     "CREATE INDEX symbol_snapshot IF NOT EXISTS FOR (s:Symbol) ON (s.snapshot_id)",
     "CREATE INDEX chunk_snapshot IF NOT EXISTS FOR (c:Chunk) ON (c.snapshot_id)",

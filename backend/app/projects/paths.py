@@ -30,7 +30,19 @@ def resolve_project_root(raw: str) -> Path:
 
     if not os.access(resolved, os.R_OK | os.X_OK):
         raise _not_readable(str(resolved))
+    if _too_broad(resolved):
+        # Indexing a whole disk or home folder would read other projects, mail, keys and
+        # documents the user never meant to hand over.
+        raise InvalidInput(
+            f"{resolved} holds far more than one project. Pick the project's own folder.",
+            code="FOLDER_TOO_BROAD",
+        )
     return resolved
+
+
+def _too_broad(path: Path) -> bool:
+    home = Path.home().resolve()
+    return path == Path(path.anchor) or path == home or path in home.parents
 
 
 def is_same_folder(a: str, b: str) -> bool:

@@ -22,6 +22,20 @@ from app.projects.models import LayerRule
         ("docs/PROCESS-MAPPING.md", "docs"),
         ("frontend/package.json", "config"),
         ("compose.yaml", "config"),
+        # Cases from the M3 review
+        ("backend/app/indexing/chunker.py", "usecase"),
+        ("app/main.py", "usecase"),
+        ("app/Http/Controllers/OrderController.php", "api"),
+        ("app/Models/Order.php", "db"),
+        ("src/orders/orders.controller.ts", "api"),
+        ("src/orders/order.entity.ts", "db"),
+        ("src/orders/orders.service.ts", "usecase"),
+        ("frontend/src/store/cart.ts", "state"),
+        ("frontend/src/schema/order.ts", "usecase"),
+        ("frontend/components/status-badge.tsx", "ui"),
+        ("backend/internal/orders/workflow.go", "state"),
+        ("backend/internal/orders/order_store.go", "db"),
+        ("frontend/src/cart.store.ts", "state"),
     ],
 )
 def test_layers_follow_paths_and_file_types(path: str, layer: str) -> None:

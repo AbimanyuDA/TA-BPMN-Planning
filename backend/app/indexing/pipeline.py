@@ -111,7 +111,7 @@ async def _embed(
     ctx: JobContext, repo: Neo4jCodeRepository, inputs: IndexInputs, files: list[IndexedFile]
 ) -> tuple[dict[str, list[float]], int]:
     chunks = {c.text_hash: c.embed_text for f in files for c in f.parsed.chunks}
-    known = await repo.known_vectors(inputs.project.id, inputs.model_id)
+    known = await repo.known_vectors(inputs.project.id, inputs.model_id, list(chunks))
     vectors = {h: v for h, v in known.items() if h in chunks}
     todo = [(h, text) for h, text in chunks.items() if h not in vectors]
     for start in range(0, len(todo), EMBED_BATCH):

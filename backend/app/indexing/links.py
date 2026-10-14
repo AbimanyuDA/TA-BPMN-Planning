@@ -26,10 +26,22 @@ from app.indexing.routes import (
 )
 
 _GENERIC_TRACE = re.compile(r"\b[A-Z]{2,6}-[A-Z]{2,6}-\d{3}\b")
+# A table name, optionally schema-qualified and quoted: orders, "orders", public.orders.
+_TABLE = r"\"?(?:[A-Za-z_]\w*\"?\.\"?)?([A-Za-z_]\w*)"
 _WRITE = re.compile(
-    r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO)\s+\"?([A-Za-z_]\w*)", re.IGNORECASE
+    rf"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO)\s+{_TABLE}", re.IGNORECASE
 )
-_READ = re.compile(r"\b(?:FROM|JOIN)\s+\"?([A-Za-z_]\w*)", re.IGNORECASE)
+_READ = re.compile(rf"\b(?:FROM|JOIN)\s+{_TABLE}", re.IGNORECASE)
+# String literals of any of the usual languages; SQL in application code lives in them.
+_STRING = re.compile(
+    r'"""([\s\S]{0,20000}?)"""'
+    r"|`([^`]{0,20000})`"
+    r'|"((?:[^"\\\n]|\\.){0,5000})"'
+    r"|'((?:[^'\\\n]|\\.){0,5000})'"
+)
+_ENTRY_STEMS = frozenset({"layout", "_app", "app", "main", "index", "root", "_document"})
+MAX_RULES_PER_CLASS = 5
+_SQL_START = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|MERGE)\b", re.IGNORECASE)
 _CLASS_ATTR = re.compile(
     r"""\bclass(?:Name)?\s*=\s*(\{[^}]{0,2000}\}|"[^"]{0,2000}"|'[^']{0,2000}')"""
 )
@@ -86,7 +98,7 @@ def extract_links(
             (s.id, t) for f in files for s in f.parsed.symbols for t in s.tables_defined
         ),
         table_uses=tuple(_table_uses(files, texts, lookup)),
-        style_uses=tuple(_style_uses(files, texts, lookup)),
+        style_uses=tuple(_style_uses(files, texts, lookup, imports)),
         trace_mentions=tuple(_trace_mentions(files, texts, lookup, known_trace_ids)),
         imports=tuple(imports),
         calls=tuple(_calls(files, texts, resolver, imports)),
@@ -226,22 +238,29 @@ def _requests(
 def _table_uses(
     files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLookup
 ) -> list[tuple[str, str, str]]:
+    """Reads and writes found in SQL string literals. Comments, imports and prose never count:
+    `// update orders` or `import x from "users"` is not a query."""
     tables = {t for f in files for s in f.parsed.symbols for t in s.tables_defined}
     uses: set[tuple[str, str, str]] = set()
     for f in files:
         if f.file.language == "sql" or f.layer in (Layer.DOCS, Layer.TEST):
             continue
         text = texts[f.file.path]
-        for pattern, kind in ((_WRITE, "WRITES"), (_READ, "READS")):
-            for match in pattern.finditer(text):
-                table = match.group(1)
-                symbol = lookup.at(f.file.path, text.count("\n", 0, match.start()) + 1)
-                if (
-                    table in tables
-                    and symbol
-                    and not (kind == "READS" and _preceded_by_delete(text, match.start()))
-                ):
-                    uses.add((symbol.id, table, kind))
+        for literal in _STRING.finditer(text):
+            sql = next(group for group in literal.groups() if group is not None)
+            sql = sql.replace('\\"', '"').replace("\\'", "'")
+            if not _SQL_START.match(sql):
+                continue
+            symbol = lookup.at(f.file.path, text.count("\n", 0, literal.start()) + 1)
+            if symbol is None:
+                continue
+            for pattern, kind in ((_WRITE, "WRITES"), (_READ, "READS")):
+                for match in pattern.finditer(sql):
+                    table = match.group(1)
+                    if table in tables and not (
+                        kind == "READS" and _preceded_by_delete(sql, match.start())
+                    ):
+                        uses.add((symbol.id, table, kind))
     return sorted(uses)
 
 
@@ -250,17 +269,43 @@ def _preceded_by_delete(text: str, offset: int) -> bool:
 
 
 def _style_uses(
-    files: list[IndexedFile], texts: dict[str, str], lookup: _SymbolLookup
+    files: list[IndexedFile],
+    texts: dict[str, str],
+    lookup: _SymbolLookup,
+    imports: list[tuple[str, str]],
 ) -> list[tuple[str, str, str]]:
-    rules: dict[str, list[str]] = defaultdict(list)
+    """Component -> CSS rule for each class it uses, limited to stylesheets the component can
+    see: ones it imports, ones next to it, and global ones (imported by an entry file such as a
+    layout, or by nobody, i.e. linked from HTML). A class defined in more than a few visible
+    rules is too generic to say anything and is left out."""
+    css_files = {f.file.path for f in files if f.layer == Layer.STYLE}
+    imported_by: dict[str, set[str]] = defaultdict(set)
+    imported: dict[str, set[str]] = defaultdict(set)
+    for source, target in imports:
+        if target in css_files:
+            imported_by[target].add(source)
+            imported[source].add(target)
+    global_css = {
+        css
+        for css in css_files
+        if not imported_by[css]
+        or any(PurePosixPath(i).stem.lower() in _ENTRY_STEMS for i in imported_by[css])
+    }
+    rules: dict[str, list[CodeSymbol]] = defaultdict(list)
     for f in files:
         for symbol in f.parsed.symbols:
             for cls in symbol.css_classes:
-                rules[cls].append(symbol.id)
+                rules[cls].append(symbol)
     uses: set[tuple[str, str, str]] = set()
     for f in files:
         if f.file.language not in FRONTEND_LANGUAGES:
             continue
+        here = str(PurePosixPath(f.file.path).parent)
+        visible = (
+            global_css
+            | imported[f.file.path]
+            | {c for c in css_files if str(PurePosixPath(c).parent) == here}
+        )
         text = texts[f.file.path]
         for match in _CLASS_ATTR.finditer(text):
             owner = lookup.at(f.file.path, text.count("\n", 0, match.start()) + 1)
@@ -269,7 +314,9 @@ def _style_uses(
             value = match.group(1)
             strings = _QUOTED.findall(value) if value.startswith("{") else [value[1:-1]]
             for cls in {c for s in strings for c in s.split()}:
-                uses.update((owner.id, rule, cls) for rule in rules.get(cls, []))
+                found = [r for r in rules.get(cls, []) if r.path in visible]
+                if len(found) <= MAX_RULES_PER_CLASS:
+                    uses.update((owner.id, rule.id, cls) for rule in found)
     return sorted(uses)
 
 

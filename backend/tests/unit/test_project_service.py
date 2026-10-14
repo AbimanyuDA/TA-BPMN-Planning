@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from app.core.errors import Conflict, NotFound
+from app.core.errors import Conflict, InvalidInput, NotFound
 from app.projects.models import LayerRule, ProjectCreate, ProjectUpdate
+from app.projects.paths import resolve_project_root
 from app.projects.service import ProjectService
 from tests.memory_repos import InMemoryProjectRepository
 
@@ -90,3 +91,9 @@ async def test_same_folder_with_different_letter_case_is_a_conflict(tmp_path: Pa
 
     with pytest.raises(Conflict):
         await service.create(ProjectCreate(name="Again", root_path=str(other_case)))
+
+
+@pytest.mark.parametrize("root", ["/", str(Path.home())])
+def test_whole_disk_or_home_folder_is_refused(root: str) -> None:
+    with pytest.raises(InvalidInput, match="far more than one project"):
+        resolve_project_root(root)

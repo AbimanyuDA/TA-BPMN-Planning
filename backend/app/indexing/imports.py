@@ -69,9 +69,10 @@ class ImportResolver:
 
 
 def _module_specifier(source: str) -> str:
-    """`import { a } from "@/lib/api";` -> `@/lib/api`."""
+    """`import { a } from "@/lib/api";` -> `@/lib/api`; also `import "./panel.css";`."""
     match = re.search(
-        r"""from\s+["']([^"']+)["']|^["']([^"']+)["']$|require\(["']([^"']+)["']\)""",
+        r"""from\s+["']([^"']+)["']|^import\s+["']([^"']+)["']|^["']([^"']+)["']$"""
+        r"""|require\(["']([^"']+)["']\)""",
         source.strip(),
     )
     if not match:
