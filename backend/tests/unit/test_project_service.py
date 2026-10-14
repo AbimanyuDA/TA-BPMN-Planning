@@ -1,0 +1,79 @@
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app.core.errors import Conflict, NotFound
+from app.projects.models import LayerRule, ProjectCreate, ProjectUpdate
+from app.projects.service import ProjectService
+from tests.memory_repos import InMemoryProjectRepository
+
+NOW = datetime(2026, 10, 14, 9, 0, tzinfo=UTC)
+
+
+def make_service(repo: InMemoryProjectRepository | None = None) -> ProjectService:
+    ids = iter(f"p{n}" for n in range(1, 100))
+    return ProjectService(
+        repo or InMemoryProjectRepository(),
+        clock=lambda: NOW,
+        new_id=lambda: next(ids),
+    )
+
+
+async def test_create_stores_resolved_root(tmp_path: Path) -> None:
+    service = make_service()
+
+    project = await service.create(ProjectCreate(name="ERP", root_path=str(tmp_path)))
+
+    assert project.id == "p1"
+    assert project.root_path == str(tmp_path.resolve())
+    assert project.created_at == NOW
+    assert await service.list_all() == [project]
+
+
+async def test_same_folder_twice_is_a_conflict_pointing_at_the_existing_project(
+    tmp_path: Path,
+) -> None:
+    service = make_service()
+    first = await service.create(ProjectCreate(name="ERP", root_path=str(tmp_path)))
+
+    with pytest.raises(Conflict) as caught:
+        await service.create(ProjectCreate(name="Again", root_path=str(tmp_path)))
+
+    assert caught.value.code == "PROJECT_EXISTS"
+    assert caught.value.details == {"project_id": first.id}
+
+
+async def test_update_changes_only_given_fields(tmp_path: Path) -> None:
+    service = make_service()
+    created = await service.create(ProjectCreate(name="ERP", root_path=str(tmp_path)))
+    rules = [LayerRule(glob="web/**", layer="ui")]
+
+    renamed = await service.update(created.id, ProjectUpdate(name="Mini ERP"))
+    ruled = await service.update(created.id, ProjectUpdate(layer_rules=rules))
+
+    assert renamed.name == "Mini ERP"
+    assert renamed.layer_rules == []
+    assert ruled.name == "Mini ERP"
+    assert ruled.layer_rules == rules
+
+
+async def test_get_update_delete_missing_project_raise_not_found() -> None:
+    service = make_service()
+
+    with pytest.raises(NotFound):
+        await service.get("nope")
+    with pytest.raises(NotFound):
+        await service.update("nope", ProjectUpdate(name="x"))
+    with pytest.raises(NotFound):
+        await service.delete("nope")
+
+
+async def test_delete_removes_project_but_not_folder(tmp_path: Path) -> None:
+    service = make_service()
+    created = await service.create(ProjectCreate(name="ERP", root_path=str(tmp_path)))
+
+    await service.delete(created.id)
+
+    assert await service.list_all() == []
+    assert tmp_path.is_dir()
