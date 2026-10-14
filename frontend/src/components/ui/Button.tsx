@@ -37,32 +37,27 @@ type LinkButtonProps = CommonProps & { to: string };
 
 /** Pill button from the lab kit. Pass `to` for an in-app link styled as a button. */
 export function Button(props: ButtonProps | LinkButtonProps) {
-  const { variant = "primary", size = "md", icon, className, children } = props;
+  const { variant = "primary", size = "md", icon, className, children, ...rest } = props;
   const classes = cn(baseClasses, sizeClasses[size], variantClasses[variant], className);
-  const glyph = icon ? <Icon icon={icon} size={size === "sm" ? 18 : 20} /> : null;
+  const content = (
+    <>
+      {icon && <Icon icon={icon} size={size === "sm" ? 18 : 20} />}
+      {children}
+    </>
+  );
 
-  if (props.to !== undefined) {
+  if ("to" in rest && rest.to !== undefined) {
     return (
-      <Link to={props.to} className={classes}>
-        {glyph}
-        {children}
+      <Link to={rest.to} className={classes}>
+        {content}
       </Link>
     );
   }
 
-  const {
-    variant: _variant,
-    size: _size,
-    icon: _icon,
-    className: _className,
-    children: _children,
-    type = "button",
-    ...rest
-  } = props;
+  const { type = "button", ...buttonProps } = rest as Omit<ButtonProps, keyof CommonProps>;
   return (
-    <button type={type} className={classes} {...rest}>
-      {glyph}
-      {children}
+    <button type={type} className={classes} {...buttonProps}>
+      {content}
     </button>
   );
 }

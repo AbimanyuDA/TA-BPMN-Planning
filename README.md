@@ -1,0 +1,65 @@
+# BPMN Change Planner
+
+Final project (Tugas Akhir), IIM Lab, ITS Surabaya.
+
+Given a website repository and a BPMN process whose tasks map one-to-one to the site's features, the
+planner turns an edit to the BPMN into a change plan for every layer of the code: UI, styles, API, use
+cases, database, state transitions and tests. The plan is the end product for now; generating the code
+from it is later work.
+
+How it gets there, in short: the BPMN is reduced to an activity graph (following Sungkono et al.), the
+old and new graphs are diffed with deterministic rules, and only then do LLM agents search the indexed
+code for evidence and write the plan. The full design is in [docs/design.md](docs/design.md).
+
+## Status
+
+| Milestone | Scope | State |
+|---|---|---|
+| M1 | Projects, folder browser, app shell, Neo4j | done |
+| M2 | BPMN → activity graph, diff, impact rules | next |
+| M3 | Code indexing and hybrid search | |
+| M4 | LLM providers, mapping agent, baseline mapping UI | |
+| M5 | Planning agents and plan view | |
+| M6 | Plan revision chat, evaluation harness | |
+
+## Requirements
+
+Docker, [uv](https://docs.astral.sh/uv/), Node 22 and pnpm.
+
+## Run it
+
+```sh
+cp .env.example .env                 # then set NEO4J_PASSWORD
+docker compose up -d neo4j
+cd backend && uv sync && uv run uvicorn app.main:create_app --factory --port 8100
+cd frontend && pnpm install && pnpm dev     # in a second terminal
+```
+
+Open http://127.0.0.1:5180. The API's interactive docs are at http://127.0.0.1:8100/docs.
+
+Both servers listen on 127.0.0.1 only. The backend can list folders on this machine, so it must not be
+reachable from the network.
+
+## Checks
+
+```sh
+docker compose --profile test up -d neo4j-test     # throwaway database for tests
+
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest --cov
+
+cd frontend
+pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm e2e
+```
+
+`pnpm e2e` starts its own backend on port 8101 against `neo4j-test` and Vite on 5181, so it can run
+while the dev servers are up. Screenshots at 1440, 1024, 768 and 390 px land in
+`frontend/test-results/screens/`.
+
+## Layout
+
+```
+backend/    FastAPI app (app/) and tests (unit/ without Neo4j, integration/ against neo4j-test)
+frontend/   Vite + React app; UI built from the lab design kit (Petrol)
+docs/       design.md, api-contract.md, plans/ (one plan per milestone)
+```
