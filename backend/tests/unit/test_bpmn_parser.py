@@ -105,8 +105,10 @@ def test_boundary_event_records_the_task_it_interrupts() -> None:
 def test_data_inputs_and_outputs_resolve_to_names() -> None:
     task = (
         '<bpmn:userTask id="A" name="Create order">'
-        '<bpmn:dataInputAssociation id="DI"><bpmn:sourceRef>DS</bpmn:sourceRef></bpmn:dataInputAssociation>'
-        '<bpmn:dataOutputAssociation id="DO"><bpmn:targetRef>DOR</bpmn:targetRef></bpmn:dataOutputAssociation>'
+        '<bpmn:dataInputAssociation id="DI"><bpmn:sourceRef>DS</bpmn:sourceRef>'
+        "</bpmn:dataInputAssociation>"
+        '<bpmn:dataOutputAssociation id="DO"><bpmn:targetRef>DOR</bpmn:targetRef>'
+        "</bpmn:dataOutputAssociation>"
         "</bpmn:userTask>"
         '<bpmn:dataStoreReference id="DS" name="Customers" />'
         '<bpmn:dataObjectReference id="DOR" name="Sales order" dataObjectRef="OBJ" />'

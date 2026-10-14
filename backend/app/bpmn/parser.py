@@ -3,7 +3,15 @@ from dataclasses import dataclass, field, replace
 
 from lxml import etree
 
-from app.bpmn.model import BpmnDocument, BpmnProcess, Element, Flow, MessageFlow, RelationType
+from app.bpmn.model import (
+    BpmnDocument,
+    BpmnProcess,
+    Element,
+    ElementKind,
+    Flow,
+    MessageFlow,
+    RelationType,
+)
 from app.core.errors import InvalidInput
 
 BPMN_NS = "http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -69,7 +77,7 @@ def _q(name: str) -> str:
 def parse_bpmn(data: bytes) -> BpmnDocument:
     root = _load(data)
     participants = {
-        p.get("processRef"): p.get("name") or p.get("id", "")
+        p.get("processRef", ""): p.get("name") or p.get("id") or ""
         for p in root.iter(_q("participant"))
         if p.get("processRef")
     }
@@ -163,7 +171,7 @@ class _ProcessReader:
 
         def walk(lane: etree._Element) -> None:
             for ref in lane.findall(_q("flowNodeRef")):
-                lanes[(ref.text or "").strip()] = lane.get("name") or lane.get("id", "")
+                lanes[(ref.text or "").strip()] = lane.get("name") or lane.get("id") or ""
             # Children are visited after the parent so the innermost lane wins.
             for child in lane.iterfind(f"{_q('childLaneSet')}/{_q('lane')}"):
                 walk(child)
@@ -215,7 +223,9 @@ class _ProcessReader:
         node_id = node.get("id", "")
         if tag == "complexGateway":
             self._warnings.append(f"Gateway '{node_id}' is a complexGateway; it is treated as OR.")
-        kind = "task" if tag in TASK_TAGS else "event" if tag in EVENT_TAGS else "gateway"
+        kind: ElementKind = (
+            "task" if tag in TASK_TAGS else "event" if tag in EVENT_TAGS else "gateway"
+        )
         return Element(
             id=node_id,
             kind=kind,
