@@ -15,12 +15,14 @@ import { useProcess, useProject } from "@/lib/api/queries";
 import { PLAN_LAYER_ORDER, type Plan } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
 import { t } from "@/messages/en";
+import { PlanCompare } from "./PlanCompare";
 import { PlanOverview } from "./PlanOverview";
 import { PlanTrace } from "./PlanTrace";
+import { RevisionPanel } from "./RevisionPanel";
 import { StepCard } from "./StepCard";
 
-type Tab = "overview" | "steps" | "trace";
-const TABS: Tab[] = ["overview", "steps", "trace"];
+type Tab = "overview" | "steps" | "trace" | "compare";
+const TABS: Tab[] = ["overview", "steps", "trace", "compare"];
 
 export function PlanPage() {
   const { planId = "" } = useParams();
@@ -44,7 +46,10 @@ function PlanView({ plan }: { plan: Plan }) {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const location = useLocation();
-  const tab: Tab = TABS.includes(params.get("tab") as Tab) ? (params.get("tab") as Tab) : "overview";
+  const items = versions.data?.items ?? [];
+  // Compare needs a second version; until there is one the tab is not offered.
+  const tabs = items.length > 1 ? TABS : TABS.filter((x) => x !== "compare");
+  const tab: Tab = tabs.includes(params.get("tab") as Tab) ? (params.get("tab") as Tab) : "overview";
   const [exportError, setExportError] = useState<string | null>(null);
   const done = plan.checklist_coverage.filter((c) => c.status === "addressed").length;
   const na = plan.checklist_coverage.filter((c) => c.status === "not_applicable").length;
@@ -84,16 +89,16 @@ function PlanView({ plan }: { plan: Plan }) {
         title={t.plans.title(plan.version)}
         actions={
           <>
-            {(versions.data?.items.length ?? 0) > 1 && (
+            {items.length > 1 && (
               <Select
                 aria-label={t.plans.version}
                 value={plan.id}
                 onChange={(event) => navigate(`/plans/${event.target.value}${location.search}`)}
-                className="w-56"
+                className="w-72"
               >
-                {versions.data?.items.map((v) => (
+                {items.map((v) => (
                   <option key={v.id} value={v.id}>
-                    {t.plans.versionOption(v.version, formatDateTime(v.created_at))}
+                    {t.plans.versionOption(v.version, formatDateTime(v.created_at), v.parent_version)}
                   </option>
                 ))}
               </Select>
@@ -113,22 +118,43 @@ function PlanView({ plan }: { plan: Plan }) {
         <span className="text-small text-ink">{t.plans.counts(plan.steps.length, plan.changes.length)}</span>
         <span className="text-small text-ink-2">{t.plans.coverageCounts(done, na, missing)}</span>
         <span className="text-small text-ink-3">{formatDateTime(plan.created_at)}</span>
+        {plan.parent_version && (
+          <span className="text-small text-ink-2">
+            {t.plans.revisedFrom(plan.parent_version)}
+            {plan.revision && <q className="ml-1 text-ink">{plan.revision.constraint}</q>}
+          </span>
+        )}
       </div>
       {plan.status === "partial" && <Alert tone="warning" title={t.plans.partialNote} className="mb-5" />}
       {exportError && <Alert tone="error" title={exportError} className="mb-5" />}
 
-      <SegmentedTabs
-        tabs={TABS.map((value) => ({ value, label: t.plans.tabs[value] }))}
-        value={tab}
-        onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
-        label={t.plans.tabsLabel}
-        idPrefix="plan"
-      />
+      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+        <div className="min-w-0">
+          <SegmentedTabs
+            tabs={tabs.map((value) => ({ value, label: t.plans.tabs[value] }))}
+            value={tab}
+            onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
+            label={t.plans.tabsLabel}
+            idPrefix="plan"
+          />
 
-      <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
-        {tab === "overview" && <PlanOverview plan={plan} />}
-        {tab === "steps" && <Steps plan={plan} />}
-        {tab === "trace" && <PlanTrace plan={plan} />}
+          <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
+            {tab === "overview" && <PlanOverview plan={plan} />}
+            {tab === "steps" && <Steps plan={plan} />}
+            {tab === "trace" && <PlanTrace plan={plan} />}
+            {tab === "compare" && (
+              <PlanCompare
+                plan={plan}
+                versions={items}
+                otherId={params.get("with")}
+                onPick={(other) => setParams({ tab: "compare", with: other }, { replace: true })}
+              />
+            )}
+          </div>
+        </div>
+        <aside className="lg:sticky lg:top-20">
+          <RevisionPanel plan={plan} />
+        </aside>
       </div>
     </>
   );

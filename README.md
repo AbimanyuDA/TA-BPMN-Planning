@@ -20,7 +20,7 @@ code for evidence and write the plan. The full design is in [docs/design.md](doc
 | M3 | Code indexing, cross-layer links, hybrid search | done |
 | M4 | LLM providers, mapping agent, baseline mapping UI | done |
 | M5 | Planning agents and plan view | done |
-| M6 | Plan revision chat, evaluation harness | next |
+| M6 | Plan revision chat, version compare, evaluation harness (E1–E3) | done; E3 awaits implementation branches |
 
 ## Requirements
 
@@ -71,6 +71,23 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm e2e
 `pnpm e2e` starts its own backend on port 8101 against `neo4j-test` and Vite on 5181, so it can run
 while the dev servers are up. Screenshots at 1440, 1024, 768 and 390 px land in
 `frontend/test-results/screens/`.
+
+## Evaluation
+
+Three experiments for the thesis, run from `backend/` against the dev database. Results are
+written to `eval/results/` as JSON and Markdown (not committed: they depend on the machine and,
+for E2 and E3, on the model). The ground truth is in [eval/ground_truth/](eval/ground_truth/).
+
+```sh
+uv run python -m evaluation e1                       # change detection and activity matching
+uv run python -m evaluation e2 --project <id> --process <id>               # retrieval only
+uv run python -m evaluation e2 --project <id> --process <id> --with-model  # plus the Agent Mapper
+uv run python -m evaluation e3 --process <id> --variants full,no-review,single-shot --repeats 3
+```
+
+E1 needs nothing but the BPMN fixtures. E2 needs the project indexed. E3 needs the process
+mapped and, per scenario, the files a real implementation changed (see the ground truth README);
+E2 with a model and E3 call the configured LLM and spend tokens.
 
 ## Layout
 

@@ -1,6 +1,6 @@
 import { API_BASE_URL } from "@/lib/config";
 import { request } from "./client";
-import type { Job, Plan, PlanListItem, PlanRequest } from "./types";
+import type { Job, Plan, PlanComparison, PlanListItem, PlanMessage, PlanRequest, PlanThread } from "./types";
 
 const enc = encodeURIComponent;
 
@@ -21,4 +21,16 @@ export async function getPlanMarkdown(planId: string): Promise<string> {
   const response = await fetch(new URL(`${API_BASE_URL}/plans/${enc(planId)}/markdown`, window.location.origin));
   if (!response.ok) throw new Error(`The backend answered with status ${response.status}.`);
   return response.text();
+}
+
+export function postPlanMessage(planId: string, content: string): Promise<{ message: PlanMessage; job: Job }> {
+  return request(`/plans/${enc(planId)}/messages`, { method: "POST", json: { content } });
+}
+
+export function getPlanThread(planId: string): Promise<PlanThread> {
+  return request<PlanThread>(`/plans/${enc(planId)}/messages`);
+}
+
+export function comparePlans(planId: string, otherId: string): Promise<PlanComparison> {
+  return request<PlanComparison>(`/plans/${enc(planId)}/compare/${enc(otherId)}`);
 }

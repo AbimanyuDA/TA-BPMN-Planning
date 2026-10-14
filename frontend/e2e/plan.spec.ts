@@ -70,6 +70,33 @@ test("generate a plan for a saved draft and read it", async ({ page }) => {
     await page.screenshot({ path: "test-results/screens/plan-1440.png", fullPage: true, animations: "disabled" });
     await page.setViewportSize({ width: 390, height: 900 });
     await page.screenshot({ path: "test-results/screens/plan-390.png", fullPage: true, animations: "disabled" });
+    await page.setViewportSize({ width: 1440, height: 1200 });
+
+    // A question is answered from the plan and links to the step it relies on.
+    const message = page.getByRole("textbox", { name: "Message about this plan" });
+    await message.fill("Kenapa ada migrasi baru?");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Langkah S1 menangani hal itu.")).toBeVisible({ timeout: 60_000 });
+    await expect(message).toHaveValue("");
+
+    // A change request makes version 2; the reply links to it and to the comparison.
+    await message.fill("Tolak pengajuan bila anggaran habis");
+    await message.press("ControlOrMeta+Enter");
+    await expect(page.getByText("Made version 2")).toBeVisible({ timeout: 60_000 });
+    await page.getByRole("link", { name: "Compare" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Change plan v2" })).toBeVisible();
+    await expect(page).toHaveURL(/tab=compare/);
+    await expect(page.getByText("From v1 to v2")).toBeVisible();
+    await expect(page.getByText("Tolak pengajuan bila anggaran habis", { exact: true }).first()).toBeVisible();
+    const changed = page.getByRole("region", { name: "API" }).getByRole("article").first();
+    await expect(changed.getByText("Changed", { exact: true })).toBeVisible();
+    await changed.getByText("What changed: description").click();
+    await expect(changed.getByText(/Add the budget check\. Tolak pengajuan bila anggaran habis/)).toBeVisible();
+    await expect(page.getByText("Revised from v1")).toBeVisible();
+
+    await page.screenshot({ path: "test-results/screens/plan-compare-1440.png", fullPage: true, animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.screenshot({ path: "test-results/screens/plan-compare-390.png", fullPage: true, animations: "disabled" });
   } finally {
     await api.delete(`/api/v1/projects/${project.id}`);
     rmSync(root, { recursive: true, force: true });

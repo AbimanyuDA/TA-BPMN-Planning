@@ -457,11 +457,16 @@ export interface Plan {
     trace: PlanTraceEntry[];
   };
   created_at: string;
+  request: PlanRequest | null;
+  /** The user's revision constraints so far, the newest last. */
+  constraints: string[];
+  revision: { message: string; constraint: string; layers: PlanLayer[] } | null;
 }
 
 export interface PlanListItem {
   id: string;
   version: number;
+  parent_version: number | null;
   status: "complete" | "partial";
   created_at: string;
   steps: number;
@@ -479,4 +484,46 @@ export interface PlanRequest {
   confirmed: Record<string, string>;
   rejected: [string, string][];
   gateway_notes: Record<string, string>;
+}
+
+// --- revision thread ------------------------------------------------------------------------
+
+export interface PlanMessage {
+  id: string;
+  process_id: string;
+  /** The version the message was about. */
+  plan_id: string;
+  plan_version: number;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+  intent: "question" | "revise" | null;
+  status: "ok" | "failed";
+  step_ids: string[];
+  created_plan_id: string | null;
+  created_version: number | null;
+  delta: { added: number; removed: number; changed: number } | null;
+}
+
+export interface PlanThread {
+  items: PlanMessage[];
+  job: Job | null;
+}
+
+export interface ChangedStep {
+  before: PlanStep;
+  after: PlanStep;
+  fields: string[];
+}
+
+export interface PlanComparison {
+  from_plan_id: string;
+  from_version: number;
+  to_plan_id: string;
+  to_version: number;
+  added: PlanStep[];
+  removed: PlanStep[];
+  changed: ChangedStep[];
+  unchanged: number;
+  constraints_added: string[];
 }
