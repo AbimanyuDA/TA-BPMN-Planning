@@ -253,3 +253,93 @@ def test_every_simple_erp_process_reduces_without_warnings() -> None:
             keys = {a.key for a in graph.activities}
             assert graph.warnings == (), path.name
             assert all(r.source in keys and r.target in keys for r in graph.relations), path.name
+
+
+def test_task_with_two_outgoing_flows_is_an_implicit_parallel_split() -> None:
+    graph = graph_of(
+        [("A", "task", "Approve"), ("B", "task", "Notify"), ("C", "task", "Order")],
+        [("A", "B"), ("A", "C")],
+    )
+
+    assert rels(graph) == {("A", "B", "AND", "SPLIT"), ("A", "C", "AND", "SPLIT")}
+    assert any("parallel" in w for w in graph.warnings)
+
+
+def test_conditional_flows_out_of_a_task_are_an_implicit_inclusive_split() -> None:
+    graph = graph_of(
+        [("A", "task", "Check"), ("B", "task", "Small"), ("C", "task", "Large")],
+        [("A", "B", "amount &lt; 100"), ("A", "C", "amount &gt;= 100")],
+    )
+
+    assert rels(graph) == {("A", "B", "OR", "SPLIT"), ("A", "C", "OR", "SPLIT")}
+
+
+def test_task_with_two_incoming_flows_is_an_implicit_merge() -> None:
+    graph = graph_of(
+        [("A", "task", "A"), ("B", "task", "B"), ("D", "task", "Done")],
+        [("A", "D"), ("B", "D")],
+    )
+
+    assert rels(graph) == {("A", "D", "XOR", "JOIN"), ("B", "D", "XOR", "JOIN")}
+
+
+def test_gateway_looping_onto_itself_leaves_no_dangling_relation() -> None:
+    graph = graph_of(
+        [("A", "task", "A"), ("g", "exclusiveGateway", ""), ("B", "task", "B")],
+        [("A", "g"), ("g", "g"), ("g", "B")],
+    )
+
+    keys = {a.key for a in graph.activities}
+    assert all(r.source in keys and r.target in keys for r in graph.relations)
+
+
+def test_two_flows_between_the_same_gateways_get_their_own_invisible_tasks() -> None:
+    flows_xml = (
+        '<bpmn:sequenceFlow id="f1" sourceRef="x" targetRef="y" />'
+        '<bpmn:sequenceFlow id="f2" sourceRef="x" targetRef="y" />'
+    )
+    process = parse_bpmn(
+        bpmn(
+            [
+                ("A", "task", "A"),
+                ("x", "exclusiveGateway", ""),
+                ("y", "exclusiveGateway", ""),
+                ("C", "task", "C"),
+            ],
+            [("A", "x"), ("y", "C")],
+            extra=flows_xml,
+        )
+    ).processes[0]
+    graph = build_activity_graph(process)
+
+    relations = [(r.source, r.target, r.type, r.role) for r in graph.relations]
+    assert len(relations) == len(set(relations))
+
+
+def test_large_diagram_reduces_quickly() -> None:
+    import time
+
+    nodes: list = [("S", "startEvent", "")]  # type: ignore[type-arg]
+    flows: list = []  # type: ignore[type-arg]
+    previous = "S"
+    for i in range(400):
+        nodes += [
+            (f"x{i}", "exclusiveGateway", ""),
+            (f"a{i}", "task", f"Left {i}"),
+            (f"b{i}", "task", f"Right {i}"),
+            (f"y{i}", "exclusiveGateway", ""),
+        ]
+        flows += [
+            (previous, f"x{i}"),
+            (f"x{i}", f"a{i}"),
+            (f"x{i}", f"b{i}"),
+            (f"a{i}", f"y{i}"),
+            (f"b{i}", f"y{i}"),
+        ]
+        previous = f"y{i}"
+    process = parse_bpmn(bpmn(nodes, flows)).processes[0]
+
+    started = time.perf_counter()
+    graph = build_activity_graph(process)
+    graph.successors("a0")
+    assert time.perf_counter() - started < 1.0

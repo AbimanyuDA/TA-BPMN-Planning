@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from app.bpmn.parser import BpmnParseError, parse_bpmn
+from app.bpmn.parser import BpmnParseError, bpmn_text, parse_bpmn
 from tests.bpmn_builder import bpmn, document, process_xml
 
 SIMPLE_ERP = Path(__file__).parents[1] / "fixtures" / "bpmn" / "simple-erp"
@@ -121,27 +121,53 @@ def test_data_inputs_and_outputs_resolve_to_names() -> None:
     assert element.data_outputs == ("Sales order",)
 
 
-def test_subprocess_is_flattened_and_its_boundary_is_rewired() -> None:
-    sub = (
-        '<bpmn:subProcess id="SP" name="Check stock">'
-        '<bpmn:startEvent id="SP_S" name="" /><bpmn:task id="SP_A" name="Count" />'
-        '<bpmn:endEvent id="SP_E" name="" />'
-        '<bpmn:sequenceFlow id="f1" sourceRef="SP_S" targetRef="SP_A" />'
-        '<bpmn:sequenceFlow id="f2" sourceRef="SP_A" targetRef="SP_E" />'
-        "</bpmn:subProcess>"
-    )
+SUBPROCESS = (
+    '<bpmn:subProcess id="SP" name="Check stock">'
+    '<bpmn:startEvent id="SP_S" name="" /><bpmn:task id="SP_A" name="Count" />'
+    '<bpmn:endEvent id="SP_E" name="" />'
+    '<bpmn:sequenceFlow id="f1" sourceRef="SP_S" targetRef="SP_A" />'
+    '<bpmn:sequenceFlow id="f2" sourceRef="SP_A" targetRef="SP_E" />'
+    "</bpmn:subProcess>"
+)
+
+
+def test_subprocess_is_an_activity_that_enters_its_inner_flow() -> None:
+    nodes = [
+        ("S", "startEvent", ""),
+        ("B", "task", "Ship"),
+        ("T", "boundaryEvent", "Timeout", {"attachedToRef": "SP"}),
+    ]
+    process = parse_bpmn(bpmn(nodes, [("S", "SP"), ("SP", "B")], extra=SUBPROCESS)).processes[0]
+
+    sub = process.element("SP")
+    assert (sub.kind, sub.type, sub.name) == ("task", "subProcess", "Check stock")
+    assert [f.target for f in process.outgoing("S")] == ["SP"]
+    assert [f.target for f in process.outgoing("SP")] == ["SP_S"]
+    assert [f.source for f in process.incoming("B")] == ["SP_E"]
+    assert process.element("SP_A").subprocess == "Check stock"
+    assert process.element("T").attached_to == "SP"
+
+
+def test_collapsed_subprocess_is_a_plain_activity() -> None:
+    collapsed = '<bpmn:subProcess id="SP" name="Check stock" />'
     process = parse_bpmn(
         bpmn(
             [("S", "startEvent", ""), ("B", "task", "Ship")],
             [("S", "SP"), ("SP", "B")],
-            extra=sub,
+            extra=collapsed,
         )
     ).processes[0]
 
-    assert "SP" not in {e.id for e in process.elements}
-    assert [f.target for f in process.outgoing("S")] == ["SP_S"]
-    assert [f.source for f in process.incoming("B")] == ["SP_E"]
-    assert process.element("SP_A").subprocess == "Check stock"
+    assert process.element("SP").type == "subProcess"
+    assert [f.target for f in process.outgoing("SP")] == ["B"]
+
+
+def test_transaction_is_read_like_a_subprocess() -> None:
+    transaction = SUBPROCESS.replace("subProcess", "transaction")
+    doc = parse_bpmn(bpmn([("S", "startEvent", "")], [("S", "SP")], extra=transaction))
+
+    assert doc.processes[0].element("SP").type == "transaction"
+    assert doc.warnings == ()
 
 
 def test_collaboration_names_each_pool_and_skips_empty_pools() -> None:
@@ -164,10 +190,10 @@ def test_collaboration_names_each_pool_and_skips_empty_pools() -> None:
 
 
 def test_unknown_flow_node_is_kept_out_with_a_warning() -> None:
-    doc = parse_bpmn(bpmn([("A", "task", "A"), ("Z", "transaction", "Tx")], []))
+    doc = parse_bpmn(bpmn([("A", "task", "A"), ("Z", "choreographyTask", "Tx")], []))
 
     assert [e.id for e in doc.processes[0].elements] == ["A"]
-    assert any("transaction" in w and "Z" in w for w in doc.warnings)
+    assert any("choreographyTask" in w and "Z" in w for w in doc.warnings)
 
 
 def test_flow_to_missing_element_is_dropped_with_a_warning() -> None:
@@ -209,3 +235,29 @@ def test_oversized_document_is_rejected_before_parsing() -> None:
         parse_bpmn(b" " * (5 * 1024 * 1024 + 1))
 
     assert caught.value.code == "BPMN_TOO_LARGE"
+
+
+def test_doctype_in_utf16_is_refused_too() -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE d [<!ENTITY a "AAAA">]>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">'
+        '<bpmn:process id="P"><bpmn:task id="T" name="&a;" /></bpmn:process></bpmn:definitions>'
+    )
+    with pytest.raises(BpmnParseError) as caught:
+        parse_bpmn(xml.encode("utf-16"))
+
+    assert caught.value.code == "BPMN_DTD_NOT_ALLOWED"
+
+
+def test_latin1_file_is_read_and_returned_as_text() -> None:
+    xml = (
+        '<?xml version="1.0" encoding="ISO-8859-1"?>'
+        '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">'
+        '<bpmn:process id="P"><bpmn:task id="T" name="Café order" /></bpmn:process>'
+        "</bpmn:definitions>"
+    ).encode("latin-1")
+
+    assert parse_bpmn(xml).processes[0].element("T").name == "Café order"
+    text = bpmn_text(xml)
+    assert "Café order" in text
+    assert parse_bpmn(text.encode("utf-8")).processes[0].element("T").name == "Café order"

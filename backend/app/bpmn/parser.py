@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from lxml import etree
 
@@ -40,7 +40,7 @@ GATEWAY_TYPES: dict[str, RelationType] = {
     "eventBasedGateway": "XOR",  # deferred choice behaves as XOR (rule R9)
     "complexGateway": "OR",
 }
-SUBPROCESS_TAGS = frozenset({"subProcess", "adHocSubProcess"})
+SUBPROCESS_TAGS = frozenset({"subProcess", "adHocSubProcess", "transaction"})
 # Elements that carry no control flow of their own.
 PASSIVE_TAGS = frozenset(
     {
@@ -108,12 +108,10 @@ def _load(data: bytes) -> etree._Element:
             f"The file is {len(data) // 1024} KB; the limit is {MAX_BYTES // 1024} KB.",
             code="BPMN_TOO_LARGE",
         )
-    # BPMN never needs a DTD; refusing it outright rules out entity expansion and XXE.
+    # BPMN never needs a DTD. The byte search is a fast path for UTF-8; the check after parsing
+    # catches other encodings. Entity and network protection comes from the parser options.
     if _DOCTYPE.search(data):
-        raise BpmnParseError(
-            "The file declares a DOCTYPE, which BPMN files never need. Remove it and try again.",
-            code="BPMN_DTD_NOT_ALLOWED",
-        )
+        raise _doctype_error()
     parser = etree.XMLParser(
         resolve_entities=False,
         no_network=True,
@@ -127,6 +125,9 @@ def _load(data: bytes) -> etree._Element:
         raise BpmnParseError(
             f"The file is not valid XML (line {exc.lineno}): {exc.msg}", code="BPMN_INVALID_XML"
         ) from exc
+    docinfo = root.getroottree().docinfo
+    if docinfo.doctype or docinfo.internalDTD is not None:
+        raise _doctype_error()
     if root.tag != _q("definitions"):
         raise BpmnParseError(
             "This is XML but not a BPMN 2.0 model: the root element must be bpmn:definitions.",
@@ -135,8 +136,26 @@ def _load(data: bytes) -> etree._Element:
     return root
 
 
+def _doctype_error() -> BpmnParseError:
+    return BpmnParseError(
+        "The file declares a DOCTYPE, which BPMN files never need. Remove it and try again.",
+        code="BPMN_DTD_NOT_ALLOWED",
+    )
+
+
+def bpmn_text(data: bytes) -> str:
+    """The document as text for storage and the editor; non-UTF-8 files are re-serialised."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        root = _load(data)
+        body = etree.tostring(root.getroottree(), encoding="unicode")
+        return f'<?xml version="1.0" encoding="UTF-8"?>\n{body}'
+
+
 @dataclass
 class _Subprocess:
+    id: str
     name: str
     starts: list[str] = field(default_factory=list)
     ends: list[str] = field(default_factory=list)
@@ -154,7 +173,7 @@ class _ProcessReader:
 
     def read(self, participant: str | None, message_flows: tuple[MessageFlow, ...]) -> BpmnProcess:
         self._read_container(self._root, subprocess=None)
-        elements = self._rewire_subprocess_boundaries(self._elements)
+        elements = self._elements
         known = {e.id for e in elements}
         flows = tuple(self._valid(self._rewire_subprocess_flows(self._raw_flows), known))
         return BpmnProcess(
@@ -196,7 +215,7 @@ class _ProcessReader:
             if tag == "sequenceFlow":
                 self._raw_flows.append(_flow(child))
             elif tag in SUBPROCESS_TAGS:
-                self._read_subprocess(child, node_id)
+                self._read_subprocess(child, node_id, tag, subprocess)
             elif tag in TASK_TAGS or tag in EVENT_TAGS or tag in GATEWAY_TYPES:
                 element = self._element(child, tag, subprocess)
                 self._elements.append(element)
@@ -207,25 +226,41 @@ class _ProcessReader:
             elif tag not in PASSIVE_TAGS and tag:
                 self._warnings.append(f"Skipped unsupported element <{tag}> '{node_id}'.")
 
-    def _read_subprocess(self, element: etree._Element, node_id: str) -> None:
+    def _read_subprocess(
+        self, element: etree._Element, node_id: str, tag: str, parent: _Subprocess | None
+    ) -> None:
+        """The subprocess is an activity of its own, so renaming or removing it is a change.
+
+        When expanded, flows into it enter its start events and flows out leave from its end
+        events; a collapsed subprocess is a plain activity.
+        """
         if element.get("triggeredByEvent") == "true":
             self._warnings.append(f"Skipped event subprocess '{node_id}'; it is not analysed yet.")
             return
-        sub = _Subprocess(name=element.get("name") or node_id)
-        self._subprocesses[node_id] = sub
+        self._elements.append(self._element(element, tag, parent, kind="task"))
+        sub = _Subprocess(id=node_id, name=element.get("name") or node_id)
+        before = len(self._elements)
         self._read_container(element, sub)
-        if not sub.starts or not sub.ends:
+        has_children = len(self._elements) > before
+        if sub.starts and sub.ends:
+            self._subprocesses[node_id] = sub
+        elif has_children:
             self._warnings.append(
-                f"Subprocess '{node_id}' needs a start and an end event to be connected."
+                f"Subprocess '{node_id}' has no start or no end event, so its inner steps are not "
+                "connected to the rest of the process."
             )
 
-    def _element(self, node: etree._Element, tag: str, sub: _Subprocess | None) -> Element:
+    def _element(
+        self,
+        node: etree._Element,
+        tag: str,
+        sub: _Subprocess | None,
+        kind: ElementKind | None = None,
+    ) -> Element:
         node_id = node.get("id", "")
         if tag == "complexGateway":
             self._warnings.append(f"Gateway '{node_id}' is a complexGateway; it is treated as OR.")
-        kind: ElementKind = (
-            "task" if tag in TASK_TAGS else "event" if tag in EVENT_TAGS else "gateway"
-        )
+        kind = kind or ("task" if tag in TASK_TAGS else "event" if tag in EVENT_TAGS else "gateway")
         return Element(
             id=node_id,
             kind=kind,
@@ -249,38 +284,20 @@ class _ProcessReader:
         return tuple(self._data_names.get(r, r) for r in refs if r)
 
     def _rewire_subprocess_flows(self, flows: list[Flow]) -> list[Flow]:
-        """A flow into a subprocess enters at its start events; a flow out leaves from its ends."""
+        """Flows out of an expanded subprocess leave from its end events; it enters its starts."""
         rewired: list[Flow] = []
         for flow in flows:
-            targets = (
-                self._subprocesses[flow.target].starts
-                if flow.target in self._subprocesses
-                else [flow.target]
-            )
-            sources = (
-                self._subprocesses[flow.source].ends
-                if flow.source in self._subprocesses
-                else [flow.source]
-            )
-            for source in sources:
-                for target in targets:
-                    flow_id = (
-                        flow.id
-                        if (source, target) == (flow.source, flow.target)
-                        else f"{flow.id}@{source}>{target}"
-                    )
-                    rewired.append(Flow(flow_id, source, target, flow.name, flow.condition))
+            sub = self._subprocesses.get(flow.source)
+            if sub is None:
+                rewired.append(flow)
+                continue
+            rewired += [
+                Flow(f"{flow.id}@{end}", end, flow.target, flow.name, flow.condition)
+                for end in sub.ends
+            ]
+        for sub in self._subprocesses.values():
+            rewired += [Flow(f"{sub.id}>enter>{start}", sub.id, start) for start in sub.starts]
         return rewired
-
-    def _rewire_subprocess_boundaries(self, elements: list[Element]) -> list[Element]:
-        result = []
-        for element in elements:
-            sub = self._subprocesses.get(element.attached_to or "")
-            if sub and sub.starts:
-                # The interrupted scope is the whole subprocess; its entry point stands in for it.
-                element = replace(element, attached_to=sub.starts[0])
-            result.append(element)
-        return result
 
     def _valid(self, flows: list[Flow], known: set[str]) -> list[Flow]:
         valid = []

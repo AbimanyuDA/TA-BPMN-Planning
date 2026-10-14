@@ -14,6 +14,7 @@ cut-off would merge different tasks.
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
@@ -56,11 +57,19 @@ class Matching:
     unmatched_new: tuple[str, ...]
     warnings: tuple[str, ...] = field(default=())
 
+    @cached_property
+    def _new_by_old(self) -> dict[str, str]:
+        return {p.old_key: p.new_key for p in self.pairs}
+
+    @cached_property
+    def _old_by_new(self) -> dict[str, str]:
+        return {p.new_key: p.old_key for p in self.pairs}
+
     def new_for(self, old_key: str) -> str | None:
-        return next((p.new_key for p in self.pairs if p.old_key == old_key), None)
+        return self._new_by_old.get(old_key)
 
     def old_for(self, new_key: str) -> str | None:
-        return next((p.old_key for p in self.pairs if p.new_key == new_key), None)
+        return self._old_by_new.get(new_key)
 
 
 def normalise(name: str) -> str:

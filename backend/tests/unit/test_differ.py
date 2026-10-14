@@ -263,3 +263,130 @@ def test_change_ids_are_stable_between_runs() -> None:
     new = edited(('name="Review purchase request"', 'name="Approve purchase request"'))
 
     assert [c.id for c in diff_xml(P2P, new).changes] == [c.id for c in diff_xml(P2P, new).changes]
+
+
+def test_diff_of_a_large_diagram_stays_fast() -> None:
+    import time
+
+    def chain(count: int) -> bytes:
+        nodes: list = [("S", "startEvent", "")]  # type: ignore[type-arg]
+        flows: list = []  # type: ignore[type-arg]
+        previous = "S"
+        for i in range(count):
+            nodes += [
+                (f"x{i}", "exclusiveGateway", ""),
+                (f"a{i}", "task", f"Left {i}"),
+                (f"b{i}", "task", f"Right {i}"),
+                (f"y{i}", "exclusiveGateway", ""),
+            ]
+            flows += [
+                (previous, f"x{i}"),
+                (f"x{i}", f"a{i}"),
+                (f"x{i}", f"b{i}"),
+                (f"a{i}", f"y{i}"),
+                (f"b{i}", f"y{i}"),
+            ]
+            previous = f"y{i}"
+        return bpmn(nodes, flows)
+
+    xml = chain(600)  # roughly the 887 KB case that took 7.7 s before indexing
+    started = time.perf_counter()
+    result = diff_xml(xml, xml)
+    elapsed = time.perf_counter() - started
+
+    assert result.changes == ()
+    assert elapsed < 2.0, elapsed
+
+
+def test_swapping_two_neighbouring_steps_is_reported_once() -> None:
+    old = bpmn(
+        [
+            ("A", "task", "Receive"),
+            ("X", "task", "Check"),
+            ("B", "task", "Pack"),
+            ("C", "task", "Ship"),
+        ],
+        [("A", "X"), ("X", "B"), ("B", "C")],
+    )
+    new = bpmn(
+        [
+            ("A", "task", "Receive"),
+            ("X", "task", "Check"),
+            ("B", "task", "Pack"),
+            ("C", "task", "Ship"),
+        ],
+        [("A", "B"), ("B", "X"), ("X", "C")],
+    )
+
+    result = diff_xml(old, new)
+
+    (move,) = of_type(result, "MOVE_TASK")
+    assert move.summary == 'Swapped "Check" and "Pack".'
+    assert all(c.covered_by == move.id for c in result.changes if c.category == "relation")
+
+
+def test_inserting_after_a_merge_claims_every_incoming_branch() -> None:
+    nodes = [
+        ("A", "task", "Card"),
+        ("B", "task", "Cash"),
+        ("J", "exclusiveGateway", ""),
+        ("C", "task", "Receipt"),
+    ]
+    old = bpmn(nodes, [("A", "J"), ("B", "J"), ("J", "C")])
+    new = bpmn(
+        [*nodes, ("X", "task", "Record payment")], [("A", "J"), ("B", "J"), ("J", "X"), ("X", "C")]
+    )
+
+    result = diff_xml(old, new)
+
+    (insert,) = of_type(result, "INSERT_TASK")
+    assert insert.summary == 'Inserted "Record payment" after "Card" and "Cash", before "Receipt".'
+    assert [c.type for c in result.changes if c.covered_by is None] == ["INSERT_TASK"]
+
+
+def test_new_branch_claims_the_step_it_leads_to() -> None:
+    new = edited(
+        (
+            '<bpmn:endEvent id="P2P-END-REJECTED"',
+            '<bpmn:userTask id="PUR-PR-004" name="Revise purchase request" />'
+            '<bpmn:endEvent id="P2P-END-REJECTED"',
+        ),
+        (
+            '<bpmn:sequenceFlow id="FLOW-P2P-007"',
+            '<bpmn:sequenceFlow id="FLOW-REV" name="Needs revision" '
+            'sourceRef="GW-P2P-APPROVED" targetRef="PUR-PR-004" />'
+            '<bpmn:sequenceFlow id="FLOW-P2P-007"',
+        ),
+    )
+
+    result = diff_xml(P2P, new)
+
+    (branch,) = of_type(result, "ADD_BRANCH")
+    (added,) = of_type(result, "ACTIVITY_ADDED")
+    assert added.covered_by == branch.id
+    assert {item.layer for item in branch.checklist} >= {"ui", "api", "state", "test"}
+
+
+def test_condition_change_is_kept_when_the_routing_type_changes_too() -> None:
+    nodes = [
+        ("A", "task", "Check"),
+        ("g", "exclusiveGateway", ""),
+        ("B", "task", "B"),
+        ("C", "task", "C"),
+        ("j", "exclusiveGateway", ""),
+        ("D", "task", "D"),
+    ]
+    old = bpmn(
+        nodes, [("A", "g"), ("g", "B", "x &gt; 1"), ("g", "C"), ("B", "j"), ("C", "j"), ("j", "D")]
+    )
+    new_nodes = [n if n[0] not in ("g", "j") else (n[0], "inclusiveGateway", "") for n in nodes]
+    new = bpmn(
+        new_nodes,
+        [("A", "g"), ("g", "B", "x &gt; 2"), ("g", "C"), ("B", "j"), ("C", "j"), ("j", "D")],
+    )
+
+    result = diff_xml(old, new)
+
+    kinds = {(c.type, c.details.get("target")) for c in result.changes}
+    assert ("RELATION_TYPE_CHANGED", "B") in kinds
+    assert ("CONDITION_CHANGED", "B") in kinds

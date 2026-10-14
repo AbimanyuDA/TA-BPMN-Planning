@@ -154,7 +154,7 @@ def _relation_changes(
                     new_key=after.key,
                 )
             )
-        elif (was.condition or "") != (now.condition or ""):
+        if (was.condition or "") != (now.condition or ""):
             changes.append(
                 Change(
                     id=f"CONDITION_CHANGED:{after.key}>{target}",

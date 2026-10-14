@@ -54,7 +54,10 @@ class _Classifier:
         self._p = process
         self._gateways = [e for e in process.elements if e.kind == "gateway"]
         self._back = back_edges(process)
-        self._reach = {e.id: self._reachable(e.id) for e in process.elements}
+        # Reachability and join pairing are only needed for AND/OR splits, so both are computed
+        # on demand and cached; XOR-only diagrams never pay for them.
+        self._reach_cache: dict[str, frozenset[str]] = {}
+        self._join_cache: dict[str, str | None] = {}
 
     def run(self) -> list[GatewayRule]:
         rules = [self._gateway(g) for g in self._gateways]
@@ -110,7 +113,14 @@ class _Classifier:
                 if looping
                 else "Continues as soon as any one branch arrives.",
             )
-        split = next((s.id for s in self._gateways if self._find_join(s) == gateway.id), None)
+        split = next(
+            (
+                s.id
+                for s in self._gateways
+                if s.gateway_type == gateway.gateway_type and self._find_join(s) == gateway.id
+            ),
+            None,
+        )
         if split is None:
             return _review(
                 gateway,
@@ -140,6 +150,11 @@ class _Classifier:
         return None
 
     def _find_join(self, split: Element) -> str | None:
+        if split.id not in self._join_cache:
+            self._join_cache[split.id] = self._search_join(split)
+        return self._join_cache[split.id]
+
+    def _search_join(self, split: Element) -> str | None:
         if split.gateway_type == "XOR" or len(self._p.outgoing(split.id)) < 2:
             return None
         branches = [f.target for f in self._p.outgoing(split.id)]
@@ -149,7 +164,7 @@ class _Classifier:
             if g.id != split.id
             and g.gateway_type == split.gateway_type
             and len(self._p.incoming(g.id)) > 1
-            and all(g.id == b or g.id in self._reach[b] for b in branches)
+            and all(g.id == b or g.id in self._reach(b) for b in branches)
             and all(self._from_branch(f.source, split.id, branches) for f in self._p.incoming(g.id))
         ]
         if not candidates:
@@ -158,7 +173,7 @@ class _Classifier:
         return min(candidates, key=lambda g: (distance.get(g, 1 << 30), g))
 
     def _from_branch(self, source: str, split: str, branches: list[str]) -> bool:
-        return source == split or any(source == b or source in self._reach[b] for b in branches)
+        return source == split or any(source == b or source in self._reach(b) for b in branches)
 
     def _stack_signature(self, gateway: Element) -> str | None:
         for flow in self._p.outgoing(gateway.id):
@@ -170,6 +185,11 @@ class _Classifier:
             if source.kind == "gateway":
                 return f"{source.gateway_type}>{gateway.gateway_type}"
         return None
+
+    def _reach(self, start: str) -> frozenset[str]:
+        if start not in self._reach_cache:
+            self._reach_cache[start] = self._reachable(start)
+        return self._reach_cache[start]
 
     def _reachable(self, start: str) -> frozenset[str]:
         seen: set[str] = set()

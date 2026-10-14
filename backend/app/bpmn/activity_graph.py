@@ -59,17 +59,35 @@ class ActivityGraph:
     def has(self, key: str) -> bool:
         return key in self._by_key
 
+    @cached_property
+    def _out(self) -> dict[str, tuple[Relation, ...]]:
+        return _index(self.relations, by_source=True)
+
+    @cached_property
+    def _in(self) -> dict[str, tuple[Relation, ...]]:
+        return _index(self.relations, by_source=False)
+
     def successors(self, key: str) -> tuple[str, ...]:
-        return tuple(r.target for r in self.relations if r.source == key and r.via == "flow")
+        return tuple(r.target for r in self.outgoing(key))
 
     def predecessors(self, key: str) -> tuple[str, ...]:
-        return tuple(r.source for r in self.relations if r.target == key and r.via == "flow")
+        return tuple(r.source for r in self.incoming(key))
 
     def outgoing(self, key: str) -> tuple[Relation, ...]:
-        return tuple(r for r in self.relations if r.source == key and r.via == "flow")
+        return self._out.get(key, ())
 
     def incoming(self, key: str) -> tuple[Relation, ...]:
-        return tuple(r for r in self.relations if r.target == key and r.via == "flow")
+        return self._in.get(key, ())
+
+
+def _index(relations: tuple[Relation, ...], *, by_source: bool) -> dict[str, tuple[Relation, ...]]:
+    grouped: dict[str, list[Relation]] = {}
+    for relation in relations:
+        if relation.via == "flow":
+            grouped.setdefault(relation.source if by_source else relation.target, []).append(
+                relation
+            )
+    return {key: tuple(items) for key, items in grouped.items()}
 
 
 @dataclass(frozen=True)
@@ -94,11 +112,12 @@ class _Builder:
             for e in process.elements
             if e.kind == "gateway"
         }
-        self._edges: list[Flow] = list(process.flows)
         self._warnings: list[str] = []
+        self._set_edges(list(process.flows))
 
     def build(self) -> ActivityGraph:
         loops = back_edges(self._process)
+        self._make_implicit_gateways_explicit()
         self._cut_mixed_gateways()
         self._separate_adjacent_gateways(loops)
         relations = (
@@ -106,17 +125,52 @@ class _Builder:
         )
         return ActivityGraph(
             activities=tuple(self._activities.values()),
-            relations=tuple(relations),
+            relations=tuple(dict.fromkeys(relations)),
             warnings=tuple(self._warnings),
         )
 
+    def _set_edges(self, edges: list[Flow]) -> None:
+        self._edges = edges
+        self._out_map: dict[str, list[Flow]] = {}
+        self._in_map: dict[str, list[Flow]] = {}
+        for edge in edges:
+            self._out_map.setdefault(edge.source, []).append(edge)
+            self._in_map.setdefault(edge.target, []).append(edge)
+
     def _ins(self, node: str) -> list[Flow]:
-        return [e for e in self._edges if e.target == node]
+        return self._in_map.get(node, [])
 
     def _outs(self, node: str) -> list[Flow]:
-        return [e for e in self._edges if e.source == node]
+        return self._out_map.get(node, [])
+
+    def _make_implicit_gateways_explicit(self) -> None:
+        """BPMN reads several flows out of an activity as a parallel split (an inclusive one when
+        they carry conditions) and several flows in as an uncontrolled merge. Turning them into
+        gateways lets the rest of the reduction treat them like drawn ones.
+        """
+        edges = list(self._edges)
+        for key, activity in list(self._activities.items()):
+            outs, ins = self._outs(key), self._ins(key)
+            if len(outs) > 1:
+                kind: RelationType = "OR" if any(f.condition for f in outs) else "AND"
+                split = f"{key}#split"
+                self._gateways[split] = _Gateway(split, split, kind)
+                edges = [_resource(e, split) if e.source == key else e for e in edges]
+                edges.append(Flow(split, key, split))
+                word = "inclusive" if kind == "OR" else "parallel"
+                self._warnings.append(
+                    f'"{activity.name or key}" has {len(outs)} outgoing flows and no gateway; '
+                    f"they are read as a {word} split, as BPMN defines."
+                )
+            if len(ins) > 1:
+                join = f"{key}#join"
+                self._gateways[join] = _Gateway(join, join, "XOR")
+                edges = [_retarget(e, join) if e.target == key else e for e in edges]
+                edges.append(Flow(join, join, key))
+        self._set_edges(edges)
 
     def _cut_mixed_gateways(self) -> None:
+        edges = list(self._edges)
         for gateway in list(self._gateways.values()):
             if len(self._ins(gateway.id)) < 2 or len(self._outs(gateway.id)) < 2:
                 continue
@@ -129,14 +183,17 @@ class _Builder:
             self._gateways[split_id] = _Gateway(split_id, gateway.bpmn_id, gateway.type)
             del self._gateways[gateway.id]
             self._activities[tau] = _invisible(tau, "stack")
-            self._edges = [
-                _retarget(e, join_id)
-                if e.target == gateway.id
-                else _resource(e, split_id)
-                if e.source == gateway.id
-                else e
-                for e in self._edges
+            edges = [
+                Flow(
+                    e.id,
+                    split_id if e.source == gateway.id else e.source,
+                    join_id if e.target == gateway.id else e.target,
+                    e.name,
+                    e.condition,
+                )
+                for e in edges
             ] + [Flow(f"{tau}:in", join_id, tau), Flow(f"{tau}:out", tau, split_id)]
+        self._set_edges(edges)
 
     def _separate_adjacent_gateways(self, loops: set[str]) -> None:
         separated: list[Flow] = []
@@ -146,6 +203,8 @@ class _Builder:
                 separated.append(edge)
                 continue
             tau = f"tau:{source.bpmn_id}>{target.bpmn_id}"
+            if tau in self._activities:  # a second flow between the same two gateways
+                tau = f"{tau}#{edge.id}"
             self._activities[tau] = _invisible(
                 tau, self._invisible_kind(edge, source, target, loops)
             )
@@ -153,7 +212,7 @@ class _Builder:
                 Flow(edge.id, edge.source, tau, edge.name, edge.condition),
                 Flow(f"{tau}:out", tau, edge.target),
             ]
-        self._edges = separated
+        self._set_edges(separated)
 
     def _invisible_kind(
         self, edge: Flow, source: _Gateway, target: _Gateway, loops: set[str]

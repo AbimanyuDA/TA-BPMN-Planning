@@ -13,6 +13,9 @@ from app.diff.describe import label, name_of, with_lane
 from app.diff.matcher import Matching
 
 RELATION_TYPES = ("RELATION_TYPE_CHANGED", "SUCCESSOR_ADDED", "SUCCESSOR_REMOVED")
+# For these the first part is the change the composite is about (the added step, the new branch).
+# If another composite already explains it, this one is not reported at all.
+ANCHORED = frozenset({"INSERT_TASK", "REMOVE_TASK_WITH_REWIRE", "ADD_BRANCH", "REMOVE_BRANCH"})
 
 
 def with_composites(
@@ -22,14 +25,16 @@ def with_composites(
     composites = (
         finder.inserts()
         + finder.removals()
-        + finder.parallel_changes()
         + finder.branch_changes()
+        + finder.parallel_changes()
         + finder.moves()
     )
     owner: dict[str, str] = {}
     kept: list[Change] = []
     for composite in composites:
-        parts = tuple(p for p in composite.parts if p not in owner)
+        if composite.type in ANCHORED and composite.parts[0] in owner:
+            continue
+        parts = tuple(dict.fromkeys(p for p in composite.parts if p not in owner))
         if not parts:
             continue
         owner.update(dict.fromkeys(parts, composite.id))
@@ -60,35 +65,65 @@ class _Finder:
         ]
 
     def inserts(self) -> list[Change]:
+        """An added step that took the place of a direct link between steps that still exist."""
         found = []
         for change in (c for c in self.changes if c.type == "ACTIVITY_ADDED"):
             key = change.new_key or ""
-            for before, after in self._neighbours_matched(self.new, key, self.m.old_for):
-                old_before, old_after = self.m.old_for(before), self.m.old_for(after)
-                if old_after not in self.old.successors(old_before or ""):
-                    continue
-                activity = self.new.activity(key)
-                found.append(
-                    Change(
-                        id=f"INSERT_TASK:{key}",
-                        type="INSERT_TASK",
-                        category="composite",
-                        summary=f"Inserted {with_lane(activity)} between "
-                        f"{label(self.new, before)} and {label(self.new, after)}.",
-                        new_key=key,
-                        details={**change.details, "after": before, "before": after},
-                        needs_human=change.needs_human,
-                        parts=(
-                            change.id,
-                            *self._ids("SUCCESSOR_ADDED", new_key=before, target=key),
-                            *self._ids(
-                                "SUCCESSOR_REMOVED", old_key=old_before, target_old=old_after
-                            ),
+            links = [
+                (before, after)
+                for before, after in self._neighbours_matched(self.new, key, self.m.old_for)
+                if self._was_linked(before, after) and after not in self.new.successors(before)
+            ]
+            if not links:
+                continue
+            befores = sorted({b for b, _ in links})
+            afters = sorted({a for _, a in links})
+            activity = self.new.activity(key)
+            where = (
+                f"between {label(self.new, befores[0])} and {label(self.new, afters[0])}"
+                if len(befores) == len(afters) == 1
+                else f"after {_names(self.new, set(befores))}, "
+                f"before {_names(self.new, set(afters))}"
+            )
+            found.append(
+                Change(
+                    id=f"INSERT_TASK:{key}",
+                    type="INSERT_TASK",
+                    category="composite",
+                    summary=f"Inserted {with_lane(activity)} {where}.",
+                    new_key=key,
+                    details={
+                        **change.details,
+                        "after": befores[0],
+                        "before": afters[0],
+                        "after_all": befores,
+                        "before_all": afters,
+                    },
+                    needs_human=change.needs_human,
+                    parts=(
+                        change.id,
+                        *(
+                            i
+                            for b in befores
+                            for i in self._ids("SUCCESSOR_ADDED", new_key=b, target=key)
                         ),
-                    )
+                        *(
+                            i
+                            for b, a in links
+                            for i in self._ids(
+                                "SUCCESSOR_REMOVED",
+                                old_key=self.m.old_for(b),
+                                target_old=self.m.old_for(a),
+                            )
+                        ),
+                    ),
                 )
-                break
+            )
         return found
+
+    def _was_linked(self, new_before: str, new_after: str) -> bool:
+        old_before, old_after = self.m.old_for(new_before), self.m.old_for(new_after)
+        return old_after in self.old.successors(old_before or "")
 
     def removals(self) -> list[Change]:
         found = []
@@ -150,11 +185,7 @@ class _Finder:
                     old_key=pair.old_key,
                     new_key=pair.new_key,
                     details={"branches": branches},
-                    parts=tuple(
-                        self._relation_ids_around(
-                            {pair.new_key, *branches}, {pair.old_key, *branches}
-                        )
-                    ),
+                    parts=tuple(self._relation_ids_from({pair.new_key, *branches})),
                 )
             )
         return found
@@ -191,25 +222,36 @@ class _Finder:
                         "condition": change.details.get("condition"),
                     },
                     needs_human=change.needs_human,
-                    parts=(change.id, *self._ids("RELATION_TYPE_CHANGED", new_key=change.new_key)),
+                    parts=(
+                        change.id,
+                        *self._ids("RELATION_TYPE_CHANGED", new_key=change.new_key),
+                        *(
+                            self._ids("ACTIVITY_ADDED", new_key=target)
+                            if added
+                            else self._ids("ACTIVITY_REMOVED", old_key=target)
+                        ),
+                    ),
                 )
             )
         return found
 
     def moves(self) -> list[Change]:
-        found = []
-        for pair in self.m.pairs:
+        moved = [pair for pair in self.m.pairs if self._has_moved(pair.old_key, pair.new_key)]
+        keys = {pair.new_key for pair in moved}
+        found: list[Change] = []
+        done: set[str] = set()
+        for pair in moved:
+            if pair.new_key in done:
+                continue
+            partner = self._swap_partner(pair.old_key, pair.new_key, keys - done)
+            if partner is not None:
+                done |= {pair.new_key, partner}
+                found.append(self._swap(pair.new_key, partner))
+                continue
+            done.add(pair.new_key)
             activity = self.new.activity(pair.new_key)
-            if activity.kind != "task":
-                continue
-            old_preds = {self.m.new_for(p) for p in self.old.predecessors(pair.old_key)}
-            old_succs = {self.m.new_for(s) for s in self.old.successors(pair.old_key)}
-            new_preds, new_succs = (
-                set(self.new.predecessors(pair.new_key)),
-                set(self.new.successors(pair.new_key)),
-            )
-            if old_preds == new_preds or old_succs == new_succs:
-                continue
+            new_preds = set(self.new.predecessors(pair.new_key))
+            new_succs = set(self.new.successors(pair.new_key))
             found.append(
                 Change(
                     id=f"MOVE_TASK:{pair.new_key}",
@@ -225,6 +267,36 @@ class _Finder:
             )
         return found
 
+    def _has_moved(self, old_key: str, new_key: str) -> bool:
+        if self.new.activity(new_key).kind != "task":
+            return False
+        old_preds = {self.m.new_for(p) for p in self.old.predecessors(old_key)}
+        old_succs = {self.m.new_for(s) for s in self.old.successors(old_key)}
+        return old_preds != set(self.new.predecessors(new_key)) and old_succs != set(
+            self.new.successors(new_key)
+        )
+
+    def _swap_partner(self, old_key: str, new_key: str, candidates: set[str]) -> str | None:
+        """Two neighbours that changed places: Y followed X before and precedes it now."""
+        for later in self.old.successors(old_key):
+            partner = self.m.new_for(later)
+            if partner in candidates and partner in self.new.predecessors(new_key):
+                return partner
+        return None
+
+    def _swap(self, first: str, second: str) -> Change:
+        old_keys = {self.m.old_for(first) or first, self.m.old_for(second) or second}
+        return Change(
+            id=f"MOVE_TASK:{first}+{second}",
+            type="MOVE_TASK",
+            category="composite",
+            summary=f"Swapped {label(self.new, first)} and {label(self.new, second)}.",
+            old_key=self.m.old_for(first),
+            new_key=first,
+            details={"swapped": [first, second]},
+            parts=tuple(self._relation_ids_around({first, second}, old_keys)),
+        )
+
     def _neighbours_matched(
         self, graph: ActivityGraph, key: str, counterpart: Callable[[str], str | None]
     ) -> list[tuple[str, str]]:
@@ -236,7 +308,12 @@ class _Finder:
             if counterpart(before) and counterpart(after)
         ]
 
+    def _relation_ids_from(self, new_sources: set[str]) -> list[str]:
+        """Relation changes on links leaving these steps."""
+        return [c.id for c in self.changes if c.type in RELATION_TYPES and c.new_key in new_sources]
+
     def _relation_ids_around(self, new_keys: set[str], old_keys: set[str]) -> list[str]:
+        """Relation changes on links entering or leaving these steps."""
         return [
             c.id
             for c in self.changes
