@@ -124,6 +124,27 @@ class RunInfo(Frozen):
     trace: tuple[TraceEntry, ...] = ()
 
 
+class RevisionInfo(Frozen):
+    """What made a revised version: the user's message and how it was understood."""
+
+    message: str
+    constraint: str
+    layers: tuple[PlanLayer, ...]
+
+
+Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+GatewayId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][\w.:-]{0,199}$")]
+
+
+class PlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmed: dict[str, str] = Field(default_factory=dict)
+    rejected: list[tuple[str, str]] = Field(default_factory=list)
+    # Non-free-choice gateways: how the process should behave there, in the user's words.
+    gateway_notes: dict[GatewayId, Note] = Field(default_factory=dict, max_length=50)
+
+
 class Plan(Frozen):
     id: str
     process_id: str
@@ -139,18 +160,24 @@ class Plan(Frozen):
     assumptions: tuple[str, ...] = ()
     open_questions: tuple[str, ...] = ()
     risks: tuple[str, ...] = ()
-    user_constraints: tuple[str, ...] = ()
+    user_constraints: tuple[str, ...] = ()  # gateway notes and constraints, for reading
     steps: tuple[Step, ...]
     checklist_coverage: tuple[ChecklistCoverage, ...]
     review: Review
     validation: Validation
     run: RunInfo
     created_at: datetime
+    # The decisions the plan was made with, so a revision can repeat them. None on plans stored
+    # before revisions existed.
+    request: PlanRequest | None = None
+    constraints: tuple[str, ...] = ()  # the user's revision constraints, carried to later ones
+    revision: RevisionInfo | None = None
 
 
 class PlanListItem(Frozen):
     id: str
     version: int
+    parent_version: int | None = None
     status: Literal["complete", "partial"]
     created_at: datetime
     steps: int
@@ -158,14 +185,37 @@ class PlanListItem(Frozen):
     missing: int
 
 
-Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-GatewayId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][\w.:-]{0,199}$")]
+# --- revision thread ----------------------------------------------------------------------------
+
+Intent = Literal["question", "revise"]
 
 
-class PlanRequest(BaseModel):
+class MessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    confirmed: dict[str, str] = Field(default_factory=dict)
-    rejected: list[tuple[str, str]] = Field(default_factory=list)
-    # Non-free-choice gateways: how the process should behave there, in the user's words.
-    gateway_notes: dict[GatewayId, Note] = Field(default_factory=dict, max_length=50)
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class VersionDelta(Frozen):
+    added: int
+    removed: int
+    changed: int
+
+
+class PlanMessage(Frozen):
+    """One message of a process's revision thread. A user message names the plan version it is
+    about; the reply names the version it made, if any."""
+
+    id: str
+    process_id: str
+    plan_id: str
+    plan_version: int
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+    intent: Intent | None = None
+    status: Literal["ok", "failed"] = "ok"
+    step_ids: tuple[str, ...] = ()  # steps of `plan_id` an answer relies on
+    created_plan_id: str | None = None
+    created_version: int | None = None
+    delta: VersionDelta | None = None  # steps the new version added, removed and changed

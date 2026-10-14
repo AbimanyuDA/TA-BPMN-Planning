@@ -12,6 +12,9 @@ SCHEMA_STATEMENTS: tuple[LiteralString, ...] = (
     "CREATE CONSTRAINT trace_link_identity IF NOT EXISTS "
     "FOR (l:TraceLink) REQUIRE l.identity IS UNIQUE",
     "CREATE CONSTRAINT plan_id IF NOT EXISTS FOR (p:Plan) REQUIRE p.id IS UNIQUE",
+    "CREATE CONSTRAINT plan_version IF NOT EXISTS "
+    "FOR (p:Plan) REQUIRE (p.process_id, p.version) IS UNIQUE",
+    "CREATE CONSTRAINT plan_message_id IF NOT EXISTS FOR (m:PlanMessage) REQUIRE m.id IS UNIQUE",
     "CREATE CONSTRAINT exemption_identity IF NOT EXISTS "
     "FOR (e:LayerExemption) REQUIRE e.identity IS UNIQUE",
 )

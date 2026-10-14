@@ -20,7 +20,8 @@ class Neo4jPlanRepository:
                 """
                 MATCH (p:Process {id: $process_id})
                 CREATE (p)-[:HAS_PLAN]->(:Plan {
-                    id: $id, process_id: $process_id, version: $version, status: $status,
+                    id: $id, process_id: $process_id, version: $version,
+                    parent_version: $parent_version, status: $status,
                     created_at: $created_at, steps: $steps, changes: $changes,
                     missing: $missing, json: $json
                 })
@@ -29,7 +30,9 @@ class Neo4jPlanRepository:
                 **_row(plan),
             )
         except neo4j_errors.ConstraintError as exc:
-            raise Conflict("A plan with this id already exists.", code="PLAN_EXISTS") from exc
+            raise Conflict(
+                "A plan with this id or version already exists.", code="PLAN_EXISTS"
+            ) from exc
         if not result.records:
             raise Conflict(
                 "The process was deleted while its plan was being made.", code="PROCESS_NOT_FOUND"
@@ -47,7 +50,9 @@ class Neo4jPlanRepository:
         result = await self._graph.read(
             """
             MATCH (:Process {id: $id})-[:HAS_PLAN]->(p:Plan)
-            RETURN p {.id, .version, .status, .created_at, .steps, .changes, .missing} AS p
+            RETURN p {
+                .id, .version, .parent_version, .status, .created_at, .steps, .changes, .missing
+            } AS p
             ORDER BY p.version DESC
             """,
             id=process_id,
@@ -69,6 +74,7 @@ def _row(plan: Plan) -> dict[str, Any]:
         "id": plan.id,
         "process_id": plan.process_id,
         "version": plan.version,
+        "parent_version": plan.parent_version,
         "status": plan.status,
         "created_at": plan.created_at,
         "steps": len(plan.steps),

@@ -7,7 +7,14 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
-from app.agents.planner.graph import Models, PlannerAgent, PlanningInputs, PlanningResult, Variant
+from app.agents.planner.graph import (
+    Models,
+    PlannerAgent,
+    PlannerRevision,
+    PlanningInputs,
+    PlanningResult,
+    Variant,
+)
 from app.agents.planner.prompts import PROMPT_VERSION
 from app.core.errors import Conflict, NotFound
 from app.diff.changes import Change
@@ -17,14 +24,16 @@ from app.graphstore.code import ChunkHit, Neo4jCodeRepository
 from app.jobs.runner import Job, JobContext, JobRunner
 from app.mapping.models import LinkView, MappingView
 from app.plans.context import affected_tasks, blockers, relevant_links, top_level
-from app.plans.evidence import EvidenceBook, Inventory, gather
+from app.plans.evidence import EvidenceBook, Inventory, gather, reread
 from app.plans.models import (
     ChangeRef,
     Finding,
     Plan,
+    PlanLayer,
     PlanListItem,
     PlanRequest,
     Review,
+    RevisionInfo,
     RunInfo,
     Step,
     Validation,
@@ -60,6 +69,20 @@ class PreparedRun:
     request: PlanRequest
     snapshot_id: str
     models: Models
+
+
+@dataclass(frozen=True)
+class RevisionRequest:
+    """A new version of `base` that follows one more constraint."""
+
+    base: Plan
+    message: str
+    constraint: str
+    layers: tuple[PlanLayer, ...]
+
+    @property
+    def constraints(self) -> tuple[str, ...]:
+        return (*self.base.constraints, self.constraint)
 
 
 @dataclass(frozen=True)
@@ -185,8 +208,10 @@ class PlanService:
         progress: Callable[[str, float, str], None],
         check_cancelled: Callable[[], None] = lambda: None,
         variant: Variant = "full",
+        revision: RevisionRequest | None = None,
     ) -> Plan:
-        """Makes the plan; the caller decides whether to store it (experiments do not)."""
+        """Makes the plan, or a revision of one; the caller decides whether to store it
+        (experiments do not)."""
         process, changes, diff, request = run.process, run.changes, run.diff, run.request
         started = time.monotonic()
         progress("context", 0.01, "Gathering the code each change touches")
@@ -207,6 +232,18 @@ class PlanService:
             contexts[change.id] = await gather(
                 change, tasks, relevant_links(tasks, links), self._reader, run.snapshot_id, book
             )
+        planner_revision = None
+        if revision is not None:
+            # The earlier steps cite the earlier run's excerpts; read them again from the index.
+            for step in revision.base.steps:
+                for evidence in step.evidence:
+                    await reread(evidence, self._reader, run.snapshot_id, book)
+            planner_revision = PlannerRevision(
+                previous=revision.base.steps,
+                coverage=revision.base.checklist_coverage,
+                constraints=revision.constraints,
+                layers=revision.layers,
+            )
         check_cancelled()
 
         inputs = PlanningInputs(
@@ -219,31 +256,29 @@ class PlanService:
             book=book,
             token_budget=self._settings.token_budget,
             variant=variant,
+            revision=planner_revision,
         )
         result = await PlannerAgent(inputs, run.models, progress, check_cancelled).run()
-        return self._plan(
-            process, 0, changes, request, run.snapshot_id, run.models, result, started
-        )
+        return self._plan(run, result, started, revision)
 
     def _plan(
         self,
-        process: Process,
-        version: int,
-        changes: tuple[Change, ...],
-        request: PlanRequest,
-        snapshot_id: str,
-        models: Models,
+        run: PreparedRun,
         result: PlanningResult,
         started: float,
+        revision: RevisionRequest | None,
     ) -> Plan:
+        process, changes, request, models = run.process, run.changes, run.request, run.models
         assembly, review = result.assembly, result.review
         analyses = result.analyses.values()
+        constraints = revision.constraints if revision else ()
         return Plan(
             id=uuid4().hex,
             process_id=process.id,
-            version=version,
+            version=0,  # given when stored
+            parent_version=revision.base.version if revision else None,
             status="partial" if result.partial_reasons else "complete",
-            snapshot_id=snapshot_id,
+            snapshot_id=run.snapshot_id,
             bpmn_from_hash=process.baseline.xml_hash,
             bpmn_to_hash=process.draft.xml_hash if process.draft else "",
             language=self._settings.language,
@@ -252,10 +287,18 @@ class PlanService:
                 ChangeRef(id=c.id, type=c.type, summary=c.summary, needs_human=c.needs_human)
                 for c in changes
             ),
-            assumptions=_unique(a for x in analyses for a in x.assumptions),
-            open_questions=_unique(q for x in analyses for q in x.open_questions),
+            # A revision does not ask the analyst again, so its assumptions and questions stand.
+            assumptions=revision.base.assumptions
+            if revision
+            else _unique(a for x in analyses for a in x.assumptions),
+            open_questions=revision.base.open_questions
+            if revision
+            else _unique(q for x in analyses for q in x.open_questions),
             risks=_unique([*result.risks, *(review.risks if review else [])]),
-            user_constraints=tuple(f"{g}: {n}" for g, n in request.gateway_notes.items()),
+            user_constraints=(
+                *(f"{g}: {n}" for g, n in request.gateway_notes.items()),
+                *constraints,
+            ),
             steps=tuple(assembly.steps),
             checklist_coverage=tuple(assembly.coverage),
             review=Review(
@@ -286,6 +329,13 @@ class PlanService:
                 trace=tuple(result.trace),
             ),
             created_at=self._clock(),
+            request=request,
+            constraints=constraints,
+            revision=RevisionInfo(
+                message=revision.message, constraint=revision.constraint, layers=revision.layers
+            )
+            if revision
+            else None,
         )
 
 

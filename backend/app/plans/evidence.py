@@ -99,6 +99,11 @@ class EvidenceBook:
     def get(self, evidence_id: str) -> Evidence | None:
         return self.items.get(evidence_id.strip().upper())
 
+    def at(self, path: str, start_line: int) -> Evidence | None:
+        """The excerpt that starts at this place, if this run has it."""
+        evidence_id = self._by_place.get((path, start_line))
+        return self.items[evidence_id] if evidence_id else None
+
 
 @dataclass(frozen=True)
 class ChangeContext:
@@ -152,6 +157,17 @@ async def gather(
             found.append(book.add(_from_hit(hit, "exemplar")))
     unique = list({e.id: e for e in found}.values())
     return ChangeContext(change, tuple(tasks), tuple(unique))
+
+
+async def reread(
+    evidence: Evidence, reader: CodeReader, snapshot_id: str, book: EvidenceBook
+) -> Evidence | None:
+    """An excerpt from an earlier run, read again from the current index and numbered in this
+    run's book. None when those lines are no longer there."""
+    quote = await _quote(reader, snapshot_id, evidence.path, evidence.start_line, evidence.end_line)
+    if not quote:
+        return None
+    return book.add(evidence.model_copy(update={"id": "", "quote": quote}))
 
 
 async def _quote(reader: CodeReader, snapshot_id: str, path: str, start: int, end: int) -> str:

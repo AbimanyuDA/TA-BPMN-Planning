@@ -5,6 +5,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from app.agents.planner.graph import Models
+from app.agents.reviser.graph import ReviserModels
 from app.api.deps import get_app_settings, get_graph
 from app.api.v1.mapping import get_mapping_service
 from app.api.v1.processes import get_process_service
@@ -12,12 +13,15 @@ from app.core.config import Settings
 from app.embedding.base import Embedder
 from app.graphstore.code import Neo4jCodeRepository
 from app.graphstore.driver import GraphStore
+from app.graphstore.messages import Neo4jMessageRepository
 from app.graphstore.plans import Neo4jPlanRepository
 from app.jobs.runner import Job, JobRunner
 from app.llm.registry import LLMRegistry
 from app.mapping.service import MappingService
+from app.plans.compare import PlanComparison
 from app.plans.markdown import render
-from app.plans.models import Plan, PlanListItem, PlanRequest
+from app.plans.models import MessageRequest, Plan, PlanListItem, PlanMessage, PlanRequest
+from app.plans.revision import RevisionService
 from app.plans.service import PlanService, PlanSettings
 from app.processes.service import ProcessService
 
@@ -27,6 +31,16 @@ router = APIRouter(tags=["plans"])
 class PlanList(BaseModel):
     items: list[PlanListItem]
     job: Job | None
+
+
+class Thread(BaseModel):
+    items: list[PlanMessage]
+    job: Job | None
+
+
+class PostedMessage(BaseModel):
+    message: PlanMessage
+    job: Job
 
 
 def get_plan_service(
@@ -54,6 +68,26 @@ def get_plan_service(
 
 Service = Annotated[PlanService, Depends(get_plan_service)]
 Processes = Annotated[ProcessService, Depends(get_process_service)]
+
+
+def get_revision_service(
+    request: Request,
+    graph: Annotated[GraphStore, Depends(get_graph)],
+    planning: Service,
+    processes: Processes,
+) -> RevisionService:
+    llms = cast(LLMRegistry, request.app.state.llms)
+    return RevisionService(
+        planning,
+        Neo4jPlanRepository(graph),
+        Neo4jMessageRepository(graph),
+        processes,
+        cast(JobRunner, request.app.state.jobs),
+        lambda: ReviserModels(classifier=llms.get("fast"), answerer=llms.get("planner")),
+    )
+
+
+Revisions = Annotated[RevisionService, Depends(get_revision_service)]
 
 
 @router.post(
@@ -91,3 +125,30 @@ async def plan_markdown(plan_id: str, service: Service, processes: Processes) ->
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="plan-v{plan.version}.md"'},
     )
+
+
+@router.post(
+    "/plans/{plan_id}/messages",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Ask about a plan or ask for a change; a change makes a new version, in the background",
+)
+async def post_message(plan_id: str, body: MessageRequest, revisions: Revisions) -> PostedMessage:
+    message, job = await revisions.post(plan_id, body.content)
+    return PostedMessage(message=message, job=job)
+
+
+@router.get("/plans/{plan_id}/messages", summary="The revision thread of the plan's process")
+async def list_messages(
+    plan_id: str, revisions: Revisions, service: Service, processes: Processes
+) -> Thread:
+    plan, messages = await revisions.thread(plan_id)
+    process = await processes.get(plan.process_id)
+    return Thread(items=messages, job=service.latest_job(process))
+
+
+@router.get(
+    "/plans/{plan_id}/compare/{other_id}",
+    summary="Steps added, removed and changed from one version to another",
+)
+async def compare_plans(plan_id: str, other_id: str, revisions: Revisions) -> PlanComparison:
+    return await revisions.compare(plan_id, other_id)

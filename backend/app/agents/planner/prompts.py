@@ -11,7 +11,7 @@ from app.plans.assemble import required_items
 from app.plans.context import TaskRef
 from app.plans.models import Evidence, Finding, PlanLayer, Step
 
-PROMPT_VERSION = "planner/3"
+PROMPT_VERSION = "planner/4"
 
 LANGUAGES = {"id": "Indonesian (Bahasa Indonesia)", "en": "English"}
 
@@ -119,6 +119,7 @@ def planner_messages(
     evidence: Sequence[Evidence],
     feedback: Sequence[Finding] = (),
     previous: Sequence[Step] = (),
+    constraints: Sequence[str] = (),
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     for alias, change in changes.items():
@@ -142,10 +143,11 @@ def planner_messages(
             if skip.checklist_item.split(".")[0] in layers and not required:
                 lines.append(f"- {alias} {skip.checklist_item} not applicable: {skip.reason}")
     if previous:
-        lines += ["", "Your previous steps for these layers:"]
-        for step in previous:
-            target = step.target.path + (f"::{step.target.symbol}" if step.target.symbol else "")
-            lines.append(f"[{step.id}] {step.layer} {step.action} {target}: {step.title}")
+        lines += ["", "The previous steps for these layers (keep what is still right):"]
+        lines += _previous_steps(previous)
+    if constraints:
+        lines += ["", "The user asked for these changes to the plan; every one must hold, the last"]
+        lines += ["is the newest:", *[f"- {c}" for c in constraints]]
     if feedback:
         lines += ["", "A review found these problems in your previous steps; write the steps again"]
         lines += ["with them fixed:"]
@@ -164,12 +166,16 @@ def reviewer_messages(
     gateway_notes: Mapping[str, str],
     steps: Sequence[Step],
     missing: Iterable[str],
+    constraints: Sequence[str] = (),
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     lines += [f"- {alias} ({c.type}): {c.summary}" for alias, c in changes.items()]
     if gateway_notes:
         lines += ["", "User notes on unclear gateways:"]
         lines += [f"- {g}: {n}" for g, n in gateway_notes.items()]
+    if constraints:
+        lines += ["", "The user asked for these changes to the plan; check that each one holds:"]
+        lines += [f"- {c}" for c in constraints]
     lines += ["", "Steps:"]
     alias_of = {c.id: a for a, c in changes.items()}
     for step in steps:
@@ -181,6 +187,37 @@ def reviewer_messages(
     if missing:
         lines += ["", "Checklist items no step addresses:", *[f"- {m}" for m in missing]]
     return _messages(REVIEWER.format(language=_language(language)), lines)
+
+
+PREVIOUS_TEXT = 800
+PREVIOUS_SKETCH = 3000
+
+
+def _previous_steps(steps: Sequence[Step]) -> list[str]:
+    lines: list[str] = []
+    for step in steps:
+        target = step.target.path + (f"::{step.target.symbol}" if step.target.symbol else "")
+        lines.append(f"[{step.id}] {step.layer} {step.action} {target}: {step.title}")
+        lines.append(f"    {_clip(step.description, PREVIOUS_TEXT)}")
+        if step.checklist_items:
+            lines.append(f"    checklist: {', '.join(step.checklist_items)}")
+        if step.code_sketch:
+            sketch = _clip(step.code_sketch.content, PREVIOUS_SKETCH)
+            fence = _fence(sketch)
+            lines.append(f"    {fence}{step.code_sketch.language}")
+            lines += [f"    {line}" for line in sketch.splitlines()]
+            lines.append(f"    {fence}")
+    return lines
+
+
+def _clip(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _fence(text: str) -> str:
+    # Longer than any backtick run in the text, so repository text cannot end the block.
+    return "`" * max(3, max((len(r) for r in re.findall(r"`+", text)), default=0) + 1)
 
 
 def _messages(system: str, lines: list[str]) -> list[Message]:
@@ -205,8 +242,7 @@ def _evidence(evidence: Sequence[Evidence]) -> list[str]:
     for e in evidence:
         what = f" ({e.symbol})" if e.symbol else ""
         lines.append(f"[{e.id}] {e.kind} · {e.layer} · {e.path}:{e.start_line}-{e.end_line}{what}")
-        # Longer than any backtick run in the excerpt, so repository text cannot end the block.
-        fence = "`" * max(3, max((len(r) for r in re.findall(r"`+", e.quote)), default=0) + 1)
+        fence = _fence(e.quote)
         lines.append(f"    {fence}")
         lines += [f"    {line}" for line in e.quote.splitlines()]
         lines.append(f"    {fence}")

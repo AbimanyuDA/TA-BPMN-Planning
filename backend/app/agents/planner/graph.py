@@ -4,6 +4,10 @@
         review with high findings -> plan again for those groups (once) -> assemble -> review
         otherwise -> END
 
+A revision skips the analyst, whose decisions are already in the plan, and plans again only the
+groups that hold the layers the user's request touches; the other groups' steps go into the
+assembly as they were, and are checked again like new ones.
+
 Models only propose; `assemble` checks everything against the index. Calls run concurrently but
 never more than a few at a time, and a run stops calling models once its token budget is spent,
 leaving a plan marked partial rather than failing.
@@ -18,14 +22,28 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
-from app.agents.planner.answers import AnalystAnswer, DraftStep, PlannerAnswer, ReviewAnswer
+from app.agents.planner.answers import (
+    AnalystAnswer,
+    DraftStep,
+    NotNeeded,
+    PlannerAnswer,
+    ReviewAnswer,
+)
 from app.agents.planner.prompts import analyst_messages, planner_messages, reviewer_messages
 from app.diff.changes import Change
 from app.llm.base import LLM, LLMFailed, Message, Usage
 from app.plans.assemble import Assembly, assemble
 from app.plans.contracts import allowed_values, unknown_values
 from app.plans.evidence import ChangeContext, EvidenceBook, Inventory
-from app.plans.models import LAYER_ORDER, Evidence, Finding, PlanLayer, TraceEntry
+from app.plans.models import (
+    LAYER_ORDER,
+    ChecklistCoverage,
+    Evidence,
+    Finding,
+    PlanLayer,
+    Step,
+    TraceEntry,
+)
 
 GROUPS: tuple[tuple[PlanLayer, ...], ...] = (
     ("db", "state"),
@@ -43,6 +61,14 @@ Variant = Literal["full", "no-review", "single-shot"]
 
 
 @dataclass(frozen=True)
+class PlannerRevision:
+    previous: tuple[Step, ...]  # the steps of the version being revised
+    coverage: tuple[ChecklistCoverage, ...]  # its checklist coverage, with the reasons given
+    constraints: tuple[str, ...]  # every constraint so far, the newest last
+    layers: tuple[PlanLayer, ...]  # the layers the request touches; none means all
+
+
+@dataclass(frozen=True)
 class PlanningInputs:
     process: str
     language: str
@@ -53,6 +79,7 @@ class PlanningInputs:
     book: EvidenceBook
     token_budget: int
     variant: Variant = "full"
+    revision: PlannerRevision | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +126,7 @@ class PlannerAgent:
         self._check_cancelled = check_cancelled
         self._aliases = {f"C{i}": c.id for i, c in enumerate(inputs.changes, start=1)}
         self._by_alias = {a: c for a, c in zip(self._aliases, inputs.changes, strict=True)}
+        self._alias_of = {change_id: alias for alias, change_id in self._aliases.items()}
         self._folders: dict[str, list[str]] = {
             layer: [_with_latest(f, inputs.inventory) for f in inputs.inventory.folders(layer)]
             for g in GROUPS
@@ -119,10 +147,15 @@ class PlannerAgent:
             graph.add_edge("assemble", END)
         else:
             self._groups = GROUPS
-            graph.add_node("analyse", self._analyse)
             graph.add_node("review", self._review)
-            graph.add_edge(START, "analyse")
-            graph.add_edge("analyse", "plan")
+            if inputs.revision is None:
+                graph.add_node("analyse", self._analyse)
+                graph.add_edge(START, "analyse")
+                graph.add_edge("analyse", "plan")
+            else:
+                graph.add_node("keep", self._keep)
+                graph.add_edge(START, "keep")
+                graph.add_edge("keep", "plan")
             graph.add_edge("plan", "assemble")
             graph.add_edge("assemble", "review")
             graph.add_conditional_edges("review", self._after_review, ["plan", END])
@@ -166,16 +199,69 @@ class PlannerAgent:
         results = await asyncio.gather(*(one(a, c) for a, c in self._by_alias.items()))
         return {"analyses": {cid: a for cid, a in results if a is not None}}
 
+    async def _keep(self, state: _State) -> _State:
+        """For a revision: the earlier steps of the groups the request does not touch, as drafts,
+        and the earlier reasons for items that do not apply, as the analysis."""
+        revision = self._in.revision
+        assert revision is not None
+        started = time.monotonic()
+        touched = self._touched(revision)
+        drafts = {
+            group: [
+                _as_draft(s, self._alias_of, self._in.book)
+                for s in revision.previous
+                if s.layer in group
+            ]
+            for group in self._groups
+            if group not in touched
+        }
+        analyses = {
+            change.id: AnalystAnswer(
+                not_applicable=[
+                    NotNeeded(checklist_item=c.item_id, reason=c.reason or "")
+                    for c in revision.coverage
+                    if c.change_id == change.id and c.status == "not_applicable"
+                ]
+            )
+            for change in self._in.changes
+        }
+        kept = sum(len(d) for d in drafts.values())
+        self.trace.append(
+            TraceEntry(
+                node="keep",
+                summary=f"{kept} steps kept; planning again: "
+                + ", ".join("+".join(g) for g in touched),
+                duration_ms=_ms(started),
+            )
+        )
+        return {"drafts": drafts, "analyses": analyses}
+
+    def _touched(self, revision: PlannerRevision) -> list[tuple[PlanLayer, ...]]:
+        if not revision.layers:
+            return list(self._groups)
+        return [g for g in self._groups if set(g) & set(revision.layers)]
+
     async def _plan(self, state: _State) -> _State:
         feedback = state.get("feedback", {})
-        groups = [g for g in self._groups if not feedback or g in feedback]
+        revision = self._in.revision
+        if feedback:
+            groups = [g for g in self._groups if g in feedback]
+        elif revision is not None:
+            groups = self._touched(revision)
+        else:
+            groups = list(self._groups)
         self._progress("planning", 0.35 if not feedback else 0.75, "Writing steps per layer")
         analyses = state.get("analyses", {})
 
         async def one(
             group: tuple[PlanLayer, ...],
         ) -> tuple[tuple[PlanLayer, ...], PlannerAnswer | None]:
-            evidence = self._evidence_for(group, analyses)
+            if feedback and "assembly" in state:
+                previous = [s for s in state["assembly"].steps if s.layer in group]
+            elif revision is not None:
+                previous = [s for s in revision.previous if s.layer in group]
+            else:
+                previous = []
             messages = planner_messages(
                 language=self._in.language,
                 process=self._in.process,
@@ -183,11 +269,10 @@ class PlannerAgent:
                 changes=self._by_alias,
                 analyses=analyses,
                 folders=self._folders,
-                evidence=evidence,
+                evidence=self._evidence_for(group, analyses, previous),
                 feedback=feedback.get(group, []),
-                previous=[s for s in state["assembly"].steps if s.layer in group]
-                if feedback and "assembly" in state
-                else [],
+                previous=previous,
+                constraints=self._constraints,
             )
             return group, await self._call(
                 f"plan {'+'.join(group)}", self._models.planner, PlannerAnswer, messages
@@ -200,6 +285,14 @@ class PlannerAgent:
             if answer is not None:
                 drafts[group] = [s for s in answer.steps if s.layer in group]
                 risks += answer.risks
+            elif revision is not None and group not in drafts:
+                # A revision never loses steps to a failed call: the group stays as it was.
+                drafts[group] = [
+                    _as_draft(s, self._alias_of, self._in.book)
+                    for s in revision.previous
+                    if s.layer in group
+                ]
+                self.partial.append(f"plan {'+'.join(group)}: kept the earlier steps")
         return {"drafts": drafts, "risks": risks, "rounds": state.get("rounds", 0) + 1}
 
     async def _assemble(self, state: _State) -> _State:
@@ -244,6 +337,7 @@ class PlannerAgent:
             gateway_notes=self._in.gateway_notes,
             steps=assembly.steps,
             missing=missing,
+            constraints=self._constraints,
         )
         review = (
             None
@@ -285,8 +379,15 @@ class PlannerAgent:
 
     # --- helpers ------------------------------------------------------------------------------
 
+    @property
+    def _constraints(self) -> tuple[str, ...]:
+        return self._in.revision.constraints if self._in.revision else ()
+
     def _evidence_for(
-        self, group: tuple[PlanLayer, ...], analyses: Mapping[str, AnalystAnswer]
+        self,
+        group: tuple[PlanLayer, ...],
+        analyses: Mapping[str, AnalystAnswer],
+        previous: Sequence[Step] = (),
     ) -> list[Evidence]:
         cited = {
             e.strip().upper()
@@ -295,8 +396,13 @@ class PlannerAgent:
             if item.layer in group
             for e in item.evidence
         }
+        for step in previous:
+            for evidence in step.evidence:
+                known = self._in.book.at(evidence.path, evidence.start_line)
+                if known is not None:
+                    cited.add(known.id)
         items = self._in.book.items.values()
-        # What the analyst cited comes first, so the cap never hides it from the planner.
+        # What the analyst (or the earlier steps) cited comes first, so the cap never hides it.
         first = [e for e in items if e.id in cited]
         then = [e for e in items if e.id not in cited and e.layer in group]
         return [*first, *then][:MAX_EVIDENCE_PER_GROUP]
@@ -338,6 +444,28 @@ class PlannerAgent:
             )
         )
         return reply.value
+
+
+def _as_draft(step: Step, alias_of: Mapping[str, str], book: EvidenceBook) -> DraftStep:
+    """An earlier step as if a planner had proposed it, citing this run's evidence ids. Evidence
+    no longer in the index is left out; the validator checks the rest again."""
+    evidence = [book.at(e.path, e.start_line) for e in step.evidence]
+    return DraftStep(
+        change_ids=[alias_of.get(c, c) for c in step.change_ids],
+        layer=step.layer,
+        action=step.action,
+        path=step.target.path,
+        symbol=step.target.symbol,
+        title=step.title,
+        description=step.description,
+        rationale=step.rationale,
+        evidence=[e.id for e in evidence if e is not None],
+        code_language=step.code_sketch.language if step.code_sketch else "text",
+        code_sketch=step.code_sketch.content if step.code_sketch else "",
+        acceptance_criteria=list(step.acceptance_criteria),
+        checklist_items=list(step.checklist_items),
+        confidence=step.confidence,
+    )
 
 
 def _missing_items(assembly: Assembly) -> list[Finding]:

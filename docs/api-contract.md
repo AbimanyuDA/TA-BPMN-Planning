@@ -255,7 +255,7 @@ Models are configured per role in `.env` as `provider:model` (`MODEL_FAST`, `MOD
 ## Change plans
 
 A plan is made for the process's saved draft, as a background job. It is immutable; every run
-makes a new version.
+makes a new version, and so does every revision (see below).
 
 ```ts
 PlanRequest = {
@@ -278,13 +278,50 @@ Plan = {
   validation: { dropped: [{ what, reason, detail }], notes },   // what the validator removed
   assumptions, open_questions, risks, user_constraints,
   run: { models, prompt_version, input_tokens, output_tokens, calls, latency_ms, trace },
-  created_at
+  created_at,
+  parent_version: number | null,       // the version a revision was made from
+  request: PlanRequest | null,         // the decisions the plan was made with
+  constraints: string[],               // the user's revision constraints so far
+  revision: { message, constraint, layers } | null
 }
 ```
 
 | Method | Path | Success |
 |---|---|---|
 | POST | `/processes/{id}/plans` | `202 Job` (kind `plan:{process_id}`); `409 NO_DRAFT`, `409 NO_CHANGES`, `409 INDEX_MISSING`, `409 PLAN_BLOCKED` with `details.blockers: [{ kind, id, message }]`, `503 LLM_NOT_CONFIGURED` |
-| GET | `/processes/{id}/plans` | `200 { items: [{ id, version, status, created_at, steps, changes, missing }], job }` |
+| GET | `/processes/{id}/plans` | `200 { items: [{ id, version, parent_version, status, created_at, steps, changes, missing }], job }` |
 | GET | `/plans/{id}` | `200 Plan`; `404 PLAN_NOT_FOUND` |
 | GET | `/plans/{id}/markdown` | `200 text/markdown`, the plan rendered from its JSON |
+
+### Revision thread
+
+A message about a plan is either a question, answered from the plan, or a request for a change,
+which makes the next version. Either way it runs as a job of kind `plan:{process_id}`, so it never
+overlaps a plan being made. The thread belongs to the process and spans all its versions.
+
+```ts
+PlanMessage = {
+  id, process_id, plan_id, plan_version,   // the version the message was about
+  role: "user" | "assistant", content, created_at,
+  intent: "question" | "revise" | null,
+  status: "ok" | "failed",                 // a failed reply holds the error as its content
+  step_ids: string[],                      // steps of plan_id an answer relies on
+  created_plan_id, created_version,        // the version a revise made
+  delta: { added, removed, changed } | null
+}
+PlanComparison = {
+  from_plan_id, from_version, to_plan_id, to_version,
+  added: Step[], removed: Step[],
+  changed: [{ before: Step, after: Step, fields: string[] }],
+  unchanged: number, constraints_added: string[]
+}
+```
+
+Steps are compared by layer, action, path and symbol, since ids are numbered again in every
+version.
+
+| Method | Path | Success |
+|---|---|---|
+| POST | `/plans/{id}/messages` | body `{ content }` (1 to 2000 characters): `202 { message: PlanMessage, job: Job }`; `404 PLAN_NOT_FOUND`, `409 JOB_ALREADY_RUNNING`, `503 LLM_NOT_CONFIGURED`. The job fails with `DRAFT_CHANGED` when a revise is asked after the draft changed. Job result: `{ message_id, intent, plan_id, version }` (plan fields null for a question) |
+| GET | `/plans/{id}/messages` | `200 { items: PlanMessage[], job }`, oldest first |
+| GET | `/plans/{id}/compare/{other_id}` | `200 PlanComparison` from `id` to `other_id`; `409 PLAN_MISMATCH` for plans of different processes |
