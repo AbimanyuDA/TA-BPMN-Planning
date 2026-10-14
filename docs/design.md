@@ -37,7 +37,7 @@ pun ke folder repo target.
 | Pendekatan inti | Pipeline deterministik + agent spesialis (LangGraph) | Sesuai arahan dosen (D9): struktur dikunci aturan, LLM hanya untuk bagian bahasa alami; tiap tahap dapat dievaluasi |
 | Baseline 1:1 | Manual **atau** usulan agent, keduanya dapat diedit, user mengonfirmasi | Pilihan user |
 | LLM | Provider dapat diganti lewat `.env` | Fleksibel untuk eksperimen pembanding |
-| Graph store | Neo4j 5 (graph + full-text + vector index) | Sejalan dengan metode lab (Sungkono/Sarno memakai Neo4j + Cypher) |
+| Graph store | Neo4j 2026.x community (graph + full-text + vector index) | Sejalan dengan metode lab (Sungkono/Sarno memakai Neo4j + Cypher) |
 | Detail plan | Langkah per file + sketsa kode, JSON terstruktur + Markdown | Siap untuk tahap code generation |
 | Revisi plan | Chat revisi dengan versi | Pilihan user |
 | Frontend | Vite + React + TS + Tailwind v4 (token Petrol) | Aplikasi tool tanpa kebutuhan SSR; Next.js berlebihan |
@@ -82,7 +82,7 @@ pun ke folder repo target.
 │ jobs/        job background, progres, pembatalan                     │
 │ graphstore/  repository Neo4j — SATU-SATUNYA tempat berisi Cypher    │
 └──────────────────────────────┬───────────────────────────────────────┘
-          Neo4j 5 · SQLite (checkpoint LangGraph + status job) · folder repo target (read-only)
+          Neo4j · SQLite (checkpoint LangGraph + status job) · folder repo target (read-only)
 ```
 
 **Prinsip:**
