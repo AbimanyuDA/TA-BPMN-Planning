@@ -70,3 +70,28 @@ class WordEmbedder:
             norm = float(np.linalg.norm(vector)) or 1.0
             rows.append(vector / norm)
         return np.stack(rows)
+
+
+class ScriptedLLM:
+    """A language model that answers from a script: a list of replies used in order, or a function
+    of the schema and the messages. Every call is recorded for assertions."""
+
+    model_id = "fake:scripted"
+
+    def __init__(self, script: Any) -> None:
+        self._script = script
+        self.calls: list[list[Any]] = []
+
+    async def structured(self, schema: Any, messages: Any) -> Any:
+        from app.llm.base import Reply, Usage
+
+        self.calls.append(list(messages))
+        if callable(self._script):
+            value = self._script(schema, list(messages))
+        else:
+            value = self._script.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return Reply(
+            value=value, usage=Usage(calls=1, input_tokens=120, output_tokens=30), attempts=1
+        )

@@ -128,7 +128,8 @@ class Neo4jProcessRepository:
             MATCH (p:Process {id: $id})
             OPTIONAL MATCH (p)-[:HAS_VERSION]->(v)
             OPTIONAL MATCH (v)-[:HAS_ACTIVITY]->(a)
-            DETACH DELETE a, v, p
+            OPTIONAL MATCH (p)-[:HAS_TRACE_LINK|HAS_EXEMPTION]->(m)
+            DETACH DELETE a, v, m, p
             RETURN count(DISTINCT p) AS deleted
             """,
             id=process_id,

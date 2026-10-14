@@ -21,6 +21,17 @@ class Settings(BaseSettings):
     model_cache_dir: Path = REPO_ROOT / "data" / "models"
     match_threshold: float = 0.85
     match_ambiguous_from: float = 0.65
+    # Language models, as provider:model. Keys are read from .env only and never sent anywhere
+    # except the provider they belong to.
+    model_fast: str = "google_genai:gemini-3.5-flash-lite"
+    model_planner: str = "google_genai:gemini-3.8-flash"
+    model_reviewer: str = "google_genai:gemini-3.8-flash"
+    google_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    llm_timeout_seconds: float = 90.0
+    llm_max_attempts: int = 2
 
     @property
     def cors_origin_list(self) -> list[str]:

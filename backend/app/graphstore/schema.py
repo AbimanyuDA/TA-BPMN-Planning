@@ -8,4 +8,9 @@ SCHEMA_STATEMENTS: tuple[LiteralString, ...] = (
     "CREATE CONSTRAINT process_identity IF NOT EXISTS FOR (p:Process) REQUIRE p.identity IS UNIQUE",
     "CREATE CONSTRAINT version_id IF NOT EXISTS FOR (v:ProcessVersion) REQUIRE v.id IS UNIQUE",
     "CREATE INDEX activity_key IF NOT EXISTS FOR (a:Activity) ON (a.version_id, a.key)",
+    "CREATE CONSTRAINT trace_link_id IF NOT EXISTS FOR (l:TraceLink) REQUIRE l.id IS UNIQUE",
+    "CREATE CONSTRAINT trace_link_identity IF NOT EXISTS "
+    "FOR (l:TraceLink) REQUIRE l.identity IS UNIQUE",
+    "CREATE CONSTRAINT exemption_identity IF NOT EXISTS "
+    "FOR (e:LayerExemption) REQUIRE e.identity IS UNIQUE",
 )

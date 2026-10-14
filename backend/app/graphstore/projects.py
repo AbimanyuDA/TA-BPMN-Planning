@@ -86,7 +86,8 @@ class Neo4jProjectRepository:
             OPTIONAL MATCH (p)-[:HAS_PROCESS]->(process)
             OPTIONAL MATCH (process)-[:HAS_VERSION]->(version)
             OPTIONAL MATCH (version)-[:HAS_ACTIVITY]->(activity)
-            DETACH DELETE activity, version, process, p
+            OPTIONAL MATCH (process)-[:HAS_TRACE_LINK|HAS_EXEMPTION]->(mapping)
+            DETACH DELETE activity, version, mapping, process, p
             RETURN count(DISTINCT p) AS deleted
             """,
             id=project_id,

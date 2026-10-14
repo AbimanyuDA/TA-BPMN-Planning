@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -14,6 +14,8 @@ from app.embedding.base import Embedder
 from app.embedding.fastembed_embedder import FastEmbedEmbedder
 from app.graphstore.driver import GraphStore, Neo4jGraphStore
 from app.jobs.runner import JobRunner
+from app.llm.base import LLM, Role
+from app.llm.registry import LLMRegistry
 
 
 def create_app(
@@ -21,6 +23,7 @@ def create_app(
     graph: GraphStore | None = None,
     embedder: Embedder | None = None,
     code_embedder: Embedder | None = None,
+    llms: Mapping[Role, LLM] | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     # No-op when uvicorn or pytest already configured the root logger.
@@ -32,6 +35,8 @@ def create_app(
         app.state.settings = settings
         app.state.graph = store
         app.state.diff_locks = KeyedLocks()
+        app.state.mapping_locks = KeyedLocks()
+        app.state.llms = LLMRegistry(settings, overrides=llms)
         app.state.jobs = JobRunner()
         app.state.code_embedder = code_embedder or FastEmbedEmbedder(
             settings.code_embedding_model, cache_dir=settings.model_cache_dir
