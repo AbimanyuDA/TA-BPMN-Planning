@@ -1,7 +1,13 @@
 import logging
 from typing import Any, LiteralString, Protocol
 
-from neo4j import AsyncDriver, AsyncGraphDatabase, EagerResult, RoutingControl
+from neo4j import (
+    AsyncDriver,
+    AsyncGraphDatabase,
+    EagerResult,
+    NotificationMinimumSeverity,
+    RoutingControl,
+)
 from neo4j import exceptions as neo4j_errors
 
 from app.core.config import Settings
@@ -38,6 +44,7 @@ class Neo4jGraphStore:
         driver = AsyncGraphDatabase.driver(
             settings.neo4j_uri,
             auth=(settings.neo4j_user, settings.neo4j_password.get_secret_value()),
+            notifications_min_severity=NotificationMinimumSeverity.WARNING,
         )
         return cls(driver, settings.neo4j_uri)
 
