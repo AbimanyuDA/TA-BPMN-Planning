@@ -150,3 +150,18 @@ async def test_a_failed_call_keeps_the_earlier_steps_of_its_group() -> None:
     api = next(s for s in result.assembly.steps if s.layer == "api")
     assert api.title == f"Change {API_FILE}"
     assert any("kept the earlier steps" in r for r in result.partial_reasons)
+
+
+async def test_the_planner_also_sees_the_users_own_words_for_the_newest_rule() -> None:
+    llm = ScriptedLLM(Script())
+    words = "Request lama tetap bisa di-approve; hanya request baru yang wajib dicek."
+    agent = PlannerAgent(
+        replace(inputs(), revision=replace(revision(), message=words)),
+        type(models(Script()))(analyst=llm, planner=llm, reviewer=llm),
+        lambda *_: None,
+    )
+
+    await agent.run()
+
+    planner_prompt = next(c for c in llm.calls if "layers (" in c[0].content)[-1].content
+    assert words in planner_prompt and words in llm.calls[-1][-1].content

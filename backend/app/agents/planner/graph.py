@@ -66,6 +66,7 @@ class PlannerRevision:
     coverage: tuple[ChecklistCoverage, ...]  # its checklist coverage, with the reasons given
     constraints: tuple[str, ...]  # every constraint so far, the newest last
     layers: tuple[PlanLayer, ...]  # the layers the request touches; none means all
+    message: str = ""  # the newest request in the user's own words
 
 
 @dataclass(frozen=True)
@@ -273,6 +274,7 @@ class PlannerAgent:
                 feedback=feedback.get(group, []),
                 previous=previous,
                 constraints=self._constraints,
+                request=self._request,
             )
             return group, await self._call(
                 f"plan {'+'.join(group)}", self._models.planner, PlannerAnswer, messages
@@ -338,6 +340,7 @@ class PlannerAgent:
             steps=assembly.steps,
             missing=missing,
             constraints=self._constraints,
+            request=self._request,
         )
         review = (
             None
@@ -382,6 +385,10 @@ class PlannerAgent:
     @property
     def _constraints(self) -> tuple[str, ...]:
         return self._in.revision.constraints if self._in.revision else ()
+
+    @property
+    def _request(self) -> str:
+        return self._in.revision.message if self._in.revision else ""
 
     def _evidence_for(
         self,

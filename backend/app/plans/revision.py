@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from app.agents.reviser.answers import Classification
 from app.agents.reviser.graph import ReviserAgent, ReviserModels, Turn, TurnOutcome
+from app.agents.reviser.prompts import PROMPT_VERSION as REVISER_PROMPT
 from app.core.errors import AppError, Conflict
 from app.jobs.runner import Job, JobCancelled, JobContext, JobRunner
 from app.plans.compare import PlanComparison, compare
@@ -204,7 +205,7 @@ def _with_turn(plan: Plan, outcome: TurnOutcome, classifier: str) -> Plan:
         update={
             "run": RunInfo(
                 models={**run.models, "classifier": classifier},
-                prompt_version=run.prompt_version,
+                prompt_version=f"{run.prompt_version} {REVISER_PROMPT}",
                 input_tokens=run.input_tokens + usage.input_tokens,
                 output_tokens=run.output_tokens + usage.output_tokens,
                 calls=run.calls + usage.calls,

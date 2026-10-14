@@ -11,7 +11,7 @@ from app.plans.assemble import required_items
 from app.plans.context import TaskRef
 from app.plans.models import Evidence, Finding, PlanLayer, Step
 
-PROMPT_VERSION = "planner/4"
+PROMPT_VERSION = "planner/5"
 
 LANGUAGES = {"id": "Indonesian (Bahasa Indonesia)", "en": "English"}
 
@@ -120,6 +120,7 @@ def planner_messages(
     feedback: Sequence[Finding] = (),
     previous: Sequence[Step] = (),
     constraints: Sequence[str] = (),
+    request: str = "",
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     for alias, change in changes.items():
@@ -148,6 +149,7 @@ def planner_messages(
     if constraints:
         lines += ["", "The user asked for these changes to the plan; every one must hold, the last"]
         lines += ["is the newest:", *[f"- {c}" for c in constraints]]
+        lines += _own_words(request)
     if feedback:
         lines += ["", "A review found these problems in your previous steps; write the steps again"]
         lines += ["with them fixed:"]
@@ -167,6 +169,7 @@ def reviewer_messages(
     steps: Sequence[Step],
     missing: Iterable[str],
     constraints: Sequence[str] = (),
+    request: str = "",
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     lines += [f"- {alias} ({c.type}): {c.summary}" for alias, c in changes.items()]
@@ -176,6 +179,7 @@ def reviewer_messages(
     if constraints:
         lines += ["", "The user asked for these changes to the plan; check that each one holds:"]
         lines += [f"- {c}" for c in constraints]
+        lines += _own_words(request)
     lines += ["", "Steps:"]
     alias_of = {c.id: a for a, c in changes.items()}
     for step in steps:
@@ -187,6 +191,15 @@ def reviewer_messages(
     if missing:
         lines += ["", "Checklist items no step addresses:", *[f"- {m}" for m in missing]]
     return _messages(REVIEWER.format(language=_language(language)), lines)
+
+
+def _own_words(request: str) -> list[str]:
+    """The newest request as the user wrote it: every condition in it counts, even one the
+    summary above left out."""
+    if not request.strip():
+        return []
+    quoted = [f"> {line}" for line in request.strip().splitlines()]
+    return ["The newest one in the user's own words (every condition in it counts):", *quoted]
 
 
 PREVIOUS_TEXT = 800

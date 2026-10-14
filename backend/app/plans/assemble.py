@@ -177,7 +177,8 @@ def _claimed_items(draft: DraftStep, changes: Sequence[Change], out: Assembly) -
         item.id for change in changes for item in change.checklist if item.layer == draft.layer
     }
     kept = []
-    for item_id in dict.fromkeys(i.strip() for i in draft.checklist_items if i.strip()):
+    # Models sometimes put the change in front ("C1 api.endpoint"); the item is the last word.
+    for item_id in dict.fromkeys(i.split()[-1] for i in draft.checklist_items if i.strip()):
         if item_id in allowed:
             kept.append(item_id)
         else:

@@ -308,3 +308,16 @@ def test_empty_text_and_odd_numbers_are_handled() -> None:
     (step,) = result.steps
     assert step.confidence == 0.0 and step.code_sketch and step.code_sketch.language == "gox"
     assert sum(d.reason == "has no title or description" for d in result.dropped) == 2
+
+
+def test_an_item_written_with_its_change_or_alias_in_front_is_still_recognised() -> None:
+    result = run(
+        [
+            draft(
+                checklist_items=[f"{INSERT.id} api.endpoint", "C1 api.endpoint", "C1: api.endpoint"]
+            )
+        ]
+    )
+
+    assert result.steps[0].checklist_items == ("api.endpoint",)
+    assert result.dropped == []

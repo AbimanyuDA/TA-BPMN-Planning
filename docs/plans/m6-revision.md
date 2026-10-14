@@ -80,3 +80,19 @@ its thread with it. Nothing in the thread needs to resume a half-finished graph.
 - API against neo4j-test: post a question, post a revise, thread order, compare, process delete
   removes the thread.
 - E2E: ask, revise, see the new version, compare it with its parent.
+
+## What the first real runs changed
+
+Revising Simple-ERP's plan with Gemini ("requests submitted before the release may be approved
+directly; only new ones must pass Check budget") showed two gaps:
+
+- **The classifier narrowed the request.** Its constraint kept "old requests may skip the check"
+  and dropped "only new ones must pass it", and the next version let every request skip the
+  check (the reviewer flagged it). The classifier is now told to keep every condition and limit,
+  and the planner and reviewer see the newest request in the user's own words next to the
+  constraint. The repeated run planned a legacy flag column, its migration and an `Approve` rule
+  that tells old and new requests apart.
+- **Checklist items with the change in front** ("INSERT_TASK:PUR-PR-004 db.schema") were dropped
+  by the validator; the item is now read as the last word.
+
+A revision that replans three of four groups took about 2.5 minutes and 50k to 60k tokens.

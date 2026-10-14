@@ -243,6 +243,7 @@ class PlanService:
                 coverage=revision.base.checklist_coverage,
                 constraints=revision.constraints,
                 layers=revision.layers,
+                message=revision.message,
             )
         check_cancelled()
 

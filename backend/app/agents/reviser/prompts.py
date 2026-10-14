@@ -7,7 +7,7 @@ from app.indexing.secrets import redact
 from app.llm.base import Message
 from app.plans.models import Plan, PlanMessage, Step
 
-PROMPT_VERSION = "reviser/1"
+PROMPT_VERSION = "reviser/2"
 HISTORY = 6
 HISTORY_CHARS = 600
 STEP_TEXT = 600
@@ -29,8 +29,10 @@ developer takes to implement a change to a business process.
 When it is unclear, choose "question".
 
 For a revise, write the constraint: one precise instruction the next version must follow,
-complete on its own (no "this" or "the above"), in {{language}}. Name files, functions and rules
-explicitly, never step ids, since steps are numbered again in every version. Then list the layers
+complete on its own (no "this" or "the above"), in {{language}}. Keep every condition, exception
+and limit the user stated (which records, which users, from when on): leaving one out changes what
+they asked for. Name files, functions and rules explicitly, never step ids, since steps are
+numbered again in every version. Then list the layers
 whose steps have to change: db (tables, migrations), state (statuses, transitions), usecase
 (business logic), api (endpoints), ui (screens), style, test.
 {_DATA_RULE}

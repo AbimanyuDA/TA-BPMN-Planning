@@ -69,6 +69,7 @@ def test_a_change_request_makes_the_next_version(api: TestClient, tmp_path: Path
     assert revised["revision"]["layers"] == ["api"]
     assert revised["request"] == plan["request"]
     assert revised["run"]["trace"][0]["node"] == "classify"
+    assert revised["run"]["prompt_version"].endswith("reviser/2")
     # "api" is planned again with its group (api and use case); the other groups are kept.
     replanned = [s for s in revised["steps"] if s["layer"] in ("api", "usecase")]
     assert replanned and all(rule in s["description"] for s in replanned)
