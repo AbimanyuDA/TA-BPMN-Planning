@@ -109,6 +109,9 @@ class LLMRegistry:
             kwargs[spec.key_kwarg] = key
         if provider == "ollama":
             kwargs["base_url"] = self._settings.ollama_base_url
+        thinking = getattr(self._settings, f"thinking_{role}")
+        if provider == "google_genai" and thinking != "default":
+            kwargs["thinking_level"] = thinking
         llm = ChatModelLLM(
             self._build(provider, model, **kwargs),
             status.model,

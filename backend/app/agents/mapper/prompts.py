@@ -67,6 +67,8 @@ def user_prompt(task: TaskContext, candidates: Sequence[Candidate]) -> str:
         lines.append("Comes after: " + "; ".join(task.before))
     if task.after:
         lines.append("Leads to: " + "; ".join(task.after))
+    if task.semantic_contract is not None:
+        lines.append("Business semantic contract: " + task.semantic_contract.model_dump_json())
     if task.data_inputs:
         lines.append("Reads data: " + ", ".join(task.data_inputs))
     if task.data_outputs:

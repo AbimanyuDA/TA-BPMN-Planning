@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -137,10 +137,69 @@ def test_configured_role_builds_once_and_passes_the_key() -> None:
         (
             "google_genai",
             "gemini-x",
-            {"google_api_key": "g-key", "timeout": 300.0, "max_retries": 2},
+            {
+                "google_api_key": "g-key",
+                "timeout": 300.0,
+                "max_retries": 2,
+                "thinking_level": "minimal",
+            },
         )
     ]
     assert all(s.ready for s in registry.status() if s.provider == "google_genai")
+
+
+@pytest.mark.parametrize(
+    ("role", "setting", "expected"),
+    [
+        ("fast", {}, "minimal"),
+        ("planner", {}, "low"),
+        ("reviewer", {}, "low"),
+        ("planner", {"thinking_planner": "high"}, "high"),
+        ("planner", {"thinking_planner": "default"}, None),
+    ],
+)
+def test_gemini_thinking_is_set_per_role(
+    role: str, setting: dict[str, Any], expected: str | None
+) -> None:
+    # Gemini bills its thinking as output tokens; structured answers need little of it.
+    built: list[dict[str, Any]] = []
+
+    def build(provider: str, model: str, **kwargs: Any) -> Any:
+        built.append(kwargs)
+        return StubChatModel([])
+
+    registry = LLMRegistry(make_settings(google_api_key=SecretStr("k"), **setting), build=build)
+    registry.get(role)  # type: ignore[arg-type]
+
+    assert built[0].get("thinking_level") == expected
+
+
+def test_other_providers_get_no_gemini_thinking_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.llm.registry.find_spec", lambda name: object())  # as if installed
+    built: list[dict[str, Any]] = []
+
+    def build(provider: str, model: str, **kwargs: Any) -> Any:
+        built.append(kwargs)
+        return StubChatModel([])
+
+    LLMRegistry(make_settings(model_fast="ollama:llama3"), build=build).get("fast")
+
+    assert "thinking_level" not in built[0]
+
+
+async def test_thinking_tokens_are_counted_apart() -> None:
+    from app.llm.adapter import _usage_of
+
+    class Raw:
+        usage_metadata: ClassVar[dict[str, object]] = {
+            "input_tokens": 100,
+            "output_tokens": 900,
+            "output_token_details": {"reasoning": 700},
+        }
+
+    usage = _usage_of(Raw())
+
+    assert (usage.output_tokens, usage.thinking_tokens) == (900, 700)
 
 
 def test_unknown_provider_is_reported() -> None:

@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
 from app.bpmn.activity_graph import ActivityGraph
+from app.bpmn.contracts import ActionContract
 from app.core.layers import Layer
 from app.mapping.models import MAPPED_LAYERS, Location, Target
 
@@ -24,10 +25,18 @@ class TaskContext:
     after: tuple[str, ...] = ()
     data_inputs: tuple[str, ...] = ()
     data_outputs: tuple[str, ...] = ()
+    semantic_contract: ActionContract | None = None
 
     @property
     def search_text(self) -> str:
-        return " ".join([self.name, *self.data_inputs, *self.data_outputs])
+        return " ".join(
+            [
+                self.name,
+                *self.data_inputs,
+                *self.data_outputs,
+                self.semantic_contract.model_dump_json() if self.semantic_contract else "",
+            ]
+        )
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,7 @@ def task_context(graph: ActivityGraph, task_id: str, process_name: str) -> TaskC
         after=_named_neighbours(graph, task_id, forward=True),
         data_inputs=activity.data_inputs,
         data_outputs=activity.data_outputs,
+        semantic_contract=activity.semantic_contract,
     )
 
 

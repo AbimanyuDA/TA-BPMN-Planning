@@ -89,10 +89,12 @@ def _to_langchain(message: Message) -> BaseMessage:
 
 def _usage_of(raw: object) -> Usage:
     metadata = getattr(raw, "usage_metadata", None) or {}
+    details = metadata.get("output_token_details") or {}
     return Usage(
         calls=1,
         input_tokens=int(metadata.get("input_tokens", 0)),
         output_tokens=int(metadata.get("output_tokens", 0)),
+        thinking_tokens=int(details.get("reasoning", 0) or 0),
     )
 
 
