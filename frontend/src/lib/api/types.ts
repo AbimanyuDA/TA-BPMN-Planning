@@ -61,9 +61,16 @@ export interface Health {
 
 export type VersionKind = "baseline" | "draft";
 
+export interface BpmnProcessInfo {
+  id: string;
+  name: string;
+  /** The level the process gets when registered, read from its folder, file name or id. */
+  level: number | null;
+}
+
 export interface BpmnFile {
   path: string;
-  processes: { id: string; name: string }[];
+  processes: BpmnProcessInfo[];
   error: string | null;
 }
 
@@ -84,6 +91,20 @@ export interface Process {
   created_at: string;
   baseline: ProcessVersion;
   draft: ProcessVersion | null;
+  level: number | null; // 0 landscape … 3 action
+}
+
+export interface CallLink {
+  from_process: string;
+  element_id: string;
+  element_name: string;
+  called_element: string;
+  to_process: string | null; // null: no registered process defines it yet
+}
+
+export interface ProcessMap {
+  processes: Process[];
+  links: CallLink[];
 }
 
 export interface ProcessCreate {
@@ -103,6 +124,15 @@ export interface ChecklistItem {
 }
 
 export type ChangeCategory = "node" | "relation" | "data" | "actor" | "composite";
+
+/** A BPMN change as a plan keeps it; `details` holds only what is needed to draw a decision. */
+export interface PlanChange {
+  id: string;
+  type: string;
+  summary: string;
+  needs_human: boolean;
+  details?: Record<string, unknown>;
+}
 
 export interface Change {
   id: string;
@@ -426,6 +456,7 @@ export interface PlanTraceEntry {
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
+  thinking_tokens?: number; // part of output_tokens; absent on plans made before it was counted
   calls: number;
 }
 
@@ -438,9 +469,11 @@ export interface Plan {
   snapshot_id: string;
   language: string;
   summary: string;
-  changes: { id: string; type: string; summary: string; needs_human: boolean }[];
+  changes: PlanChange[];
   assumptions: string[];
   open_questions: string[];
+  /** Stated without a model: where a call activity's code is planned, or that it is only a design. */
+  notices?: PlanNotice[];
   risks: string[];
   user_constraints: string[];
   steps: PlanStep[];
@@ -452,6 +485,7 @@ export interface Plan {
     prompt_version: string;
     input_tokens: number;
     output_tokens: number;
+    thinking_tokens?: number;
     calls: number;
     latency_ms: number;
     trace: PlanTraceEntry[];
@@ -474,16 +508,13 @@ export interface PlanListItem {
   missing: number;
 }
 
-export interface PlanBlocker {
-  kind: "ambiguous_pair" | "gateway_note";
-  id: string;
-  message: string;
-}
 
 export interface PlanRequest {
   confirmed: Record<string, string>;
   rejected: [string, string][];
-  gateway_notes: Record<string, string>;
+  /** How an unclear gateway should behave, when someone said so; left out, the plan notes it. */
+  gateway_notes?: Record<string, string>;
+  force?: boolean; // make it again although nothing changed since the last plan
 }
 
 // --- revision thread ------------------------------------------------------------------------
@@ -526,4 +557,76 @@ export interface PlanComparison {
   changed: ChangedStep[];
   unchanged: number;
   constraints_added: string[];
+}
+
+export type PlanNoticeKind =
+  | "unclear_match"
+  | "unclear_gateway"
+  | "conflict"
+  | "early_design"
+  | "detailed_elsewhere"
+  | "no_longer_called"
+  | "not_called"
+  | "outside_app";
+
+export interface PlanNotice {
+  kind: PlanNoticeKind;
+  message: string;
+  element: string | null;
+  process_id: string | null;
+}
+
+export type ProjectPlanOutcome = "planned" | "reused" | "no_draft" | "no_changes" | "blocked" | "failed";
+
+export interface ProjectPlanItem {
+  process_id: string;
+  process_name: string;
+  bpmn_process_id: string;
+  level: number | null;
+  outcome: ProjectPlanOutcome;
+  plan_id: string | null;
+  version: number | null;
+  steps: number;
+  message: string | null;
+}
+
+export interface ProjectPlan {
+  id: string;
+  project_id: string;
+  version: number;
+  created_at: string;
+  items: ProjectPlanItem[];
+  notices: PlanNotice[];
+}
+
+export interface ProjectPlanListItem {
+  id: string;
+  version: number;
+  created_at: string;
+  planned: number;
+  reused: number;
+  skipped: number;
+}
+
+export interface PlanHistoryItem extends PlanListItem {
+  process_id: string;
+  process_name: string;
+  level: number | null;
+}
+
+export interface IndexedFile {
+  path: string;
+  layer: string;
+}
+
+export interface FileTree {
+  snapshot_id: string | null;
+  files: IndexedFile[];
+}
+
+export interface FileText {
+  path: string;
+  layer: string;
+  lines: [number, string][];
+  truncated: boolean;
 }

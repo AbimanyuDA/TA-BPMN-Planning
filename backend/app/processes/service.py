@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from app.diff.differ import DiffResult, diff_processes
 from app.diff.matcher import MatchSettings
 from app.embedding.base import Embedder
 from app.processes.discovery import find_bpmn_files, read_project_file
+from app.processes.levels import detect_level
 from app.processes.models import (
     BpmnFile,
     DiffRequest,
@@ -26,7 +28,11 @@ from app.processes.models import (
     ProcessVersion,
     VersionKind,
 )
+from app.processes.process_map import ProcessMap, build_map
+from app.processes.skeleton import skeleton_of
 from app.projects.service import ProjectService
+
+logger = logging.getLogger(__name__)
 
 
 class ProcessRepository(Protocol):
@@ -49,6 +55,8 @@ class ProcessRepository(Protocol):
     async def delete_draft(self, process_id: str) -> None: ...
 
     async def delete(self, process_id: str) -> bool: ...
+
+    async def set_level(self, process_id: str, level: int | None) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -86,6 +94,30 @@ class ProcessService:
         await self._projects.get(project_id)
         return await self._repo.list_for_project(project_id)
 
+    async def process_map(self, project_id: str, version: VersionKind = "baseline") -> ProcessMap:
+        """Which process calls which, read from each baseline's call activities; with "draft",
+        from each draft where there is one, which is the project as it is being redesigned."""
+        entries: list[tuple[Process, BpmnProcess | None]] = []
+        for process in await self.list_for_project(project_id):
+            xml = None
+            if version == "draft" and process.draft is not None:
+                xml = await self._repo.xml(process.id, "draft")
+            xml = xml or await self._repo.xml(process.id, "baseline")
+            entries.append((process, await to_thread.run_sync(_called_from, xml, process)))
+        return build_map(entries)
+
+    async def known_lanes(self, project_id: str) -> set[str]:
+        """The actors the system has today: lane names in every baseline of the project."""
+        lanes: set[str] = set()
+        for process in await self.list_for_project(project_id):
+            xml = await self._repo.xml(process.id, "baseline")
+            if xml is None:
+                continue
+            bpmn = await to_thread.run_sync(_called_from, xml, process)
+            if bpmn is not None:
+                lanes |= {" ".join(e.lane.lower().split()) for e in bpmn.elements if e.lane}
+        return lanes
+
     async def add(self, project_id: str, data: ProcessCreate) -> Process:
         project = await self._projects.get(project_id)
         if data.source_path is not None:
@@ -94,6 +126,10 @@ class ProcessService:
             )
         else:
             raw = (data.xml or "").encode()
+        design = raw
+        if data.new:
+            await to_thread.run_sync(_pick, design, data.bpmn_process_id)  # a clear error first
+            raw = await to_thread.run_sync(skeleton_of, design, data.bpmn_process_id)
         bpmn_process, _ = await to_thread.run_sync(_pick, raw, data.bpmn_process_id)
         source = data.source_path or data.file_name
 
@@ -114,10 +150,18 @@ class ProcessService:
             source_path=source,
             created_at=now,
             baseline=self._version("baseline", raw, now),
+            level=data.level if data.level is not None else detect_level(source, bpmn_process.id),
         )
         text = await to_thread.run_sync(bpmn_text, raw)
         await self._repo.add(process, text, build_activity_graph(bpmn_process))
+        if data.new:
+            return await self.save_draft(process.id, await to_thread.run_sync(bpmn_text, design))
         return process
+
+    async def set_level(self, process_id: str, level: int | None) -> Process:
+        await self.get(process_id)
+        await self._repo.set_level(process_id, level)
+        return await self.get(process_id)
 
     async def get(self, process_id: str) -> Process:
         process = await self._repo.get(process_id)
@@ -207,6 +251,18 @@ class ProcessService:
             created_at=created_at,
             updated_at=updated_at or created_at,
         )
+
+
+def _called_from(xml: str | None, process: Process) -> BpmnProcess | None:
+    if xml is None:
+        return None
+    try:
+        return parse_bpmn(xml.encode()).process(process.bpmn_process_id)
+    except InvalidInput:
+        # A stored version always parsed once; if the parser grew stricter, the map shows the
+        # process without its links rather than failing for the whole project.
+        logger.warning("Process %s no longer parses; left out of the call links", process.id)
+        return None
 
 
 def _pick(raw: bytes, bpmn_process_id: str) -> tuple[BpmnProcess, tuple[str, ...]]:

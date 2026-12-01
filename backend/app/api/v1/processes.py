@@ -19,8 +19,10 @@ from app.processes.models import (
     DraftUpdate,
     Process,
     ProcessCreate,
+    ProcessUpdate,
     VersionKind,
 )
+from app.processes.process_map import ProcessMap
 from app.processes.service import ProcessGraph, ProcessService
 from app.projects.service import ProjectService
 
@@ -46,7 +48,9 @@ def get_process_service(
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> ProcessService:
     embedder = cast(Embedder | None, request.app.state.embedder)
-    match = MatchSettings(settings.match_threshold, settings.match_ambiguous_from)
+    match = MatchSettings(
+        settings.match_threshold, settings.match_ambiguous_from, settings.stack_handling
+    )
     locks = cast(KeyedLocks, request.app.state.diff_locks)
     return ProcessService(
         projects, Neo4jProcessRepository(graph), embedder, match, diff_locks=locks
@@ -76,9 +80,24 @@ async def add_process(project_id: str, body: ProcessCreate, service: Service) ->
     return await service.add(project_id, body)
 
 
+@router.get(
+    "/projects/{project_id}/process-map",
+    summary="Which registered process calls which, through call activities",
+)
+async def process_map(
+    project_id: str, service: Service, version: Version = "baseline"
+) -> ProcessMap:
+    return await service.process_map(project_id, version)
+
+
 @router.get("/processes/{process_id}", summary="One process with its baseline and draft")
 async def get_process(process_id: str, service: Service) -> Process:
     return await service.get(process_id)
+
+
+@router.patch("/processes/{process_id}", summary="Put a process on another level, or none")
+async def update_process(process_id: str, body: ProcessUpdate, service: Service) -> Process:
+    return await service.set_level(process_id, body.level)
 
 
 @router.delete("/processes/{process_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -18,6 +18,10 @@ test("editing a process shows the changes against the baseline", async ({ page }
   await page.goto("/projects/new");
   await page.getByLabel("Project name").fill("Shop");
   await page.getByLabel("Project folder").fill(shop);
+  // The folder's process is ticked for the new project; untick it to add it through the dialog.
+  const found = page.getByRole("checkbox", { name: "Mini ERP" });
+  await expect(found).toBeChecked();
+  await found.uncheck();
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "Shop" })).toBeVisible();
   await expect(page.getByText("No process yet")).toBeVisible();

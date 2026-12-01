@@ -1,5 +1,5 @@
 import { request } from "./client";
-import type { BpmnFile, DiffRequest, DiffResult, Process, ProcessCreate, VersionKind } from "./types";
+import type { BpmnFile, DiffRequest, DiffResult, Process, ProcessCreate, ProcessMap, VersionKind } from "./types";
 
 const enc = encodeURIComponent;
 
@@ -11,12 +11,21 @@ export async function listProcesses(projectId: string): Promise<Process[]> {
   return (await request<{ items: Process[] }>(`/projects/${enc(projectId)}/processes`)).items;
 }
 
+/** "draft": each process as it is being redesigned (its draft where there is one). */
+export function getProcessMap(projectId: string, version: VersionKind = "baseline"): Promise<ProcessMap> {
+  return request<ProcessMap>(`/projects/${enc(projectId)}/process-map?version=${version}`);
+}
+
 export function addProcess(projectId: string, data: ProcessCreate): Promise<Process> {
   return request<Process>(`/projects/${enc(projectId)}/processes`, { method: "POST", json: data });
 }
 
 export function getProcess(id: string): Promise<Process> {
   return request<Process>(`/processes/${enc(id)}`);
+}
+
+export function setProcessLevel(id: string, level: number | null): Promise<Process> {
+  return request<Process>(`/processes/${enc(id)}`, { method: "PATCH", json: { level } });
 }
 
 export function deleteProcess(id: string): Promise<void> {

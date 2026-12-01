@@ -1,4 +1,4 @@
-import { ListChecks, RotateCcw, Save } from "lucide-react";
+import { FolderOpen, ListChecks, RotateCcw, Save } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -21,6 +21,7 @@ import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
 import { t } from "@/messages/en";
 import { BpmnCanvas, type BpmnCanvasHandle } from "./BpmnCanvas";
+import { bpmnFileProblem } from "./bpmnFile";
 import { PlanBar } from "@/features/plans/PlanBar";
 import { ChangesPanel } from "./ChangesPanel";
 import { LeaveGuard } from "./LeaveGuard";
@@ -68,7 +69,11 @@ function Workspace({ process }: { process: Process }) {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [discardError, setDiscardError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  // A diagram opened from a file is an edit: once bpmn-js has imported it, it is what Save stores.
+  const [openedFile, setOpenedFile] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
   const canvas = useRef<BpmnCanvasHandle>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   if (editorXml === null && start.data) setEditorXml(start.data);
 
@@ -82,6 +87,27 @@ function Workspace({ process }: { process: Process }) {
 
   function saveDraft() {
     if (editedXml) save.mutate(editedXml, { onSuccess: () => setSavedXml(editedXml) });
+  }
+
+  async function openFile(file: File | undefined) {
+    if (!file) return;
+    setOpenError(null);
+    try {
+      const xml = await file.text();
+      const problem = bpmnFileProblem(xml, process.bpmn_process_id);
+      if (problem) {
+        setOpenError(problem);
+        return;
+      }
+      setEditorXml(xml);
+      setOpenedFile(true);
+      setCanvasKey((key) => key + 1);
+      selectTab("edit");
+    } catch (error) {
+      setOpenError(errorMessage(error));
+    } finally {
+      if (fileInput.current) fileInput.current.value = "";
+    }
   }
 
   function selectTab(next: Tab) {
@@ -98,6 +124,7 @@ function Workspace({ process }: { process: Process }) {
       setEditedXml(null);
       setSavedXml(null);
       setImportedXml(null);
+      setOpenedFile(false);
       setCanvasKey((key) => key + 1);
       live.reset();
       setConfirmDiscard(false);
@@ -119,6 +146,17 @@ function Workspace({ process }: { process: Process }) {
           <>
             <Button variant="secondary" icon={ListChecks} to={`/processes/${process.id}/mapping`}>
               {t.mapping.open}
+            </Button>
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".bpmn,.xml,application/xml,text/xml"
+              className="hidden"
+              aria-label={t.workspace.openFile}
+              onChange={(event) => void openFile(event.target.files?.[0])}
+            />
+            <Button variant="secondary" icon={FolderOpen} onClick={() => fileInput.current?.click()}>
+              {t.workspace.openFile}
             </Button>
             {(process.draft || dirty) && (
               <Button variant="secondary" icon={RotateCcw} onClick={() => setConfirmDiscard(true)}>
@@ -154,6 +192,7 @@ function Workspace({ process }: { process: Process }) {
       />
       {save.isError && <Alert tone="error" title={errorMessage(save.error)} className="mb-3" />}
       {importError && <Alert tone="error" title={t.workspace.importFailed} className="mb-3">{importError}</Alert>}
+      {openError && <Alert tone="error" title={t.workspace.openFailed} className="mb-3">{openError}</Alert>}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="relative h-[calc(100dvh-280px)] min-h-[520px] overflow-hidden rounded-card border border-line">
@@ -166,7 +205,7 @@ function Workspace({ process }: { process: Process }) {
                 mode="edit"
                 markers={markers}
                 onChange={setEditedXml}
-                onReady={setImportedXml}
+                onReady={(xml) => (openedFile ? setEditedXml(xml) : setImportedXml(xml))}
                 onError={setImportError}
                 label={t.workspace.canvasEdit}
               />

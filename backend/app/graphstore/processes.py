@@ -44,7 +44,7 @@ class Neo4jProcessRepository:
                 CREATE (project)-[:HAS_PROCESS]->(:Process {
                     id: $id, project_id: $project_id, bpmn_process_id: $bpmn_process_id,
                     identity: $identity, name: $name, source_path: $source_path,
-                    created_at: $created_at
+                    created_at: $created_at, level: $level
                 })
                 """,
                 id=process.id,
@@ -56,6 +56,7 @@ class Neo4jProcessRepository:
                 name=process.name,
                 source_path=process.source_path,
                 created_at=process.created_at,
+                level=process.level,
             )
             await _write_version(tx, process.id, process.baseline, xml, activity_graph)
 
@@ -82,6 +83,11 @@ class Neo4jProcessRepository:
             await _write_version(tx, process_id, version, xml, graph)
 
         await self._graph.write_transaction(work)
+
+    async def set_level(self, process_id: str, level: int | None) -> None:
+        await self._graph.write(
+            "MATCH (p:Process {id: $id}) SET p.level = $level", id=process_id, level=level
+        )
 
     async def delete_draft(self, process_id: str) -> None:
         async def work(tx: AsyncManagedTransaction) -> None:
@@ -167,7 +173,8 @@ async def _write_version(
         UNWIND $activities AS a
         CREATE (v)-[:HAS_ACTIVITY]->(:Activity {
             version_id: $id, key: a.key, name: a.name, kind: a.kind, type: a.type,
-            bpmn_id: a.bpmn_id, lane: a.lane, invisible_kind: a.invisible_kind
+            bpmn_id: a.bpmn_id, lane: a.lane, invisible_kind: a.invisible_kind,
+            stack: a.stack, stack_side: a.stack_side
         })
         """,
         process_id=process_id,
@@ -203,6 +210,9 @@ def _activity_props(activity: Any) -> dict[str, Any]:
         "bpmn_id": activity.bpmn_id,
         "lane": activity.lane,
         "invisible_kind": activity.invisible_kind,
+        # Which stacked branching a non-prime task stands for, kept for querying the stored graph.
+        "stack": activity.stack.kind if activity.stack else None,
+        "stack_side": activity.stack.side if activity.stack else None,
     }
 
 
@@ -235,4 +245,5 @@ def _to_process(record: Record) -> Process | None:
         created_at=node["created_at"].to_native(),
         baseline=baseline,
         draft=_to_version(record["draft"]),
+        level=node.get("level"),
     )
