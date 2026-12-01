@@ -6,6 +6,8 @@ from app.plans.models import (
     ChecklistCoverage,
     CodeSketch,
     Dropped,
+    Finding,
+    Notice,
     Plan,
     Review,
     RunInfo,
@@ -106,3 +108,48 @@ def test_model_text_cannot_change_the_document_structure() -> None:
     fence_open = next(line for line in lines if line.startswith("`````"))
     assert fence_open == "`````gox"
     assert "``a`b.go``" in text
+
+
+def test_notes_for_the_implementer_come_before_the_steps_and_say_each_point_once() -> None:
+    noted = plan().model_copy(
+        update={
+            "open_questions": ("Can HR set a quota for last year?",),
+            "review": Review(
+                findings=(
+                    Finding(severity="high", message="The quota table is never read."),
+                    Finding(severity="low", message="Name the migration after the table."),
+                )
+            ),
+            "notices": (
+                Notice(kind="detailed_elsewhere", message="Detailed in Lihat sisa cuti (L3)."),
+                Notice(
+                    kind="unclear_gateway",
+                    message="Gateway G1 has no single reading.",
+                    element="G1",
+                ),
+            ),
+        }
+    )
+
+    text = render(noted, "Tetapkan jatah")
+
+    notes_at = text.index("## Notes for the implementer")
+    assert notes_at < text.index("## Steps by service")
+    assert "check with the user" in text[notes_at:]
+    gateway = text.index("**Unclear gateway**: Gateway G1")
+    finding = text.index("**Review finding**: The quota table is never read.")
+    question = text.index("**To confirm**: Can HR set a quota for last year?")
+    elsewhere = text.index("**Planned elsewhere**: Detailed in Lihat sisa cuti")
+    assert gateway < finding < question < elsewhere
+    # Said once, in the notes; only the low finding stays under the review section.
+    assert text.count("Can HR set a quota for last year?") == 1
+    assert text.count("The quota table is never read.") == 1
+    assert "## Open questions" not in text
+    assert "## Other review findings\n\n- **low**: Name the migration after the table." in text
+
+
+def test_a_plan_without_notes_says_so() -> None:
+    text = render(plan(), "P")
+
+    assert "## Notes for the implementer" in text
+    assert "No notes." in text

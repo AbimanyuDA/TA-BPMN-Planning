@@ -1,9 +1,13 @@
 """The plan as Markdown, rendered from the JSON alone, so the same plan always reads the same."""
 
 import re
+from collections.abc import Sequence
 from typing import Any
 
+from app.plans.implementer_notes import ImplementerNote, in_notes, labels, notes_of
 from app.plans.models import LAYER_ORDER, Plan, Step
+from app.plans.services import BUILD_ORDER, service_of
+from app.plans.stack_source import stack_source
 
 _LABELS: dict[str, dict[str, Any]] = {
     "id": {
@@ -14,7 +18,13 @@ _LABELS: dict[str, dict[str, Any]] = {
         "summary": "Ringkasan",
         "changes": "Perubahan BPMN",
         "human": "perlu keputusan manusia",
-        "steps": "Langkah",
+        "steps": "Langkah per service",
+        "service": {
+            "database": "Database",
+            "backend": "Backend",
+            "frontend": "Frontend",
+            "tests": "Tests",
+        },
         "layer": {
             "db": "Database",
             "state": "State",
@@ -25,6 +35,7 @@ _LABELS: dict[str, dict[str, Any]] = {
             "test": "Test",
         },
         "target": "Target",
+        "source": "Sumber",
         "depends": "Bergantung pada",
         "why": "Alasan",
         "evidence": "Bukti",
@@ -41,9 +52,8 @@ _LABELS: dict[str, dict[str, Any]] = {
             "missing": "belum ditangani",
         },
         "assumptions": "Asumsi",
-        "questions": "Pertanyaan terbuka",
         "risks": "Risiko",
-        "review": "Temuan reviewer",
+        "review": "Temuan reviewer lain",
         "dropped": "Dibuang oleh validator",
         "run": "Eksekusi",
     },
@@ -55,7 +65,13 @@ _LABELS: dict[str, dict[str, Any]] = {
         "summary": "Summary",
         "changes": "BPMN changes",
         "human": "needs a human decision",
-        "steps": "Steps",
+        "steps": "Steps by service",
+        "service": {
+            "database": "Database",
+            "backend": "Backend",
+            "frontend": "Frontend",
+            "tests": "Tests",
+        },
         "layer": {
             "db": "Database",
             "state": "State",
@@ -66,6 +82,7 @@ _LABELS: dict[str, dict[str, Any]] = {
             "test": "Test",
         },
         "target": "Target",
+        "source": "Source",
         "depends": "Depends on",
         "why": "Why",
         "evidence": "Evidence",
@@ -82,9 +99,8 @@ _LABELS: dict[str, dict[str, Any]] = {
             "missing": "missing",
         },
         "assumptions": "Assumptions",
-        "questions": "Open questions",
         "risks": "Risks",
-        "review": "Review findings",
+        "review": "Other review findings",
         "dropped": "Dropped by the validator",
         "run": "Run",
     },
@@ -108,14 +124,23 @@ def render(plan: Plan, process_name: str) -> str:
     ]
     for change in plan.changes:
         flag = f" ({t['human']})" if change.needs_human else ""
-        out.append(f"- {_code(change.id)}: {_line(change.summary)}{flag}")
-    out += ["", f"## {t['steps']}", ""]
-    for layer in LAYER_ORDER:
-        steps = [s for s in plan.steps if s.layer == layer]
+        cited = stack_source(change)
+        source = f" · {cited}" if cited else ""
+        out.append(f"- {_code(change.id)}: {_line(change.summary)}{source}{flag}")
+    out += ["", *notes_section(plan), f"## {t['steps']}", ""]
+    sources = {c.id: cited for c in plan.changes if (cited := stack_source(c))}
+    # By service, in the order they are built; within one, by layer.
+    for service in BUILD_ORDER:
+        steps = [
+            s
+            for layer in LAYER_ORDER
+            for s in plan.steps
+            if s.layer == layer and service_of(s.target.path, s.layer) == service
+        ]
         if steps:
-            out += [f"### {t['layer'][layer]}", ""]
+            out += [f"### {t['service'][service]}", ""]
             for step in steps:
-                out += _step(step, t)
+                out += _step(step, t, sources)
     out += [f"## {t['coverage']}", ""]
     for item in plan.checklist_coverage:
         status = t["coverage_status"][item.status]
@@ -124,16 +149,14 @@ def render(plan: Plan, process_name: str) -> str:
             f"- {_code(item.change_id)} {_code(item.item_id)}: {status}"
             + (f" ({_line(detail)})" if detail else "")
         )
-    for key, values in (
-        ("assumptions", plan.assumptions),
-        ("questions", plan.open_questions),
-        ("risks", plan.risks),
-    ):
+    # Open questions and high findings are in the notes above; they are not repeated here.
+    for key, values in (("assumptions", plan.assumptions), ("risks", plan.risks)):
         if values:
             out += ["", f"## {t[key]}", "", *[f"- {v}" for v in values]]
-    if plan.review.findings:
+    others = [f for f in plan.review.findings if not in_notes(plan, f.message, f.severity)]
+    if others:
         out += ["", f"## {t['review']}", ""]
-        for finding in plan.review.findings:
+        for finding in others:
             involved = f" ({', '.join(finding.step_ids)})" if finding.step_ids else ""
             out.append(f"- **{finding.severity}**{involved}: {finding.message}")
     if plan.validation.dropped:
@@ -152,7 +175,21 @@ def render(plan: Plan, process_name: str) -> str:
     return "\n".join(out)
 
 
-def _step(step: Step, t: dict[str, Any]) -> list[str]:
+def notes_section(plan: Plan) -> list[str]:
+    """The notes for the implementer, always present so a reader knows there are none."""
+    n = labels(plan.language)
+    notes = notes_of(plan)
+    out = [f"## {n['heading']}", "", n["intro"], ""]
+    out += note_lines(notes, n) if notes else [n["none"]]
+    return [*out, ""]
+
+
+def note_lines(notes: Sequence[ImplementerNote], n: dict[str, Any], who: str = "") -> list[str]:
+    prefix = f"{_line(who)}: " if who else ""
+    return [f"- **{n['kind'][note.kind]}**: {prefix}{_line(note.text)}" for note in notes]
+
+
+def _step(step: Step, t: dict[str, Any], sources: dict[str, str]) -> list[str]:
     target = _code(step.target.path) + (
         f" · {_code(step.target.symbol)}" if step.target.symbol else ""
     )
@@ -162,6 +199,9 @@ def _step(step: Step, t: dict[str, Any]) -> list[str]:
         f"**{step.action}** {target} · {t['trust'][step.trust]} · {step.confidence:.0%}",
         "",
     ]
+    cited = [sources[c] for c in step.change_ids if c in sources]
+    if cited:
+        out += [f"{t['source']}: {'; '.join(cited)}", ""]
     if step.depends_on:
         out += [f"{t['depends']}: {', '.join(step.depends_on)}", ""]
     out += [step.description, "", f"**{t['why']}:** {step.rationale}", ""]
