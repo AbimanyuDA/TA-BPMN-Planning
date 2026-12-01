@@ -208,6 +208,7 @@ def _with_turn(plan: Plan, outcome: TurnOutcome, classifier: str) -> Plan:
                 prompt_version=f"{run.prompt_version} {REVISER_PROMPT}",
                 input_tokens=run.input_tokens + usage.input_tokens,
                 output_tokens=run.output_tokens + usage.output_tokens,
+                thinking_tokens=run.thinking_tokens + usage.thinking_tokens,
                 calls=run.calls + usage.calls,
                 latency_ms=run.latency_ms + sum(t.duration_ms for t in outcome.trace),
                 trace=(*outcome.trace, *run.trace),

@@ -1,6 +1,17 @@
 import { API_BASE_URL } from "@/lib/config";
 import { request } from "./client";
-import type { Job, Plan, PlanComparison, PlanListItem, PlanMessage, PlanRequest, PlanThread } from "./types";
+import type {
+  Job,
+  Plan,
+  PlanComparison,
+  PlanHistoryItem,
+  PlanListItem,
+  PlanMessage,
+  PlanRequest,
+  PlanThread,
+  ProjectPlan,
+  ProjectPlanListItem,
+} from "./types";
 
 const enc = encodeURIComponent;
 
@@ -33,4 +44,20 @@ export function getPlanThread(planId: string): Promise<PlanThread> {
 
 export function comparePlans(planId: string, otherId: string): Promise<PlanComparison> {
   return request<PlanComparison>(`/plans/${enc(planId)}/compare/${enc(otherId)}`);
+}
+
+export function createProjectPlan(projectId: string): Promise<Job> {
+  return request<Job>(`/projects/${enc(projectId)}/project-plans`, { method: "POST" });
+}
+
+export function listProjectPlans(projectId: string): Promise<{ items: ProjectPlanListItem[]; job: Job | null }> {
+  return request(`/projects/${enc(projectId)}/project-plans`);
+}
+
+export function getProjectPlan(planId: string): Promise<ProjectPlan> {
+  return request<ProjectPlan>(`/project-plans/${enc(planId)}`);
+}
+
+export function getPlanHistory(projectId: string): Promise<{ items: PlanHistoryItem[] }> {
+  return request(`/projects/${enc(projectId)}/plans`);
 }

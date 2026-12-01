@@ -2,13 +2,13 @@ import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Tag, type TagTone } from "@/components/ui/Tag";
-import type { PlanAction, PlanStep } from "@/lib/api/types";
+import type { PlanAction, PlanChange, PlanStep } from "@/lib/api/types";
 import { t } from "@/messages/en";
 
 const ACTION_TONE: Record<PlanAction, TagTone> = { CREATE: "success", MODIFY: "info", DELETE: "error" };
 
 /** One implementation step: where, what, why, the code, how to tell it is done, and the proof. */
-export function StepCard({ step }: { step: PlanStep }) {
+export function StepCard({ step, sources = [] }: { step: PlanStep; sources?: PlanChange[] }) {
   return (
     <article id={`step-${step.id}`} aria-labelledby={`step-${step.id}-title`} className="scroll-mt-24 rounded-card border border-line bg-white">
       <header className="flex flex-wrap items-start gap-x-3 gap-y-2 border-b border-line px-5 py-4">
@@ -25,6 +25,19 @@ export function StepCard({ step }: { step: PlanStep }) {
             {step.target.path}
             {step.target.symbol && <span className="text-ink-2"> · {step.target.symbol}</span>}
           </dd>
+          {sources.length > 0 && (
+            <>
+              <dt className="text-ink-3">{t.services.from}</dt>
+              <dd className="flex flex-col gap-1">
+                {sources.map((change) => (
+                  <span key={change.id} className="text-ink">
+                    <span className="mr-1.5 font-semibold text-ink-2">{t.changeTypes[change.type] ?? change.type}</span>
+                    {change.summary}
+                  </span>
+                ))}
+              </dd>
+            </>
+          )}
           {step.depends_on.length > 0 && (
             <>
               <dt className="text-ink-3">{t.plans.step.dependsOn}</dt>
@@ -86,7 +99,7 @@ export function StepCard({ step }: { step: PlanStep }) {
   );
 }
 
-function Sketch({ language, content }: { language: string; content: string }) {
+export function Sketch({ language, content }: { language: string; content: string }) {
   const [copied, setCopied] = useState(false);
 
   async function copy() {

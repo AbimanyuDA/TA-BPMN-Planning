@@ -1,6 +1,8 @@
 """What the planner needs to know about each change, worked out without a model.
 
-- `blockers`: decisions only a person can make, which must be made before planning starts.
+- `open_decisions`: what only a person can settle (is this the same task? how does this gateway
+  behave?). They do not stop the plan: it is made with the planner's reading, and each one becomes
+  a notice telling the implementer what to confirm.
 - `affected_tasks`: the baseline tasks a change touches, and their direct neighbours. A new task
   has no code yet, so its neighbours' code shows where and how to add it.
 - `relevant_links`: the trace links of those tasks, confirmed ones first; rejected and stale links
@@ -16,15 +18,9 @@ from app.diff.changes import Change
 from app.diff.differ import DiffResult
 from app.diff.matcher import Matching
 from app.mapping.models import LinkView
+from app.plans.models import Notice
 
 TaskRole = Literal["changed", "new", "neighbour"]
-
-
-@dataclass(frozen=True)
-class Blocker:
-    kind: Literal["ambiguous_pair", "gateway_note"]
-    id: str
-    message: str
 
 
 @dataclass(frozen=True)
@@ -33,6 +29,7 @@ class TaskRef:
     name: str
     role: TaskRole
     in_baseline: bool
+    notes: tuple[str, ...] = ()  # the task's notes in the new version, else in the baseline
 
 
 def top_level(changes: Iterable[Change]) -> list[Change]:
@@ -40,13 +37,36 @@ def top_level(changes: Iterable[Change]) -> list[Change]:
     return [c for c in changes if c.covered_by is None]
 
 
-def blockers(diff: DiffResult, gateway_notes: Mapping[str, str]) -> list[Blocker]:
+_DECISION_TEXT = {
+    "id": {
+        "match": 'Belum pasti apakah "{new}" adalah task yang sama dengan "{old}". Rencana ini '
+        'memperlakukannya sebagai dua task berbeda: "{old}" dihapus dan "{new}" ditambahkan. '
+        'Bila sebenarnya sama (hanya berganti nama atau pindah tempat), cukup ubah kode "{old}". '
+        "Konfirmasi ke user.",
+        "gateway": "Gateway {gateway} tidak punya satu bacaan yang jelas ({why}). Rencana ini "
+        "memakai bacaan planner; konfirmasi ke user bagaimana gateway ini seharusnya berperilaku.",
+    },
+    "en": {
+        "match": 'It is not certain that "{new}" is the same task as "{old}". This plan treats '
+        'them as two tasks: "{old}" is removed and "{new}" added. If they are the same (renamed '
+        'or moved), changing the code of "{old}" is enough. Check with the user.',
+        "gateway": "Gateway {gateway} does not have one clear reading ({why}). This plan uses the "
+        "planner's reading; check with the user how the gateway should behave.",
+    },
+}
+
+
+def open_decisions(
+    diff: DiffResult, gateway_notes: Mapping[str, str], language: str
+) -> list[Notice]:
+    """Undecided pairs and unanswered gateways, as notices for the implementer. An undecided
+    pair stays unmatched in the diff, so the plan removes the old task and adds the new one."""
+    text = _DECISION_TEXT.get(language, _DECISION_TEXT["en"])
     found = [
-        Blocker(
-            "ambiguous_pair",
-            f"{pair.old_key}->{pair.new_key}",
-            f'Is "{pair.new_name}" the same step as "{pair.old_name}"? Decide in the changes '
-            "panel.",
+        Notice(
+            kind="unclear_match",
+            element=pair.new_key,
+            message=text["match"].format(new=pair.new_name, old=pair.old_name),
         )
         for pair in diff.matching.ambiguous
     ]
@@ -54,12 +74,14 @@ def blockers(diff: DiffResult, gateway_notes: Mapping[str, str]) -> list[Blocker
     for rule in diff.relations:
         answered = gateway_notes.get(rule.element_id, "").strip()
         if rule.needs_human_review and rule.element_id in touched and not answered:
+            why = rule.rationale.split(".")[0].strip()
             found.append(
-                Blocker(
-                    "gateway_note",
-                    rule.element_id,
-                    f"Gateway {rule.element_id} does not have one clear reading "
-                    f"({rule.rationale.split('.')[0].lower()}). Describe how it should behave.",
+                Notice(
+                    kind="unclear_gateway",
+                    element=rule.element_id,
+                    message=text["gateway"].format(
+                        gateway=rule.element_id, why=why[:1].lower() + why[1:]
+                    ),
                 )
             )
     return found
@@ -78,7 +100,9 @@ def affected_tasks(
             return
         current = refs.get(key)
         if current is None or _RANK[role] < _RANK[current.role]:
-            refs[key] = TaskRef(key, activity.name or key, role, in_baseline)
+            latest = matching.new_for(key) if in_baseline else key
+            notes = new.activity(latest).notes if latest and new.has(latest) else activity.notes
+            refs[key] = TaskRef(key, activity.name or key, role, in_baseline, notes)
 
     def classify(keys: Iterable[str]) -> tuple[set[str], set[str]]:
         in_old, only_new = set(), set()

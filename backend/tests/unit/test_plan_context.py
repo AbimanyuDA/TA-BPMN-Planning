@@ -5,7 +5,7 @@ from app.bpmn.parser import parse_bpmn
 from app.diff.differ import diff_processes
 from app.diff.matcher import MatchSettings
 from app.mapping.models import LinkView, Target
-from app.plans.context import affected_tasks, blockers, relevant_links, top_level
+from app.plans.context import affected_tasks, open_decisions, relevant_links, top_level
 from tests.bpmn_builder import bpmn
 from tests.unit.test_matcher import FakeEmbedder
 
@@ -91,7 +91,7 @@ def test_links_are_ordered_by_trust_and_stale_or_rejected_ones_dropped() -> None
     assert [x.target.ref for x in links] == ["confirmed_table", "suggested_table"]
 
 
-def test_gateways_without_a_clear_reading_need_a_note_when_a_change_touches_them() -> None:
+def test_gateways_without_a_clear_reading_are_noted_when_a_change_touches_them() -> None:
     nodes = [
         *BASE[:3],
         ("g", "inclusiveGateway", "Checks"),
@@ -106,14 +106,18 @@ def test_gateways_without_a_clear_reading_need_a_note_when_a_change_touches_them
     result, _, _ = diff(nodes, flows)
     flagged = [r.element_id for r in result.relations if r.needs_human_review]
 
-    open_items = blockers(result, {})
-    answered = blockers(result, dict.fromkeys(flagged, "Only budgets above 10M need the check."))
+    open_items = open_decisions(result, {}, "en")
+    answered = open_decisions(
+        result, dict.fromkeys(flagged, "Only budgets above 10M need the check."), "en"
+    )
 
-    assert flagged and {b.id for b in open_items if b.kind == "gateway_note"} == set(flagged)
-    assert not [b for b in answered if b.kind == "gateway_note"]
+    gateways = [n for n in open_items if n.kind == "unclear_gateway"]
+    assert flagged and {n.element for n in gateways} == set(flagged)
+    assert all("check with the user" in n.message for n in gateways)
+    assert not [n for n in answered if n.kind == "unclear_gateway"]
 
 
-def test_undecided_similar_names_block_planning() -> None:
+def test_undecided_similar_names_are_noted_with_the_reading_the_plan_takes() -> None:
     embedder = FakeEmbedder({"Submit request": [1.0, 0.0], "Send request": [0.75, 0.66]})
     old = parse_bpmn(bpmn(BASE, BASE_FLOWS)).processes[0]
     renamed = [BASE[0], BASE[1], ("B2", "userTask", "Send request"), *BASE[3:]]
@@ -121,4 +125,7 @@ def test_undecided_similar_names_block_planning() -> None:
 
     result = diff_processes(old, new, embedder, SETTINGS)
 
-    assert [b.kind for b in blockers(result, {})] == ["ambiguous_pair"]
+    notes = open_decisions(result, {}, "id")
+    assert [(n.kind, n.element) for n in notes] == [("unclear_match", "B2")]
+    assert '"Submit request" dihapus dan "Send request" ditambahkan' in notes[0].message
+    assert "Konfirmasi ke user" in notes[0].message

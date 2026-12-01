@@ -1,4 +1,6 @@
+import io
 import time
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -124,6 +126,12 @@ def test_a_plan_is_made_validated_stored_and_rendered(api: TestClient, tmp_path:
     assert markdown.status_code == 200
     assert markdown.text.startswith("# Rencana perubahan: ")
     assert "Langkah untuk menambah pemeriksaan anggaran." in markdown.text
+    assert "## Langkah per service" in markdown.text and "### Database" in markdown.text
+
+    archive = api.get(f"/api/v1/plans/{plan['id']}/export.zip")
+    assert archive.status_code == 200 and archive.headers["content-type"] == "application/zip"
+    names = zipfile.ZipFile(io.BytesIO(archive.content)).namelist()
+    assert names[0] == "README.md" and "database.md" in names
 
 
 def test_planning_needs_a_draft_with_changes(api: TestClient, tmp_path: Path) -> None:
@@ -163,7 +171,7 @@ async def test_deleting_a_process_deletes_its_plans(
     assert result.records[0]["n"] == 0
 
 
-def test_an_undecided_pair_blocks_planning_until_it_is_decided(
+def test_an_undecided_pair_is_planned_and_noted_for_the_implementer(
     api: TestClient, tmp_path: Path
 ) -> None:
     process_id = set_up(api, tmp_path, draft=False)
@@ -175,18 +183,23 @@ def test_an_undecided_pair_blocks_planning_until_it_is_decided(
     )
     api.put(f"/api/v1/processes/{process_id}/draft", json={"xml": redrawn}).raise_for_status()
 
-    blocked = api.post(f"/api/v1/processes/{process_id}/plans", json={})
+    undecided = api.post(f"/api/v1/processes/{process_id}/plans", json={})
+    assert undecided.status_code == 202, undecided.text
+    first = wait(api, undecided.json()["id"])
+    plan = api.get(f"/api/v1/plans/{first['result']['plan_id']}").json()
+    notes = [n for n in plan["notices"] if n["kind"] == "unclear_match"]
+    assert [n["element"] for n in notes] == ["Activity_1x2y3z"]
+    markdown = api.get(f"/api/v1/plans/{plan['id']}/markdown").text
+    assert "Send the request for approval" in markdown.split("## ", 4)[3]  # in the notes section
+
     decided = api.post(
         f"/api/v1/processes/{process_id}/plans",
         json={"confirmed": {"PUR-PR-002": "Activity_1x2y3z"}},
     )
-
-    assert blocked.status_code == 409
-    error = blocked.json()["error"]
-    assert error["code"] == "PLAN_BLOCKED"
-    assert error["details"]["blockers"][0]["kind"] == "ambiguous_pair"
     assert decided.status_code == 202, decided.text
-    wait(api, decided.json()["id"])
+    second = wait(api, decided.json()["id"])
+    again = api.get(f"/api/v1/plans/{second['result']['plan_id']}").json()
+    assert not [n for n in again["notices"] if n["kind"] == "unclear_match"]
 
 
 def test_gateway_notes_are_validated(api: TestClient, tmp_path: Path) -> None:
@@ -198,3 +211,30 @@ def test_gateway_notes_are_validated(api: TestClient, tmp_path: Path) -> None:
     )
 
     assert response.status_code == 422
+
+
+def test_planning_the_same_thing_twice_spends_no_tokens_the_second_time(
+    api: TestClient, tmp_path: Path
+) -> None:
+    process_id = set_up(api, tmp_path)
+    first = wait(api, api.post(f"/api/v1/processes/{process_id}/plans", json={}).json()["id"])
+    assert first["status"] == "done", first
+
+    again = api.post(f"/api/v1/processes/{process_id}/plans", json={})
+
+    assert again.status_code == 409
+    error = again.json()["error"]
+    assert error["code"] == "PLAN_UNCHANGED"
+    assert error["details"] == {"plan_id": first["result"]["plan_id"], "version": 1}
+
+    # Something the plan depends on changed: a new decision about the mapping.
+    api.post(
+        f"/api/v1/processes/{process_id}/mapping/not-applicable",
+        json={"activity_id": "PUR-PR-002", "layer": "style", "reason": "No screen change."},
+    ).raise_for_status()
+    changed = api.post(f"/api/v1/processes/{process_id}/plans", json={})
+    assert changed.status_code == 202, changed.text
+    assert wait(api, changed.json()["id"])["status"] == "done"
+
+    forced = api.post(f"/api/v1/processes/{process_id}/plans", json={"force": True})
+    assert forced.status_code == 202, forced.text

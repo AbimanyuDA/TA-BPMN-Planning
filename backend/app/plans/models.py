@@ -7,7 +7,9 @@ every step names an exact target and every claim cites an excerpt of the indexed
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+
+from app.diff.changes import Change
 
 PlanLayer = Literal["ui", "style", "api", "usecase", "db", "state", "test"]
 Action = Literal["CREATE", "MODIFY", "DELETE"]
@@ -68,6 +70,27 @@ class ChangeRef(Frozen):
     type: str
     summary: str
     needs_human: bool
+    # Only what the plan page needs to draw a decision or a note; empty for old plans.
+    details: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @classmethod
+    def of(cls, change: "Change") -> "ChangeRef":
+        keep = {
+            "ADD_DECISION": ("gateway", "name", "type", "after", "after_name", "branches", "notes"),
+            "REMOVE_DECISION": ("gateway", "name", "type", "after", "after_name", "branches"),
+            "ADD_BRANCH": ("decision", "to"),
+            "REMOVE_BRANCH": ("decision", "to_old"),
+            "NOTE_CHANGED": ("element", "on", "from", "to"),
+        }.get(change.type, ("notes",))
+        if change.type.startswith("STACK_"):
+            keep = ("stack", "outer", "inner", "from", "to", "parent")
+        return cls(
+            id=change.id,
+            type=change.type,
+            summary=change.summary,
+            needs_human=change.needs_human,
+            details={k: change.details[k] for k in keep if k in change.details},
+        )
 
 
 class ChecklistCoverage(Frozen):
@@ -111,6 +134,7 @@ class TraceEntry(Frozen):
     duration_ms: int
     input_tokens: int = 0
     output_tokens: int = 0
+    thinking_tokens: int = 0  # part of output_tokens
     calls: int = 0
 
 
@@ -122,6 +146,9 @@ class RunInfo(Frozen):
     calls: int
     latency_ms: int
     trace: tuple[TraceEntry, ...] = ()
+    thinking_tokens: int = 0  # part of output_tokens
+    # What the plan was made from; the same fingerprint again means nothing changed since.
+    fingerprint: str = ""
 
 
 class RevisionInfo(Frozen):
@@ -143,6 +170,31 @@ class PlanRequest(BaseModel):
     rejected: list[tuple[str, str]] = Field(default_factory=list)
     # Non-free-choice gateways: how the process should behave there, in the user's words.
     gateway_notes: dict[GatewayId, Note] = Field(default_factory=dict, max_length=50)
+    # Make it again although nothing changed since the last plan (a new model answer costs tokens).
+    force: bool = False
+
+
+NoticeKind = Literal[
+    "unclear_match",
+    "unclear_gateway",
+    "conflict",
+    "early_design",
+    "detailed_elsewhere",
+    "no_longer_called",
+    "not_called",
+    "outside_app",
+]
+
+
+class Notice(Frozen):
+    """Something the plan states without a model: what a person has not settled (an uncertain
+    match, an unclear gateway), where a change is planned instead, or that a part of the BPMN is
+    only a design so far. Written into the notes for the implementer."""
+
+    kind: NoticeKind
+    message: str
+    element: str | None = None  # the BPMN element it is about
+    process_id: str | None = None  # the other registered process involved
 
 
 class Plan(Frozen):
@@ -159,6 +211,7 @@ class Plan(Frozen):
     changes: tuple[ChangeRef, ...]
     assumptions: tuple[str, ...] = ()
     open_questions: tuple[str, ...] = ()
+    notices: tuple[Notice, ...] = ()
     risks: tuple[str, ...] = ()
     user_constraints: tuple[str, ...] = ()  # gateway notes and constraints, for reading
     steps: tuple[Step, ...]
@@ -219,3 +272,52 @@ class PlanMessage(Frozen):
     created_plan_id: str | None = None
     created_version: int | None = None
     delta: VersionDelta | None = None  # steps the new version added, removed and changed
+
+
+# --- the whole project --------------------------------------------------------------------------
+
+ProjectPlanOutcome = Literal["planned", "reused", "no_draft", "no_changes", "blocked", "failed"]
+
+
+class ProjectPlanItem(Frozen):
+    """What planning the project did for one process."""
+
+    process_id: str
+    process_name: str
+    bpmn_process_id: str
+    level: int | None
+    outcome: ProjectPlanOutcome
+    plan_id: str | None = None
+    version: int | None = None
+    steps: int = 0
+    message: str | None = None  # why it was not planned
+
+
+class ProjectPlan(Frozen):
+    """One run over every process of a project, L0 first. Each changed process gets its own plan
+    the usual way; this records which plan answers which process and what crosses levels. Nothing
+    here is written by a model."""
+
+    id: str
+    project_id: str
+    version: int
+    created_at: datetime
+    items: tuple[ProjectPlanItem, ...]
+    notices: tuple[Notice, ...] = ()
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class ProjectPlanListItem(Frozen):
+    id: str
+    version: int
+    created_at: datetime
+    planned: int
+    reused: int
+    skipped: int
+
+
+class PlanHistoryItem(PlanListItem):
+    process_id: str
+    process_name: str
+    level: int | None = None

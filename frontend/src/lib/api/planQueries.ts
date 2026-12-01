@@ -1,6 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isRunning } from "@/lib/jobs/jobState";
-import { comparePlans, createPlan, getPlan, getPlanThread, listPlans, postPlanMessage } from "./plans";
+import {
+  comparePlans,
+  createPlan,
+  createProjectPlan,
+  getPlan,
+  getPlanHistory,
+  getPlanThread,
+  getProjectPlan,
+  listPlans,
+  listProjectPlans,
+  postPlanMessage,
+} from "./plans";
 import type { PlanRequest, PlanThread } from "./types";
 
 export const planKeys = {
@@ -9,6 +20,9 @@ export const planKeys = {
   // One thread per process; keyed by process so every version's page shares it.
   thread: (processId: string) => ["processes", processId, "plan-thread"] as const,
   compare: (planId: string, otherId: string) => ["plans", planId, "compare", otherId] as const,
+  projectPlans: (projectId: string) => ["projects", projectId, "project-plans"] as const,
+  projectPlan: (planId: string) => ["project-plans", planId] as const,
+  history: (projectId: string) => ["projects", projectId, "plan-history"] as const,
 };
 
 export function usePlans(processId: string) {
@@ -66,5 +80,39 @@ export function useComparison(planId: string, otherId: string | null) {
     queryFn: () => comparePlans(planId, otherId ?? ""),
     enabled: Boolean(otherId),
     staleTime: Infinity,
+  });
+}
+
+export function useProjectPlans(projectId: string) {
+  return useQuery({
+    queryKey: planKeys.projectPlans(projectId),
+    queryFn: () => listProjectPlans(projectId),
+    refetchInterval: (query) => (isRunning(query.state.data?.job) ? 4000 : false),
+  });
+}
+
+export function useProjectPlan(planId: string) {
+  // Stored once, never changed.
+  return useQuery({
+    queryKey: planKeys.projectPlan(planId),
+    queryFn: () => getProjectPlan(planId),
+    staleTime: Infinity,
+  });
+}
+
+export function usePlanHistory(projectId: string) {
+  return useQuery({ queryKey: planKeys.history(projectId), queryFn: () => getPlanHistory(projectId) });
+}
+
+export function useCreateProjectPlan(projectId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => createProjectPlan(projectId),
+    onSuccess: (job) => {
+      client.setQueryData(planKeys.projectPlans(projectId), (old: { items: unknown[] } | undefined) =>
+        old ? { ...old, job } : old,
+      );
+      return client.invalidateQueries({ queryKey: planKeys.projectPlans(projectId) });
+    },
   });
 }

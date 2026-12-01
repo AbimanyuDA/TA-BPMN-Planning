@@ -1,8 +1,10 @@
 """Generating a change plan for a process's saved draft, as a background job."""
 
+import hashlib
+import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
@@ -16,6 +18,7 @@ from app.agents.planner.graph import (
     Variant,
 )
 from app.agents.planner.prompts import PROMPT_VERSION
+from app.bpmn.parser import parse_bpmn
 from app.core.errors import Conflict, NotFound
 from app.diff.changes import Change
 from app.diff.differ import DiffResult
@@ -23,11 +26,13 @@ from app.embedding.base import Embedder
 from app.graphstore.code import ChunkHit, Neo4jCodeRepository
 from app.jobs.runner import Job, JobContext, JobRunner
 from app.mapping.models import LinkView, MappingView
-from app.plans.context import affected_tasks, blockers, relevant_links, top_level
+from app.plans.actors import with_known_actors
+from app.plans.context import affected_tasks, open_decisions, relevant_links, top_level
 from app.plans.evidence import EvidenceBook, Inventory, gather, reread
 from app.plans.models import (
     ChangeRef,
     Finding,
+    Notice,
     Plan,
     PlanLayer,
     PlanListItem,
@@ -38,6 +43,7 @@ from app.plans.models import (
     Step,
     Validation,
 )
+from app.plans.notices import Registered, call_notices
 from app.processes.models import DiffRequest, Process
 from app.processes.service import ProcessService
 from app.search.hybrid import hybrid_search
@@ -69,6 +75,11 @@ class PreparedRun:
     request: PlanRequest
     snapshot_id: str
     models: Models
+    fingerprint: str = ""  # everything the plan depends on, hashed (see _fingerprint)
+    # What other processes planned earlier in the same project run; part of the fingerprint.
+    elsewhere: tuple[str, ...] = ()
+    # Undecided pairs and unanswered gateways: planned anyway, then noted for the implementer.
+    open_decisions: tuple[Notice, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,8 +149,9 @@ class PlanService:
         self._clock = clock
 
     async def prepare(self, process_id: str, request: PlanRequest) -> "PreparedRun":
-        """The checks before a run: a saved draft that differs from the baseline, no open
-        decisions, a code index and a model. Raises with a clear code when one is missing."""
+        """The checks before a run: a saved draft that differs from the baseline, a code index
+        and a model. Raises with a clear code when one is missing. Open decisions do not stop
+        the run; they become notes for the implementer."""
         process = await self._processes.get(process_id)
         if process.draft is None:
             raise Conflict(
@@ -151,32 +163,39 @@ class PlanService:
             process_id,
             DiffRequest(to_xml=draft_xml, confirmed=request.confirmed, rejected=request.rejected),
         )
-        open_items = blockers(diff, request.gateway_notes)
-        if open_items:
-            raise Conflict(
-                "Some decisions only a person can make are still open.",
-                code="PLAN_BLOCKED",
-                details={"blockers": [vars(b) for b in open_items]},
-            )
-        changes = tuple(top_level(diff.changes))
+        undecided = tuple(open_decisions(diff, request.gateway_notes, self._settings.language))
+        known = await self._processes.known_lanes(process.project_id)
+        changes = with_known_actors(top_level(diff.changes), known)
         if not changes:
             raise Conflict("The draft does not differ from the baseline.", code="NO_CHANGES")
         snapshot = await self._code.current(process.project_id)
         if snapshot is None:
             raise Conflict("Index the project's code before making a plan.", code="INDEX_MISSING")
         models = self._models()  # raises LLM_NOT_CONFIGURED before any work starts
-        return PreparedRun(process, changes, diff, request, snapshot.id, models)
+        mapping = await self._mapping.view(process.id)
+        fingerprint = _fingerprint(
+            process, request, snapshot.id, mapping, models, self._settings, changes
+        )
+        return PreparedRun(
+            process,
+            changes,
+            diff,
+            request,
+            snapshot.id,
+            models,
+            fingerprint,
+            open_decisions=undecided,
+        )
 
     async def start(self, process_id: str, request: PlanRequest) -> Job:
         run = await self.prepare(process_id, request)
+        if not request.force:
+            await self._refuse_unchanged(run)
 
         async def work(ctx: JobContext) -> dict[str, Any]:
             plan = await self.execute(run, ctx.update, ctx.check_cancelled)
             ctx.update("saving", 0.97, "Saving the plan")
-            plan = plan.model_copy(
-                update={"version": await self._plans.next_version(run.process.id)}
-            )
-            await self._plans.add(plan)
+            plan = await self.save(plan)
             return {
                 "plan_id": plan.id,
                 "version": plan.version,
@@ -186,6 +205,43 @@ class PlanService:
             }
 
         return self._jobs.start(plan_job_kind(process_id), run.process.project_id, work)
+
+    @staticmethod
+    def with_elsewhere(run: PreparedRun, lines: tuple[str, ...]) -> PreparedRun:
+        """The run, told what other processes planned before it in the same project run."""
+        if not lines:
+            return run
+        digest = hashlib.sha256(json.dumps([run.fingerprint, *lines]).encode()).hexdigest()
+        return replace(run, elsewhere=lines, fingerprint=digest)
+
+    async def save(self, plan: Plan) -> Plan:
+        """Stores a plan as the process's next version."""
+        plan = plan.model_copy(update={"version": await self._plans.next_version(plan.process_id)})
+        await self._plans.add(plan)
+        return plan
+
+    async def unchanged(self, run: PreparedRun) -> Plan | None:
+        """The newest original plan, when it was made from exactly this input: the same BPMN,
+        code, mapping, decisions, prompts and models give the same plan, and asking the models
+        again only spends tokens. Revisions are left out: they answer a request."""
+        latest = await self.latest_original(run.process.id)
+        return latest if latest is not None and latest.run.fingerprint == run.fingerprint else None
+
+    async def latest_original(self, process_id: str) -> Plan | None:
+        for item in await self._plans.list_for_process(process_id):
+            if item.parent_version is None:
+                return await self._plans.get(item.id)
+        return None
+
+    async def _refuse_unchanged(self, run: PreparedRun) -> None:
+        plan = await self.unchanged(run)
+        if plan is not None:
+            raise Conflict(
+                f"Nothing changed since plan version {plan.version}: the same draft, code, "
+                "mapping and decisions. Open that plan, or make it again on purpose.",
+                code="PLAN_UNCHANGED",
+                details={"plan_id": plan.id, "version": plan.version},
+            )
 
     def latest_job(self, process: Process) -> Job | None:
         return self._jobs.latest(process.project_id, plan_job_kind(process.id))
@@ -258,9 +314,31 @@ class PlanService:
             token_budget=self._settings.token_budget,
             variant=variant,
             revision=planner_revision,
+            process_notes=new.notes,
+            elsewhere=run.elsewhere,
         )
         result = await PlannerAgent(inputs, run.models, progress, check_cancelled).run()
-        return self._plan(run, result, started, revision)
+        plan = self._plan(run, result, started, revision)
+        return plan.model_copy(update={"notices": tuple(await self._notices(run))})
+
+    async def _notices(self, run: "PreparedRun") -> list[Notice]:
+        """What was left undecided, then where the code of a changed call activity is planned,
+        or that it is only a design."""
+        return [*run.open_decisions, *await self._call_notices(run)]
+
+    async def _call_notices(self, run: "PreparedRun") -> list[Notice]:
+        process = run.process
+        old = parse_bpmn((await self._processes.xml(process.id, "baseline")).encode())
+        new = parse_bpmn((await self._processes.xml(process.id, "draft")).encode())
+        registered = {
+            p.bpmn_process_id: Registered(p.id, p.name, p.level)
+            for p in await self._processes.list_for_project(process.project_id)
+            if p.id != process.id
+        }
+        before, after = old.process(process.bpmn_process_id), new.process(process.bpmn_process_id)
+        if before is None or after is None:
+            return []
+        return call_notices(before, after, registered, self._settings.language)
 
     def _plan(
         self,
@@ -283,11 +361,10 @@ class PlanService:
             bpmn_from_hash=process.baseline.xml_hash,
             bpmn_to_hash=process.draft.xml_hash if process.draft else "",
             language=self._settings.language,
-            summary=review.summary if review else _fallback_summary(changes, assembly.steps),
-            changes=tuple(
-                ChangeRef(id=c.id, type=c.type, summary=c.summary, needs_human=c.needs_human)
-                for c in changes
-            ),
+            summary=review.summary
+            if review
+            else _fallback_summary(changes, assembly.steps, self._settings.language),
+            changes=tuple(ChangeRef.of(c) for c in changes),
             # A revision does not ask the analyst again, so its assumptions and questions stand.
             assumptions=revision.base.assumptions
             if revision
@@ -325,6 +402,8 @@ class PlanService:
                 prompt_version=PROMPT_VERSION,
                 input_tokens=result.usage.input_tokens,
                 output_tokens=result.usage.output_tokens,
+                thinking_tokens=result.usage.thinking_tokens,
+                fingerprint=run.fingerprint if revision is None else "",
                 calls=result.usage.calls,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 trace=tuple(result.trace),
@@ -340,6 +419,41 @@ class PlanService:
         )
 
 
+def _fingerprint(
+    process: Process,
+    request: PlanRequest,
+    snapshot_id: str,
+    mapping: MappingView,
+    models: Models,
+    settings: PlanSettings,
+    changes: tuple[Change, ...] = (),
+) -> str:
+    """Everything a plan is made from, so a second request with all of it unchanged is noticed.
+    The checklists count too: they depend on the rest of the project (known actors)."""
+    decided = sorted(
+        (
+            a.id,
+            str(layer.layer),
+            layer.state,
+            sorted((link.id, link.status) for link in layer.links),
+        )
+        for a in mapping.activities
+        for layer in a.layers
+    )
+    source = {
+        "baseline": process.baseline.xml_hash,
+        "draft": process.draft.xml_hash if process.draft else "",
+        "snapshot": snapshot_id,
+        "request": request.model_dump(exclude={"force"}),
+        "mapping": decided,
+        "prompt": PROMPT_VERSION,
+        "models": [models.analyst.model_id, models.planner.model_id, models.reviewer.model_id],
+        "settings": [settings.language, settings.token_budget],
+        "checklists": sorted((c.id, sorted(i.id for i in c.checklist)) for c in changes),
+    }
+    return hashlib.sha256(json.dumps(source, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _all_links(view: MappingView) -> list[LinkView]:
     return [link for a in view.activities for layer in a.layers for link in layer.links]
 
@@ -348,5 +462,23 @@ def _unique(values: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(v.strip() for v in values if v and v.strip()))
 
 
-def _fallback_summary(changes: tuple[Change, ...], steps: list[Step]) -> str:
-    return f"{len(steps)} steps for {len(changes)} BPMN changes. The review did not run."
+_FALLBACK = {
+    "id": {
+        "nothing": "{changes} perubahan BPMN, tanpa langkah kode: perubahan ini hanya menyusun "
+        "subproses atau penanda, dan kodenya direncanakan di proses masing-masing.",
+        "unreviewed": "{steps} langkah untuk {changes} perubahan BPMN. Review tidak berjalan.",
+    },
+    "en": {
+        "nothing": "{changes} BPMN changes and no code steps: they only arrange subprocesses or "
+        "markers, and their code is planned in each process.",
+        "unreviewed": "{steps} steps for {changes} BPMN changes. The review did not run.",
+    },
+}
+
+
+def _fallback_summary(changes: tuple[Change, ...], steps: list[Step], language: str) -> str:
+    text = _FALLBACK.get(language, _FALLBACK["en"])
+    nothing = not steps and all(not c.checklist for c in changes)
+    return text["nothing" if nothing else "unreviewed"].format(
+        steps=len(steps), changes=len(changes)
+    )

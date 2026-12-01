@@ -53,10 +53,12 @@ test("generate a plan for a saved draft and read it", async ({ page }) => {
     await expect(page.getByText("Complete", { exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Checklist coverage" })).toBeVisible();
 
-    await page.getByRole("tab", { name: "Steps" }).click();
+    await expect(page.getByRole("heading", { name: "What changes where" })).toBeVisible();
+    await page.getByRole("tab", { name: "Steps by service" }).click();
     await expect(page).toHaveURL(/tab=steps/);
-    const api_layer = page.getByRole("region", { name: "API" });
-    await expect(api_layer.getByText("backend/internal/purchasing/adapter/http/handler.go").first()).toBeVisible();
+    // Steps are grouped by the part of the system they change; the handler is backend code.
+    const backend = page.getByRole("region", { name: "Backend" });
+    await expect(backend.getByText("backend/internal/purchasing/adapter/http/handler.go").first()).toBeVisible();
     await expect(page.getByText("From a confirmed link").first()).toBeVisible();
     await page.getByRole("tab", { name: "Agent trace" }).click();
     await expect(page.getByRole("cell", { name: "review" })).toBeVisible();

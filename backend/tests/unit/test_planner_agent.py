@@ -82,10 +82,12 @@ class Script:
         self.fail_group = fail_group
         self.planned: list[str] = []
         self.reviews = 0
+        self.analysed = 0
 
     def __call__(self, schema: Any, messages: list[Any]) -> Any:
         system = messages[0].content
         if schema is AnalystAnswer:
+            self.analysed += 1
             return AnalystAnswer(
                 items=[
                     ImpactItem(
@@ -119,12 +121,13 @@ async def test_a_run_analyses_plans_every_group_and_reviews() -> None:
 
     result = await PlannerAgent(inputs(), models(script), lambda *_: None).run()
 
-    assert sorted(script.planned) == ["api, usecase", "db, state", "test", "ui, style"]
+    # INSERT's checklist has nothing for the tests, so that group is not called.
+    assert sorted(script.planned) == ["api, usecase", "db, state", "ui, style"]
     assert [s.layer for s in result.assembly.steps] == ["db", "api", "ui"]
     assert result.review and result.review.summary == "Ringkasan."
     nodes = [t.node for t in result.trace]
     assert nodes[0] == "analyse C1" and nodes[-1] == "review" and "validate" in nodes
-    assert result.usage.calls == 6 and not result.partial_reasons
+    assert result.usage.calls == 5 and not result.partial_reasons
 
 
 async def test_a_high_finding_sends_its_group_back_once() -> None:
@@ -230,9 +233,9 @@ async def test_a_skipped_second_review_keeps_the_first() -> None:
     finding = ReviewFinding(severity="high", message="No permission check", layer="api")
     script = Script(findings=[finding])
 
-    # Analyst, 4 planners and a review cost 900 tokens; the replan passes 1000, so the second
-    # review is skipped.
-    result = await PlannerAgent(inputs(budget=1000), models(script), lambda *_: None).run()
+    # Analyst, 3 planners and a review cost 750 tokens; the replan reaches 900, past 850, so the
+    # second review is skipped.
+    result = await PlannerAgent(inputs(budget=850), models(script), lambda *_: None).run()
 
     assert result.review is not None and result.review.summary == "Ringkasan."
     assert "review: the replanned steps were not reviewed again" in result.partial_reasons
@@ -284,4 +287,100 @@ async def test_no_review_skips_only_the_model_review() -> None:
     ).run()
 
     assert script.reviews == 0 and result.review is None
-    assert sorted(script.planned) == ["api, usecase", "db, state", "test", "ui, style"]
+    assert sorted(script.planned) == ["api, usecase", "db, state", "ui, style"]
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, float, str]] = []
+
+    def __call__(self, stage: str, progress: float, message: str) -> None:
+        self.events.append((stage, progress, message))
+
+    def messages(self, stage: str) -> list[str]:
+        return [m for s, _, m in self.events if s == stage]
+
+
+async def test_progress_moves_as_each_layer_group_finishes() -> None:
+    recorder = Recorder()
+
+    await PlannerAgent(inputs(), models(Script()), recorder).run()
+
+    values = [p for _, p, _ in recorder.events]
+    assert values == sorted(values), "progress never goes back"
+    planning = recorder.messages("planning")
+    assert planning[0] == "Writing steps for db+state, api+usecase, ui+style"
+    assert [m.split(" · ")[0] for m in planning[1:]] == [
+        f"{n} of 3 groups written" for n in range(1, 4)
+    ]
+    assert planning[-1].endswith("all groups done")
+    assert recorder.messages("analysing")[-1] == "1 of 1 changes analysed"
+
+
+async def test_a_second_round_is_reported_as_fixing_with_its_groups() -> None:
+    finding = ReviewFinding(severity="high", message="No permission check for Admin", layer="api")
+    recorder = Recorder()
+
+    await PlannerAgent(inputs(), models(Script(findings=[finding])), recorder).run()
+
+    fixing = recorder.messages("fixing")
+    assert fixing[0] == "Review found 1 issue; writing api+usecase again"
+    assert fixing[-1] == "1 of 1 groups written · all groups done"
+    stages = [s for s, _, _ in recorder.events]
+    assert stages.index("fixing") > stages.index("reviewing")
+    values = [p for _, p, _ in recorder.events]
+    assert values == sorted(values)
+
+
+async def test_an_event_that_only_marks_a_point_costs_no_analyst_call() -> None:
+    from app.diff.changes import ChecklistItem
+
+    marker = replace(
+        INSERT,
+        id="INSERT_TASK:EV",
+        details={"activity_type": "intermediateThrowEvent"},
+        checklist=(ChecklistItem("state.outcome", "state", "Status that records the outcome"),),
+    )
+    noted = replace(
+        marker, id="INSERT_TASK:EV2", details={**marker.details, "notes": ["Kirim surel."]}
+    )
+    base = inputs()
+    script = Script()
+    planning = replace(
+        base,
+        changes=(INSERT, marker, noted),
+        contexts={
+            **base.contexts,
+            marker.id: replace(base.contexts[INSERT.id], change=marker),
+            noted.id: replace(base.contexts[INSERT.id], change=noted),
+        },
+    )
+
+    result = await PlannerAgent(planning, models(script), lambda *_: None).run()
+
+    assert script.analysed == 2  # the real step and the event with a note, not the bare event
+    skipped = result.analyses[marker.id]
+    assert [n.checklist_item for n in skipped.not_applicable] == ["state.outcome"]
+    assert "penanda" in skipped.not_applicable[0].reason  # the plan is in Indonesian
+    entry = next(t for t in result.trace if t.node == "analyse C2")
+    assert entry.calls == 0 and "no model call" in entry.summary
+
+
+async def test_a_change_with_nothing_to_check_costs_no_call_at_all() -> None:
+    # A call activity: its code belongs to the process it calls, so its checklist is empty.
+    call = replace(
+        INSERT, id="ACTIVITY_ADDED:L0-03", details={"activity_type": "callActivity"}, checklist=()
+    )
+    base = inputs()
+    script = Script()
+    planning = replace(
+        base,
+        changes=(call,),
+        contexts={call.id: replace(base.contexts[INSERT.id], change=call)},
+    )
+
+    result = await PlannerAgent(planning, models(script), lambda *_: None).run()
+
+    assert (script.analysed, script.planned, script.reviews) == (0, [], 0)
+    assert result.assembly.steps == [] and result.usage.calls == 0
+    assert any("no model call" in t.summary for t in result.trace if t.node == "plan")

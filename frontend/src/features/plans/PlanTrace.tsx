@@ -8,6 +8,7 @@ export function PlanTrace({ plan }: { plan: Plan }) {
   return (
     <section className="rounded-card border border-line bg-white p-5">
       <p className="text-small text-ink">{t.plans.trace.total(run.calls, tokens, Math.round(run.latency_ms / 1000))}</p>
+      <p className="mt-1 text-small text-ink-2">{t.plans.trace.split(run.input_tokens, run.output_tokens, run.thinking_tokens)}</p>
       <p className="mt-1 text-small text-ink-3">
         {t.plans.trace.models}: {Object.entries(run.models).map(([role, model]) => `${role} ${model}`).join(" · ")} ·{" "}
         {t.plans.trace.prompt(run.prompt_version)}
@@ -30,6 +31,7 @@ export function PlanTrace({ plan }: { plan: Plan }) {
                 <td className="py-2 pr-4 text-right tabular-nums text-ink-2">{(entry.duration_ms / 1000).toFixed(1)} s</td>
                 <td className="py-2 text-right tabular-nums text-ink-2">
                   {entry.calls > 0 ? (entry.input_tokens + entry.output_tokens).toLocaleString("en") : ""}
+                  {entry.thinking_tokens ? <span className="block text-ink-3">{t.plans.trace.thinkingCell(entry.thinking_tokens)}</span> : null}
                 </td>
               </tr>
             ))}

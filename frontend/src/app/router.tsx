@@ -13,6 +13,10 @@ export const router = createBrowserRouter([
       { path: "projects/new", element: <NewProjectPage /> },
       { path: "projects/:projectId", element: <ProjectPage /> },
       {
+        path: "projects/:projectId/levels/:level",
+        lazy: async () => ({ Component: (await import("@/features/processes/LevelPage")).LevelPage }),
+      },
+      {
         // bpmn-js is large, so the editor page loads on demand.
         path: "processes/:processId",
         lazy: async () => ({ Component: (await import("@/features/processes/ProcessPage")).ProcessPage }),
@@ -24,6 +28,19 @@ export const router = createBrowserRouter([
       {
         path: "plans/:planId",
         lazy: async () => ({ Component: (await import("@/features/plans/PlanPage")).PlanPage }),
+      },
+      {
+        path: "projects/:projectId/code",
+        lazy: async () => ({ Component: (await import("@/features/code/CodePage")).CodePage }),
+      },
+      {
+        path: "project-plans/:planId",
+        lazy: async () => ({ Component: (await import("@/features/plans/ProjectPlanPage")).ProjectPlanPage }),
+      },
+      {
+        // Temporary: an E3 evaluation of the project against an LLM reference implementation.
+        path: "projects/:projectId/eval/:reportId",
+        lazy: async () => ({ Component: (await import("@/features/evaluation/EvaluationPage")).EvaluationPage }),
       },
       { path: "*", element: <NotFoundPage /> },
     ],

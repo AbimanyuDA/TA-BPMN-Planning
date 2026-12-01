@@ -1,4 +1,4 @@
-import { Download } from "lucide-react";
+import { Download, FolderArchive } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -7,22 +7,30 @@ import { Button } from "@/components/ui/Button";
 import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { Select } from "@/components/ui/Select";
 import { Status } from "@/components/ui/Status";
+import { Tag } from "@/components/ui/Tag";
 import { downloadJson } from "@/features/mapping/transfer";
 import { ApiError, errorMessage } from "@/lib/api/errors";
 import { usePlan, usePlans } from "@/lib/api/planQueries";
 import { getPlanMarkdown } from "@/lib/api/plans";
+import { API_BASE_URL } from "@/lib/config";
 import { useProcess, useProject } from "@/lib/api/queries";
-import { PLAN_LAYER_ORDER, type Plan } from "@/lib/api/types";
+import { PLAN_LAYER_ORDER, type Plan, type PlanChange } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
 import { t } from "@/messages/en";
+import { CodeExplorer } from "@/features/code/CodeExplorer";
+import { changesFromPlans } from "@/features/code/planChanges";
+import { PlanEvaluation } from "@/features/evaluation/PlanEvaluation";
+import { ImplementerNotes } from "./ImplementerNotes";
+import { notesOf } from "./planNotes";
 import { PlanCompare } from "./PlanCompare";
 import { PlanOverview } from "./PlanOverview";
 import { PlanTrace } from "./PlanTrace";
 import { RevisionPanel } from "./RevisionPanel";
 import { StepCard } from "./StepCard";
+import { groupByService } from "./services";
 
-type Tab = "overview" | "steps" | "trace" | "compare";
-const TABS: Tab[] = ["overview", "steps", "trace", "compare"];
+type Tab = "overview" | "steps" | "files" | "trace" | "compare";
+const TABS: Tab[] = ["overview", "steps", "files", "trace", "compare"];
 
 export function PlanPage() {
   const { planId = "" } = useParams();
@@ -106,6 +114,9 @@ function PlanView({ plan }: { plan: Plan }) {
             <Button variant="secondary" icon={Download} onClick={() => void exportMarkdown()}>
               {t.plans.exportMarkdown}
             </Button>
+            <Button variant="secondary" icon={FolderArchive} href={`${API_BASE_URL}/plans/${encodeURIComponent(plan.id)}/export.zip`}>
+              {t.plans.exportServices}
+            </Button>
             <Button variant="secondary" icon={Download} onClick={() => downloadJson(plan, `plan-v${plan.version}.json`)}>
               {t.plans.exportJson}
             </Button>
@@ -118,6 +129,14 @@ function PlanView({ plan }: { plan: Plan }) {
         <span className="text-small text-ink">{t.plans.counts(plan.steps.length, plan.changes.length)}</span>
         <span className="text-small text-ink-2">{t.plans.coverageCounts(done, na, missing)}</span>
         <span className="text-small text-ink-3">{formatDateTime(plan.created_at)}</span>
+        {process.data && (
+          <span className="flex items-center gap-2 text-small text-ink">
+            {process.data.level !== null && (
+              <Tag tone="info">{t.levels.badge(process.data.level, t.levels.name[process.data.level] ?? "")}</Tag>
+            )}
+            {processName}
+          </span>
+        )}
         {plan.parent_version && (
           <span className="text-small text-ink-2">
             {t.plans.revisedFrom(plan.parent_version)}
@@ -126,6 +145,12 @@ function PlanView({ plan }: { plan: Plan }) {
         )}
       </div>
       {plan.status === "partial" && <Alert tone="warning" title={t.plans.partialNote} className="mb-5" />}
+      <div className="mb-5 empty:hidden">
+        <PlanEvaluation projectId={process.data?.project_id} planId={plan.id} processId={plan.process_id} version={plan.version} />
+      </div>
+      <div className="mb-5 empty:hidden">
+        <ImplementerNotes notes={notesOf(plan)} />
+      </div>
       {exportError && <Alert tone="error" title={exportError} className="mb-5" />}
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
@@ -141,6 +166,9 @@ function PlanView({ plan }: { plan: Plan }) {
           <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
             {tab === "overview" && <PlanOverview plan={plan} />}
             {tab === "steps" && <Steps plan={plan} />}
+            {tab === "files" && process.data && (
+              <CodeExplorer projectId={process.data.project_id} changes={changesFromPlans([{ steps: plan.steps }])} />
+            )}
             {tab === "trace" && <PlanTrace plan={plan} />}
             {tab === "compare" && (
               <PlanCompare
@@ -161,24 +189,43 @@ function PlanView({ plan }: { plan: Plan }) {
 }
 
 function Steps({ plan }: { plan: Plan }) {
+  const changes = new Map(plan.changes.map((c) => [c.id, c]));
+  const groups = groupByService(plan.steps);
+  if (groups.length === 0) return <p className="text-body text-ink-2">{t.services.none}</p>;
   return (
-    <div className="flex flex-col gap-8">
-      {PLAN_LAYER_ORDER.map((layer) => {
-        const steps = plan.steps.filter((s) => s.layer === layer);
-        if (steps.length === 0) return null;
-        return (
-          <section key={layer} aria-labelledby={`layer-${layer}`}>
-            <h2 id={`layer-${layer}`} className="mb-3 text-h3 text-heading">
-              {t.layers[layer]}
+    <div className="flex flex-col gap-10">
+      {groups.map((group) => (
+        <section key={group.service} id={`service-${group.service}`} aria-labelledby={`service-${group.service}-title`} className="scroll-mt-24">
+          <header className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line pb-2">
+            <h2 id={`service-${group.service}-title`} className="text-h3 text-heading">
+              {t.services.name[group.service]}
             </h2>
-            <div className="flex flex-col gap-4">
-              {steps.map((step) => (
-                <StepCard key={step.id} step={step} />
-              ))}
-            </div>
-          </section>
-        );
-      })}
+            <span className="text-small text-ink-2">
+              {t.services.steps(group.steps.length)} · {t.services.files(group.created, group.changed, group.removed)}
+            </span>
+          </header>
+          <div className="flex flex-col gap-6">
+            {PLAN_LAYER_ORDER.map((layer) => {
+              const steps = group.steps.filter((s) => s.layer === layer);
+              if (steps.length === 0) return null;
+              return (
+                <div key={layer}>
+                  <h3 className="mb-2 text-label text-ink-2">{t.layers[layer]}</h3>
+                  <div className="flex flex-col gap-4">
+                    {steps.map((step) => (
+                      <StepCard
+                        key={step.id}
+                        step={step}
+                        sources={step.change_ids.map((id) => changes.get(id)).filter((c): c is PlanChange => c !== undefined)}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
     </div>
   );
 }

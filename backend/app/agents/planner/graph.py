@@ -54,7 +54,31 @@ GROUPS: tuple[tuple[PlanLayer, ...], ...] = (
 MAX_CONCURRENT_CALLS = 3
 MAX_EVIDENCE_PER_GROUP = 30
 
+# Where each node sits on the job's 0..1 progress. A planner call can take a minute or more, so the
+# bar also moves inside "analyse" and "plan" each time one call comes back.
+ANALYSE_BAND = (0.05, 0.15)
+PLAN_BAND = (0.15, 0.55)
+FIX_BAND = (0.70, 0.85)
+
 Progress = Callable[[str, float, str], None]
+
+# Changes about an event (start, end, intermediate) that the analyst would only mark not applicable.
+_MARKER_TYPES = frozenset(
+    {
+        "ACTIVITY_ADDED",
+        "ACTIVITY_REMOVED",
+        "INSERT_TASK",
+        "REMOVE_TASK_WITH_REWIRE",
+        "ACTOR_CHANGED",
+    }
+)
+MARKER_REASON = {
+    "id": (
+        "Event ini hanya penanda di diagram dan tidak punya catatan; "
+        "tidak ada kode yang perlu diubah."
+    ),
+    "en": "This event only marks a point in the diagram and has no note; no code has to change.",
+}
 # For experiment E3: "no-review" leaves out the model's review (the deterministic checks stay);
 # "single-shot" is retrieval plus one call for every layer, the plain RAG baseline.
 Variant = Literal["full", "no-review", "single-shot"]
@@ -81,6 +105,9 @@ class PlanningInputs:
     token_budget: int
     variant: Variant = "full"
     revision: PlannerRevision | None = None
+    process_notes: tuple[str, ...] = ()  # the new version's notes on the process itself
+    # What other processes planned earlier in the same project run (app.plans.project).
+    elsewhere: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -178,9 +205,19 @@ class PlannerAgent:
     # --- nodes --------------------------------------------------------------------------------
 
     async def _analyse(self, state: _State) -> _State:
-        self._progress("analysing", 0.05, f"Analysing {len(self._in.changes)} changes")
+        total = len(self._in.changes)
+        start, end = ANALYSE_BAND
+        self._progress("analysing", start, f"Analysing {total} changes")
+        done = 0
 
         async def one(alias: str, change: Change) -> tuple[str, AnalystAnswer | None]:
+            nonlocal done
+            if not change.checklist:
+                done += 1
+                return change.id, self._nothing_to_check(alias)
+            if _bare_marker(change):
+                done += 1
+                return change.id, self._marker_answer(alias, change)
             context = self._in.contexts[change.id]
             messages = analyst_messages(
                 language=self._in.language,
@@ -191,14 +228,68 @@ class PlannerAgent:
                 gateway_notes=self._in.gateway_notes,
                 folders=self._folders,
                 evidence=context.evidence,
+                related=[(a, c) for a, c in self._by_alias.items() if a != alias],
+                process_notes=self._in.process_notes,
+                elsewhere=self._in.elsewhere,
             )
             answer = await self._call(
                 f"analyse {alias}", self._models.analyst, AnalystAnswer, messages
+            )
+            done += 1
+            self._progress(
+                "analysing",
+                start + (end - start) * done / total,
+                f"{done} of {total} changes analysed",
             )
             return change.id, answer
 
         results = await asyncio.gather(*(one(a, c) for a, c in self._by_alias.items()))
         return {"analyses": {cid: a for cid, a in results if a is not None}}
+
+    def _nothing_to_check(self, alias: str) -> AnalystAnswer:
+        """A change with an empty checklist, such as a call activity whose code belongs to the
+        process it calls: there is nothing for the analyst to answer."""
+        self.trace.append(
+            TraceEntry(
+                node=f"analyse {alias}",
+                summary="nothing on the checklist: no model call",
+                duration_ms=0,
+            )
+        )
+        return AnalystAnswer()
+
+    def _open_layers(self, analyses: Mapping[str, AnalystAnswer]) -> set[str]:
+        """Layers that still have something to plan: a checklist item not ruled out, or an
+        impact the analyst found."""
+        ruled_out = {
+            (change_id, n.checklist_item)
+            for change_id, answer in analyses.items()
+            for n in answer.not_applicable
+        }
+        layers = {
+            item.layer
+            for change in self._in.changes
+            for item in change.checklist
+            if (change.id, item.id) not in ruled_out
+        }
+        return layers | {i.layer for a in analyses.values() for i in a.items}
+
+    def _marker_answer(self, alias: str, change: Change) -> AnalystAnswer:
+        """An event that only marks a point and carries no note has no code of its own; asking a
+        model to say so costs a call and returns the same answer every time."""
+        reason = MARKER_REASON.get(self._in.language, MARKER_REASON["en"])
+        self.trace.append(
+            TraceEntry(
+                node=f"analyse {alias}",
+                summary="event without a note: no model call",
+                duration_ms=0,
+            )
+        )
+        return AnalystAnswer(
+            not_applicable=[
+                NotNeeded(checklist_item=item.id, reason=reason) for item in change.checklist
+            ]
+        )
 
     async def _keep(self, state: _State) -> _State:
         """For a revision: the earlier steps of the groups the request does not touch, as drafts,
@@ -251,8 +342,48 @@ class PlannerAgent:
             groups = self._touched(revision)
         else:
             groups = list(self._groups)
-        self._progress("planning", 0.35 if not feedback else 0.75, "Writing steps per layer")
         analyses = state.get("analyses", {})
+        if not feedback and revision is None:
+            open_layers = self._open_layers(analyses)
+            idle = [g for g in groups if not set(g) & open_layers]
+            groups = [g for g in groups if set(g) & open_layers]
+            if idle:
+                self.trace.append(
+                    TraceEntry(
+                        node="plan",
+                        summary="nothing left to plan for "
+                        + ", ".join(_group_name(g) for g in idle)
+                        + ": no model call",
+                        duration_ms=0,
+                    )
+                )
+            if not groups:
+                return {
+                    "drafts": dict(state.get("drafts", {})),
+                    "rounds": state.get("rounds", 0) + 1,
+                }
+        stage, (start, end) = ("fixing", FIX_BAND) if feedback else ("planning", PLAN_BAND)
+        names = ", ".join(_group_name(g) for g in groups)
+        if feedback:
+            issues = sum(len(feedback[g]) for g in groups)
+            opening = (
+                f"Review found {issues} issue{'' if issues == 1 else 's'}; writing {names} again"
+            )
+        else:
+            opening = f"Writing steps for {names}"
+        self._progress(stage, start, opening)
+        waiting = list(groups)
+
+        def finished(group: tuple[PlanLayer, ...]) -> None:
+            waiting.remove(group)
+            done = len(groups) - len(waiting)
+            rest = ", ".join(_group_name(g) for g in waiting)
+            self._progress(
+                stage,
+                start + (end - start) * done / len(groups),
+                f"{done} of {len(groups)} groups written · "
+                + (f"waiting for {rest}" if waiting else "all groups done"),
+            )
 
         async def one(
             group: tuple[PlanLayer, ...],
@@ -275,10 +406,14 @@ class PlannerAgent:
                 previous=previous,
                 constraints=self._constraints,
                 request=self._request,
+                process_notes=self._in.process_notes,
+                elsewhere=self._in.elsewhere,
             )
-            return group, await self._call(
-                f"plan {'+'.join(group)}", self._models.planner, PlannerAnswer, messages
+            answer = await self._call(
+                f"plan {_group_name(group)}", self._models.planner, PlannerAnswer, messages
             )
+            finished(group)
+            return group, answer
 
         results = await asyncio.gather(*(one(g) for g in groups))
         drafts = dict(state.get("drafts", {}))
@@ -342,9 +477,15 @@ class PlannerAgent:
             constraints=self._constraints,
             request=self._request,
         )
+        if not assembly.steps and not missing:
+            self.trace.append(
+                TraceEntry(
+                    node="review", summary="no steps to review: no model call", duration_ms=0
+                )
+            )
         review = (
             None
-            if self._in.variant == "no-review"
+            if self._in.variant == "no-review" or (not assembly.steps and not missing)
             else await self._call("review", self._models.reviewer, ReviewAnswer, messages)
         )
         # Checked without a model: values the code writes that the database would refuse.
@@ -447,6 +588,7 @@ class PlannerAgent:
                 duration_ms=_ms(started),
                 input_tokens=reply.usage.input_tokens,
                 output_tokens=reply.usage.output_tokens,
+                thinking_tokens=reply.usage.thinking_tokens,
                 calls=reply.usage.calls,
             )
         )
@@ -491,6 +633,17 @@ def _missing_items(assembly: Assembly) -> list[Finding]:
 def _with_latest(folder: str, inventory: Inventory) -> str:
     latest = inventory.latest_files(folder)
     return f"{folder} (latest: {', '.join(latest)})" if latest else folder
+
+
+def _bare_marker(change: Change) -> bool:
+    kind = str(change.details.get("activity_type") or "")
+    return (
+        change.type in _MARKER_TYPES and kind.endswith("Event") and not change.details.get("notes")
+    )
+
+
+def _group_name(group: tuple[PlanLayer, ...]) -> str:
+    return "+".join(group)
 
 
 def _ms(started: float) -> int:
