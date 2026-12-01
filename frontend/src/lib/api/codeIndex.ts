@@ -1,6 +1,6 @@
 import { API_BASE_URL } from "@/lib/config";
 import { request } from "./client";
-import type { IndexStatus, Job, Layer, SearchResponse } from "./types";
+import type { FileText, FileTree, IndexStatus, Job, Layer, SearchResponse } from "./types";
 
 const enc = encodeURIComponent;
 
@@ -38,4 +38,13 @@ export function watchJob(jobId: string, onUpdate: (job: Job) => void, onError: (
     if (source.readyState === EventSource.CLOSED) onError();
   };
   return () => source.close();
+}
+
+export function getFileTree(projectId: string): Promise<FileTree> {
+  return request<FileTree>(`/projects/${encodeURIComponent(projectId)}/files`);
+}
+
+export function getFileText(projectId: string, path: string): Promise<FileText> {
+  const query = new URLSearchParams({ path });
+  return request<FileText>(`/projects/${encodeURIComponent(projectId)}/files/content?${query}`);
 }

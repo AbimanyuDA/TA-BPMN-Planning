@@ -32,11 +32,14 @@ interface CommonProps {
 }
 
 type ButtonProps = CommonProps &
-  Omit<ButtonHTMLAttributes<HTMLButtonElement>, keyof CommonProps> & { to?: undefined };
-type LinkButtonProps = CommonProps & { to: string };
+  Omit<ButtonHTMLAttributes<HTMLButtonElement>, keyof CommonProps> & { to?: undefined; href?: undefined };
+type LinkButtonProps = CommonProps & { to: string; href?: undefined };
+/** A file the server sends with its own name (Content-Disposition), such as an export. */
+type DownloadButtonProps = CommonProps & { href: string; to?: undefined };
 
-/** Pill button from the lab kit. Pass `to` for an in-app link styled as a button. */
-export function Button(props: ButtonProps | LinkButtonProps) {
+/** Pill button from the lab kit. Pass `to` for an in-app link styled as a button, `href` for a
+ * download from the API. */
+export function Button(props: ButtonProps | LinkButtonProps | DownloadButtonProps) {
   const { variant = "primary", size = "md", icon, className, children, ...rest } = props;
   const classes = cn(baseClasses, sizeClasses[size], variantClasses[variant], className);
   const content = (
@@ -45,6 +48,14 @@ export function Button(props: ButtonProps | LinkButtonProps) {
       {children}
     </>
   );
+
+  if ("href" in rest && rest.href !== undefined) {
+    return (
+      <a href={rest.href} download className={classes}>
+        {content}
+      </a>
+    );
+  }
 
   if ("to" in rest && rest.to !== undefined) {
     return (

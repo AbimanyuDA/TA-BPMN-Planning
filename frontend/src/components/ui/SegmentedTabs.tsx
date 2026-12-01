@@ -54,7 +54,7 @@ export function SegmentedTabs<T extends string>({ tabs, value, onChange, label, 
             onClick={() => onChange(tab.value)}
             onKeyDown={(event) => onKeyDown(event, index)}
             className={cn(
-              "h-8 rounded-pill px-4 text-small font-semibold",
+              "h-8 whitespace-nowrap rounded-pill px-4 text-small font-semibold",
               selected ? "bg-brand text-white" : "text-ink-2 hover:bg-gray-50",
             )}
           >

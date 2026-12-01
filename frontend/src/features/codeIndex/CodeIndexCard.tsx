@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, ScanSearch, Square } from "lucide-react";
+import { FolderTree, RefreshCw, ScanSearch, Square } from "lucide-react";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -52,8 +52,19 @@ export function CodeIndexCard({ projectId }: { projectId: string }) {
     </Button>
   );
 
+  const actions = (
+    <div className="flex flex-wrap items-center gap-2">
+      {snapshot && (
+        <Button size="sm" variant="tertiary" icon={FolderTree} to={`/projects/${projectId}/code`}>
+          {t.code.browse}
+        </Button>
+      )}
+      {action}
+    </div>
+  );
+
   return (
-    <Card title={t.codeIndex.title} actions={action} className="max-w-[880px]">
+    <Card title={t.codeIndex.title} actions={actions} className="max-w-[880px]">
       {/* Exists before anything changes, so screen readers announce stage changes reliably. */}
       <p aria-live="polite" className="sr-only">
         {running && job ? (t.codeIndex.stages[job.stage] ?? job.stage) : ""}

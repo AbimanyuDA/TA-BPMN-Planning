@@ -7,7 +7,9 @@ from app.api.deps import get_graph
 from app.api.v1.projects import get_project_service
 from app.core.layers import Layer
 from app.embedding.base import Embedder
+from app.graphstore.code import Neo4jCodeRepository
 from app.graphstore.driver import GraphStore
+from app.indexing.browse import CodeBrowser, FileText, FileTree
 from app.indexing.service import IndexService, IndexStatus
 from app.jobs.runner import Job, JobRunner
 from app.projects.service import ProjectService
@@ -91,3 +93,31 @@ async def search(
         for h in result.hits
     ]
     return SearchResponse(hits=hits, warnings=list(result.warnings))
+
+
+def get_code_browser(graph: Annotated[GraphStore, Depends(get_graph)]) -> CodeBrowser:
+    return CodeBrowser(Neo4jCodeRepository(graph))
+
+
+Browser = Annotated[CodeBrowser, Depends(get_code_browser)]
+Projects = Annotated[ProjectService, Depends(get_project_service)]
+
+
+@router.get("/projects/{project_id}/files", summary="Every file in the current code index")
+async def indexed_files(project_id: str, browser: Browser, projects: Projects) -> FileTree:
+    await projects.get(project_id)
+    return await browser.tree(project_id)
+
+
+@router.get(
+    "/projects/{project_id}/files/content",
+    summary="One indexed file's text, rebuilt from the index (secrets redacted)",
+)
+async def indexed_file_text(
+    project_id: str,
+    browser: Browser,
+    projects: Projects,
+    path: Annotated[str, Query(min_length=1, max_length=1024)],
+) -> FileText:
+    await projects.get(project_id)
+    return await browser.text(project_id, path)
