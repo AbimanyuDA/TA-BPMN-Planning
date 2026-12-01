@@ -4,11 +4,14 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 VersionKind = Literal["baseline", "draft"]
+# L0 landscape, L1 business process, L2 lifecycle, L3 action (app.processes.levels).
+Level = Annotated[int, Field(ge=0, le=3)]
 
 
 class BpmnProcessInfo(BaseModel):
     id: str
     name: str
+    level: Level | None = None  # the level the process gets when registered (app.processes.levels)
 
 
 class BpmnFile(BaseModel):
@@ -27,6 +30,10 @@ class ProcessCreate(BaseModel):
     file_name: str | None = None
     bpmn_process_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    level: Level | None = None  # left out: read from the folder, file name or process id
+    # A process that exists only as a design: the BPMN becomes the draft, and the baseline is its
+    # start and end alone (app.processes.skeleton), so every task in it is planned as new.
+    new: bool = False
 
     @model_validator(mode="after")
     def _one_source(self) -> Self:
@@ -62,6 +69,13 @@ class Process(BaseModel):
     created_at: datetime
     baseline: ProcessVersion
     draft: ProcessVersion | None = None
+    level: Level | None = None
+
+
+class ProcessUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    level: Level | None  # null: not on any level
 
 
 class DiffRequest(BaseModel):

@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { cancelJob, getIndexStatus, searchCode, startIndex } from "./codeIndex";
-import { listDirectories } from "./fs";
+import { cancelJob, getFileText, getFileTree, getIndexStatus, searchCode, startIndex } from "./codeIndex";
+import { listDirectories, listFolderBpmnFiles } from "./fs";
 import { getHealth } from "./health";
 import {
   addProcess,
@@ -12,6 +12,8 @@ import {
   listBpmnFiles,
   listProcesses,
   saveDraft,
+  getProcessMap,
+  setProcessLevel,
 } from "./processes";
 import { createProject, deleteProject, getProject, listProjects, updateProject } from "./projects";
 import { isRunning } from "@/lib/jobs/jobState";
@@ -23,6 +25,7 @@ export const queryKeys = {
   project: (id: string) => ["projects", id] as const,
   directories: (path: string | undefined) => ["directories", path ?? "~"] as const,
   bpmnFiles: (projectId: string) => ["projects", projectId, "bpmn-files"] as const,
+  folderBpmnFiles: (path: string) => ["folder-bpmn-files", path] as const,
   processes: (projectId: string) => ["projects", projectId, "processes"] as const,
   process: (id: string) => ["processes", id] as const,
   processXml: (id: string, version: VersionKind) => ["processes", id, "xml", version] as const,
@@ -84,12 +87,29 @@ export function useDeleteProject() {
   });
 }
 
+export function useFolderBpmnFiles(path: string, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.folderBpmnFiles(path),
+    queryFn: () => listFolderBpmnFiles(path),
+    enabled,
+    // A file added to the folder shows up when the user comes back to the tab.
+    staleTime: 5_000,
+  });
+}
+
 export function useBpmnFiles(projectId: string, enabled: boolean) {
   return useQuery({ queryKey: queryKeys.bpmnFiles(projectId), queryFn: () => listBpmnFiles(projectId), enabled });
 }
 
 export function useProcesses(projectId: string) {
   return useQuery({ queryKey: queryKeys.processes(projectId), queryFn: () => listProcesses(projectId) });
+}
+
+export function useProcessMap(projectId: string, version: VersionKind = "baseline") {
+  return useQuery({
+    queryKey: [...queryKeys.processes(projectId), "map", version],
+    queryFn: () => getProcessMap(projectId, version),
+  });
 }
 
 export function useAddProcess(projectId: string) {
@@ -133,6 +153,17 @@ export function useDiscardDraft(id: string) {
       client.setQueryData(queryKeys.process(id), process);
       client.removeQueries({ queryKey: queryKeys.processXml(id, "draft") });
       return client.invalidateQueries({ queryKey: queryKeys.processes(process.project_id) });
+    },
+  });
+}
+
+export function useSetProcessLevel(projectId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, level }: { id: string; level: number | null }) => setProcessLevel(id, level),
+    onSuccess: (process) => {
+      client.setQueryData(queryKeys.process(process.id), process);
+      return client.invalidateQueries({ queryKey: queryKeys.processes(projectId) });
     },
   });
 }
@@ -198,6 +229,19 @@ export function useCodeSearch(
     queryFn: ({ signal }) => searchCode(projectId, query, layer, signal),
     enabled: query.trim().length > 0 && snapshotId !== null,
     placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+}
+
+export function useFileTree(projectId: string) {
+  return useQuery({ queryKey: ["projects", projectId, "files"], queryFn: () => getFileTree(projectId) });
+}
+
+export function useFileText(projectId: string, path: string | null) {
+  return useQuery({
+    queryKey: ["projects", projectId, "files", path],
+    queryFn: () => getFileText(projectId, path ?? ""),
+    enabled: Boolean(path),
     staleTime: 60_000,
   });
 }

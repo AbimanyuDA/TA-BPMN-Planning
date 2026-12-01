@@ -1,10 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { server } from "@/test/setup";
 import { renderRoutes } from "@/test/render";
 import { NewProjectPage } from "./NewProjectPage";
+import { ProcessImportNotice } from "./ProcessImportNotice";
 
 const project = {
   id: "p1",
@@ -15,15 +16,156 @@ const project = {
   updated_at: "2026-10-14T04:00:00Z",
 };
 
+const FOLDER = "/Users/abi/Project/Simple-ERP";
+
+const CUTI_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="D1">
+  <bpmn:process id="CUTI-L1" name="Pengajuan cuti"><bpmn:startEvent id="S" /></bpmn:process>
+</bpmn:definitions>`;
+
 function renderPage() {
   return renderRoutes(
     [
       { path: "/projects/new", element: <NewProjectPage /> },
-      { path: "/projects/:projectId", element: <p>Project page</p> },
+      {
+        path: "/projects/:projectId",
+        element: (
+          <>
+            <p>Project page</p>
+            <ProcessImportNotice />
+          </>
+        ),
+      },
     ],
     "/projects/new",
   );
 }
+
+/** The folder scan answers with these files; returns the bodies the page registers as processes. */
+function serveFolder(items: unknown[], addProcess?: (body: unknown) => Response) {
+  const added: unknown[] = [];
+  server.use(
+    http.get("/api/v1/fs/bpmn-files", () => HttpResponse.json({ items })),
+    http.post("/api/v1/projects", () => HttpResponse.json(project, { status: 201 })),
+    http.post("/api/v1/projects/p1/processes", async ({ request }) => {
+      const body = await request.json();
+      added.push(body);
+      return addProcess?.(body) ?? HttpResponse.json({ id: `proc${added.length}` }, { status: 201 });
+    }),
+  );
+  return added;
+}
+
+/** Create waits for the folder scan, as a user would see it do. */
+async function clickCreate(user: ReturnType<typeof userEvent.setup>) {
+  const button = screen.getByRole("button", { name: /create project/i });
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
+}
+
+beforeEach(() => {
+  server.use(http.get("/api/v1/fs/bpmn-files", () => HttpResponse.json({ items: [] })));
+});
+
+describe("NewProjectPage BPMN processes", () => {
+  it("ticks every process found in the folder and registers the ticked ones with the project", async () => {
+    const added = serveFolder([
+      {
+        path: "docs/bpmn/level-1/l1-pengajuan.bpmn",
+        processes: [{ id: "CUTI-L1", name: "Pengajuan cuti", level: 1 }],
+        error: null,
+      },
+      {
+        path: "docs/bpmn/level-2/l2-permintaan.bpmn",
+        processes: [{ id: "REQ-L2", name: "Permintaan cuti", level: 2 }],
+        error: null,
+      },
+      { path: "docs/old.bpmn", processes: [], error: "No BPMN process in this file." },
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByLabelText(/project name/i), "ERP");
+    await user.type(screen.getByLabelText(/project folder/i), FOLDER);
+
+    const first = await screen.findByRole("checkbox", { name: /pengajuan cuti/i });
+    const second = screen.getByRole("checkbox", { name: /permintaan cuti/i });
+    expect(first).toBeChecked();
+    expect(second).toBeChecked();
+    expect(screen.getByText("No BPMN process in this file.", { exact: false })).toBeInTheDocument();
+
+    await user.click(second);
+    await user.click(screen.getByRole("button", { name: /create project/i }));
+
+    expect(await screen.findByText("Project page")).toBeInTheDocument();
+    expect(added).toEqual([{ source_path: "docs/bpmn/level-1/l1-pengajuan.bpmn", bpmn_process_id: "CUTI-L1" }]);
+  });
+
+  it("puts the upload first when the folder has no BPMN, and registers what was uploaded", async () => {
+    const added = serveFolder([]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByLabelText(/project name/i), "ERP");
+    await user.type(screen.getByLabelText(/project folder/i), FOLDER);
+
+    expect(await screen.findByText(/no \.bpmn files in this folder/i)).toBeInTheDocument();
+    const file = new File([CUTI_XML], "pengajuan.bpmn", { type: "application/xml" });
+    await user.upload(screen.getByLabelText(/upload \.bpmn files/i), file);
+
+    expect(await screen.findByRole("checkbox", { name: /pengajuan cuti/i })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: /create project/i }));
+
+    expect(await screen.findByText("Project page")).toBeInTheDocument();
+    expect(added).toEqual([{ xml: CUTI_XML, file_name: "pengajuan.bpmn", bpmn_process_id: "CUTI-L1" }]);
+  });
+
+  it("says so when an uploaded file has no process in it", async () => {
+    serveFolder([]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByLabelText(/project folder/i), FOLDER);
+    await screen.findByText(/no \.bpmn files in this folder/i);
+    await user.upload(
+      screen.getByLabelText(/upload \.bpmn files/i),
+      new File(["<notes/>"], "notes.bpmn", { type: "application/xml" }),
+    );
+
+    expect(await screen.findByText(/notes\.bpmn has no bpmn process in it/i)).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+
+  it("opens the project even when a process could not be added, and says which one", async () => {
+    serveFolder(
+      [
+        {
+          path: "docs/l1.bpmn",
+          processes: [{ id: "CUTI-L1", name: "Pengajuan cuti", level: 1 }],
+          error: null,
+        },
+      ],
+      () =>
+        HttpResponse.json(
+          { error: { code: "BPMN_INVALID", message: "The process has no start event.", details: {} } },
+          { status: 422 },
+        ),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByLabelText(/project name/i), "ERP");
+    await user.type(screen.getByLabelText(/project folder/i), FOLDER);
+    await screen.findByRole("checkbox", { name: /pengajuan cuti/i });
+    await user.click(screen.getByRole("button", { name: /create project/i }));
+
+    expect(await screen.findByText("Project page")).toBeInTheDocument();
+    const notice = screen.getByRole("status");
+    expect(notice).toHaveTextContent(/1 process could not be added/i);
+    expect(notice).toHaveTextContent("Pengajuan cuti");
+    expect(notice).toHaveTextContent("The process has no start event.");
+  });
+});
 
 describe("NewProjectPage", () => {
   it("creates a project and opens it", async () => {
@@ -42,7 +184,7 @@ describe("NewProjectPage", () => {
     await user.click(screen.getByRole("button", { name: /add rule/i }));
     await user.type(screen.getByLabelText(/path pattern 1/i), "backend/internal/*/usecase/**");
     await user.selectOptions(screen.getByLabelText(/layer 1/i), "usecase");
-    await user.click(screen.getByRole("button", { name: /create project/i }));
+    await clickCreate(user);
 
     expect(await screen.findByText("Project page")).toBeInTheDocument();
     expect(body).toEqual({
@@ -66,7 +208,7 @@ describe("NewProjectPage", () => {
 
     await user.type(screen.getByLabelText(/project name/i), "Ghost");
     await user.type(screen.getByLabelText(/project folder/i), "/nope");
-    await user.click(screen.getByRole("button", { name: /create project/i }));
+    await clickCreate(user);
 
     const folder = screen.getByLabelText(/project folder/i);
     expect(await screen.findByText("No folder exists at /nope.")).toBeInTheDocument();
@@ -93,7 +235,7 @@ describe("NewProjectPage", () => {
 
     await user.type(screen.getByLabelText(/project name/i), "ERP");
     await user.type(screen.getByLabelText(/project folder/i), "/Users/abi/erp");
-    await user.click(screen.getByRole("button", { name: /create project/i }));
+    await clickCreate(user);
 
     const link = await screen.findByRole("link", { name: /open existing project/i });
     expect(link).toHaveAttribute("href", "/projects/p9");

@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 from app.bpmn.parser import MAX_BYTES, BpmnParseError, parse_bpmn
+from app.processes.levels import detect_level
 from app.processes.models import BpmnFile, BpmnProcessInfo
 
 SKIPPED_DIRS = frozenset(
@@ -39,7 +40,10 @@ def _describe(root: Path, path: Path) -> BpmnFile:
         return BpmnFile(
             path=relative, processes=[], error=f"Could not read the file: {exc.strerror}"
         )
-    processes = [BpmnProcessInfo(id=p.id, name=p.display_name) for p in document.processes]
+    processes = [
+        BpmnProcessInfo(id=p.id, name=p.display_name, level=detect_level(relative, p.id))
+        for p in document.processes
+    ]
     return BpmnFile(path=relative, processes=processes)
 
 

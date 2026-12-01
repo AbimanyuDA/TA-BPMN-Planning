@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const fixturesDir = fileURLToPath(new URL("./fixtures", import.meta.url));
 const sampleRepo = `${fixturesDir}/sample-repo`;
+const shopRepo = `${fixturesDir}/shop`;
 const WIDTHS = [1440, 1024, 768, 390] as const;
 
 async function screenshotAtWidths(page: Page, name: string) {
@@ -38,6 +39,7 @@ test("register, rename and delete a project", async ({ page }) => {
 
   await expect(page.getByLabel("Project folder")).toHaveValue(sampleRepo);
   await expect(page.getByLabel("Project name")).toHaveValue("sample-repo");
+  await expect(page.getByText("No .bpmn files in this folder")).toBeVisible();
   await screenshotAtWidths(page, "new-project");
   await page.getByRole("button", { name: "Create project" }).click();
 
@@ -85,6 +87,25 @@ test("closing a dialog returns focus to the button that opened it", async ({ pag
   await expect(page.getByLabel("Project name")).toBeFocused();
   await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).last().click();
   await expect(rename).toBeFocused();
+
+  await page.getByRole("button", { name: "Delete project" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete project" }).click();
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test("processes found in the folder are added with the project", async ({ page }) => {
+  await page.goto("/projects/new");
+  await page.getByLabel("Project name").fill("Shop with BPMN");
+  await page.getByLabel("Project folder").fill(shopRepo);
+
+  const found = page.getByRole("checkbox", { name: "Mini ERP" });
+  await expect(found).toBeChecked();
+  await expect(page.getByText("docs/bpmn/l2-procure-to-pay.bpmn · P2P-L2-001")).toBeVisible();
+  await screenshotAtWidths(page, "new-project-bpmn-found");
+  await page.getByRole("button", { name: "Create project" }).click();
+
+  await expect(page.getByRole("heading", { level: 1, name: "Shop with BPMN" })).toBeVisible();
+  await expect(page.getByRole("link", { name: /Mini ERP/ })).toBeVisible();
 
   await page.getByRole("button", { name: "Delete project" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete project" }).click();

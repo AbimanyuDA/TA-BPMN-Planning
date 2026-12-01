@@ -81,6 +81,12 @@ folder.
 `.git`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`, `pom.xml`, `Cargo.toml` the
 folder contains. `shortcuts` are Home plus Desktop, Documents and Downloads when they exist.
 
+`GET /fs/bpmn-files?path=<absolute path>` — loopback clients only. The `.bpmn` files in a folder that
+is about to become a project, as `200 { items: BpmnFile[] }` (see Processes). The folder is checked
+the way `POST /projects` checks it, with the same error codes (`FOLDER_NOT_FOUND`, `NOT_A_FOLDER`,
+`FOLDER_TOO_BROAD`, ...), so the home folder or a disk root is never walked. The new project form
+uses it to list the processes it will register with the project.
+
 ## Processes
 
 A process is one BPMN process (one pool) that the project implements. When it is registered, its BPMN
@@ -95,7 +101,8 @@ Process = {
   baseline: ProcessVersion, draft: ProcessVersion | null
 }
 ProcessVersion = { id, kind: "baseline" | "draft", xml_hash, created_at, updated_at }
-BpmnFile = { path: string, processes: { id, name }[], error: string | null }
+BpmnFile = { path: string, processes: { id, name, level: 0..3 | null }[], error: string | null }
+// level: what the process gets when registered, read from its folder, file name or id
 ```
 
 | Method | Path | Body | Success |

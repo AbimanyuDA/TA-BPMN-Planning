@@ -10,10 +10,13 @@ import { useProject } from "@/lib/api/queries";
 import type { Project } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
 import { CodeIndexCard } from "@/features/codeIndex/CodeIndexCard";
+import { EvaluationsCard } from "@/features/evaluation/EvaluationsCard";
 import { CodeSearch } from "@/features/codeIndex/CodeSearch";
 import { ProcessesCard } from "@/features/processes/ProcessesCard";
+import { ProjectPlansCard } from "@/features/plans/ProjectPlansCard";
 import { t } from "@/messages/en";
 import { DeleteProjectDialog } from "./DeleteProjectDialog";
+import { ProcessImportNotice } from "./ProcessImportNotice";
 import { RenameProjectDialog } from "./RenameProjectDialog";
 
 type OpenDialog = "rename" | "delete" | null;
@@ -61,7 +64,10 @@ export function ProjectPage() {
         }
       />
       <div className="flex flex-col gap-6">
+        <ProcessImportNotice />
         <ProcessesCard projectId={data.id} />
+        <ProjectPlansCard projectId={data.id} />
+        <EvaluationsCard projectId={data.id} rootPath={data.root_path} />
         <CodeIndexCard projectId={data.id} />
         <CodeSearch projectId={data.id} />
         <ProjectDetails project={data} />

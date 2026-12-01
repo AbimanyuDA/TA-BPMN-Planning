@@ -65,7 +65,7 @@ def test_bpmn_files_in_the_repo_are_listed_without_dependency_folders(
     assert P2P_FILE in paths
     assert not any("node_modules" in p for p in paths)
     p2p = next(item for item in items if item["path"] == P2P_FILE)
-    assert p2p["processes"] == [{"id": "P2P-L2-001", "name": "Mini ERP"}]
+    assert p2p["processes"] == [{"id": "P2P-L2-001", "name": "Mini ERP", "level": 2}]
 
 
 def test_registering_a_process_stores_its_baseline(api: TestClient, project_id: str) -> None:
@@ -324,3 +324,83 @@ def test_oversized_request_is_refused_before_parsing(api: TestClient, project_id
     )
 
     assert response.status_code == 413
+
+
+def test_a_process_gets_a_level_that_can_be_corrected(api: TestClient, project_id: str) -> None:
+    process = add_p2p(api, project_id)
+
+    assert process["level"] == 2  # from the file name l2-procure-to-pay.bpmn
+
+    response = api.patch(f"/api/v1/processes/{process['id']}", json={"level": 3})
+    assert response.status_code == 200, response.text
+    assert response.json()["level"] == 3
+    listed = api.get(f"/api/v1/projects/{project_id}/processes").json()["items"]
+    assert listed[0]["level"] == 3
+
+    cleared = api.patch(f"/api/v1/processes/{process['id']}", json={"level": None}).json()
+    assert cleared["level"] is None
+    assert api.patch(f"/api/v1/processes/{process['id']}", json={"level": 4}).status_code == 422
+
+
+def test_a_level_given_when_adding_wins_over_the_detected_one(
+    api: TestClient, project_id: str
+) -> None:
+    response = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"source_path": P2P_FILE, "bpmn_process_id": "P2P-L2-001", "level": 1},
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["level"] == 1
+
+
+def test_the_process_map_links_call_activities_to_registered_processes(
+    api: TestClient, project_id: str
+) -> None:
+    from tests.bpmn_builder import bpmn
+
+    parent = bpmn(
+        [
+            ("S", "startEvent", "Mulai"),
+            ("C", "callActivity", "Pengadaan", {"calledElement": "P2P-L2-001"}),
+            ("X", "callActivity", "Penjualan", {"calledElement": "O2C-L1"}),
+            ("E", "endEvent", "Selesai"),
+        ],
+        [("S", "C"), ("C", "X"), ("X", "E")],
+        process_id="APP-L0",
+    ).decode()
+    child = add_p2p(api, project_id)
+    added = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"xml": parent, "file_name": "l0-app.bpmn", "bpmn_process_id": "APP-L0"},
+    )
+    assert added.status_code == 201, added.text
+
+    body = api.get(f"/api/v1/projects/{project_id}/process-map").json()
+
+    assert {p["id"] for p in body["processes"]} == {child["id"], added.json()["id"]}
+    links = {(link["element_name"], link["to_process"]) for link in body["links"]}
+    assert links == {("Pengadaan", child["id"]), ("Penjualan", None)}
+
+
+def test_a_new_process_plans_the_design_against_its_start_and_end(
+    api: TestClient, project_id: str, repo: Path
+) -> None:
+    response = api.post(
+        f"/api/v1/projects/{project_id}/processes",
+        json={"source_path": P2P_FILE, "bpmn_process_id": "P2P-L2-001", "new": True},
+    )
+    assert response.status_code == 201, response.text
+    process = response.json()
+    assert process["draft"] is not None
+
+    baseline = api.get(f"/api/v1/processes/{process['id']}/graph").json()
+    draft = api.get(f"/api/v1/processes/{process['id']}/graph?version=draft").json()
+    kinds = {a["type"] for a in baseline["activity_graph"]["activities"]}
+    assert kinds <= {"startEvent", "endEvent"}
+    assert len(draft["activity_graph"]["activities"]) > len(
+        baseline["activity_graph"]["activities"]
+    )
+    assert api.get(f"/api/v1/processes/{process['id']}/xml?version=draft").json()["xml"] == p2p_xml(
+        repo
+    )
