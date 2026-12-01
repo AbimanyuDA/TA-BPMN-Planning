@@ -210,7 +210,20 @@ Untuk setiap pasangan cocok `(g, h)`: bandingkan himpunan `(penerus-cocok, type,
 
 Pola komposit (dideteksi di atas atomik, atomik tetap kanonik):
 `INSERT_TASK`, `REMOVE_TASK_WITH_REWIRE`, `MOVE_TASK`, `ADD_BRANCH`, `REMOVE_BRANCH`, `PARALLELIZE`,
-`SERIALIZE`.
+`SERIALIZE`, `ADD_DECISION`, `REMOVE_DECISION`.
+
+`ADD_DECISION` / `REMOVE_DECISION` (M7) menutup celah relasi: relasi hanya dibandingkan antar
+aktivitas yang ada di kedua versi, jadi keputusan di belakang task baru tidak meninggalkan perubahan
+relasi apa pun. Split XOR/OR dibandingkan per ID gateway; gateway dianggap sama bila ID-nya sama,
+pertanyaannya sama, atau task sebelum/sesudahnya berpasangan (diagram yang digambar ulang). Bila task
+sebelum keputusan ada di kedua versi, `ADD_BRANCH` / `REMOVE_BRANCH` tetap dipakai dan hanya
+menerima isi keputusan lengkap di `details.decision`. Lihat `docs/plans/m7-decisions-and-rules.md`.
+
+`NOTE_CHANGED` (M8): note BPMN (text annotation) berisi aturan khusus dengan kata-kata biasa,
+sesuai ketentuan dosen. Note yang ditempel ke task/gateway menjadi milik elemen itu; note di flow,
+lane, atau yang lepas menjadi milik proses. Perubahan note dibandingkan per teks, jadi memindah
+note bukan perubahan. Proses juga punya level L0–L3 (dibaca dari folder `level-N`, nama `lN-`,
+atau ID `-LN-`), dan plan dikelompokkan per service. Lihat `docs/plans/m8-levels-notes-services.md`.
 
 Setiap `Change` membawa: id deterministik, tipe, elemen v1/v2, konteks (pendahulu, penerus, lane, tipe
 task, kondisi), dan `needs_human` bila terkait pasangan ambigu atau struktur non-free-choice.

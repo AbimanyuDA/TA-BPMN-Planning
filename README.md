@@ -7,6 +7,11 @@ planner turns an edit to the BPMN into a change plan for every layer of the code
 cases, database, state transitions and tests. The plan is the end product for now; generating the code
 from it is later work.
 
+The PR standardization pilot adds typed business action contracts carried in BPMN XML extensions.
+Contracts remain available through graph reduction, semantic diff, mapping context and planning.
+One-to-one means one action identity per business contract; implementation files and functions may
+be shared. See [the interchange profile and limits](backend/app/bpmn/CONTRACT_PROFILE.md).
+
 How it gets there, in short: the BPMN is reduced to an activity graph (following Sungkono et al.), the
 old and new graphs are diffed with deterministic rules, and only then do LLM agents search the indexed
 code for evidence and write the plan. The full design is in [docs/design.md](docs/design.md).
