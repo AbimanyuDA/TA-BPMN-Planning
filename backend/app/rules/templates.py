@@ -21,6 +21,13 @@ def variant_of(change: Change) -> str | None:
     details = change.details
     if change.type == "TASK_TYPE_CHANGED":
         return f"{task_kind(details['from'])}_to_{task_kind(details['to'])}"
+    if change.type.startswith("STACK_"):
+        # The stack the structure ends up as decides what synchronisation the code needs, and
+        # who works in the block decides how: people complete branches, the system runs them.
+        kind = details.get("to") or details.get("stack")
+        if not kind:
+            return None
+        return f"{kind}.system" if details.get("system_block") else str(kind)
     if change.type in ("RELATION_TYPE_CHANGED", "ADD_BRANCH", "REMOVE_BRANCH"):
         return str(details.get("to_type") or details.get("type"))
     if "activity_type" in details:
@@ -28,7 +35,28 @@ def variant_of(change: Change) -> str | None:
     return None
 
 
+# A call activity points at another process; adding, moving, renaming or removing the pointer has
+# no code of its own. The called process's own plan covers that code (M10). A manual task is, by
+# the BPMN definition, done without any application, so it has no code either.
+NO_CODE_TYPES = frozenset({"callActivity", "manualTask"})
+_POINTER_CHANGES = frozenset(
+    {
+        "ACTIVITY_ADDED",
+        "INSERT_TASK",
+        "ACTIVITY_REMOVED",
+        "REMOVE_TASK_WITH_REWIRE",
+        "ACTOR_CHANGED",
+        "ACTIVITY_RENAMED",
+    }
+)
+
+
 def checklist_for(change: Change) -> tuple[ChecklistItem, ...]:
+    kind = str(change.details.get("activity_type") or "")
+    if change.type in _POINTER_CHANGES and kind in NO_CODE_TYPES:
+        return ()
+    if change.type == "ACTOR_CHANGED" and kind.endswith("Event"):
+        return ()  # an event marks a point; who it belongs to changes no code
     variant = variant_of(change)
     items = TEMPLATES.get(f"{change.type}.{variant}") or TEMPLATES.get(change.type, [])
     seen: set[str] = set()
@@ -37,8 +65,32 @@ def checklist_for(change: Change) -> tuple[ChecklistItem, ...]:
         full_id = f"{layer}.{item_id}"
         if full_id not in seen:
             seen.add(full_id)
-            checklist.append(ChecklistItem(full_id, layer, text))
+            checklist.append(ChecklistItem(full_id, layer, _with_branches(change, full_id, text)))
     return tuple(checklist)
+
+
+# Which branches an item is about: the parallel block's, the chosen block's, or all of them.
+_PARALLEL_ITEMS = frozenset({"state.sync_all", "test.branches"})
+_CHOSEN_ITEMS = frozenset({"state.sync_chosen", "test.combinations"})
+
+
+def _with_branches(change: Change, item_id: str, text: str) -> str:
+    """A stack's synchronisation and tests are about its branches; naming them keeps the planner
+    from reading the item as being about some other part of the process. In AND-OR each item
+    names the branches of its own block."""
+    if not change.type.startswith("STACK_") or item_id.split(".")[0] not in ("state", "test"):
+        return text
+    key = (
+        "parallel_branches"
+        if item_id in _PARALLEL_ITEMS
+        else "chosen_branches"
+        if item_id in _CHOSEN_ITEMS
+        else "branches"
+    )
+    branches = change.details.get(key) or change.details.get("branches")
+    if not isinstance(branches, list) or not branches:
+        return text
+    return f"{text} ({', '.join(str(b) for b in branches)})"
 
 
 def with_checklists(changes: list[Change]) -> list[Change]:

@@ -25,10 +25,11 @@ _SERVICE_STEP: list[Item] = [
     ("ui", "status", "Where users see the outcome or status of the automated step"),
     ("test", "flow", "Tests for the automated step and for its failure handling"),
 ]
+# Like a removed one, an added none event usually marks an outcome another step already records.
 _EVENT: list[Item] = [
-    ("state", "transition", "State or flag that the event represents"),
-    ("usecase", "handler", "Code that raises the event or reacts to it"),
-    ("test", "flow", "Test that the event is raised and handled"),
+    ("state", "outcome", "Status or flag that records the outcome, often one that exists already"),
+    ("usecase", "handler", "Code that raises or listens to the event, often none"),
+    ("test", "flow", "Tests that assert the event itself, if code raises it"),
 ]
 _REMOVED_STEP: list[Item] = [
     ("ui", "remove", "Screens, buttons and menu entries for the step, to remove or hide"),
@@ -38,6 +39,27 @@ _REMOVED_STEP: list[Item] = [
     ("state", "transition", "Transitions to reconnect so documents skip the removed status"),
     ("db", "migration", "Records already in the removed status, and columns that become unused"),
     ("test", "update", "Tests to delete or rewrite"),
+]
+# A system step has no screen of its own; what is left behind is its handler and whatever
+# started it or showed its result.
+_REMOVED_SERVICE_STEP: list[Item] = [
+    ("usecase", "remove", "Automated handler of the step, to delete or bypass"),
+    ("api", "trigger", "What started it: a call from the previous step, a job or an event"),
+    ("state", "transition", "Transitions to reconnect so documents skip the removed status"),
+    ("ui", "status", "Where users saw the outcome of the step"),
+    ("db", "migration", "Data only the step wrote, and records already in its status"),
+    ("test", "update", "Tests to delete or rewrite"),
+]
+# A none event usually only marks an outcome in the diagram. Dropping the marker does not drop the
+# outcome: the status that records it stays unless the BPMN removes the path that leads there.
+_REMOVED_EVENT: list[Item] = [
+    (
+        "state",
+        "outcome",
+        "Status or flag that records the outcome; it stays while the path to it remains",
+    ),
+    ("usecase", "handler", "Code that raises or listens to the event, often none"),
+    ("test", "flow", "Tests that assert the event itself"),
 ]
 _DECISION: list[Item] = [
     ("state", "guard", "Guard that decides which branch is taken"),
@@ -57,7 +79,103 @@ _RELINK: list[Item] = [
     ("test", "flow", "Test for the new order of steps"),
 ]
 
+# Stacked branching (docs/metode-invisible-non-prime.md §6). The invisible non-prime task says how
+# the block behind a choice synchronises: XOR-AND waits for every branch, XOR-OR only for the
+# branches chosen, AND-OR has one block of each and must know which one a case is in.
+_XOR_AND: list[Item] = [
+    (
+        "state",
+        "sync_all",
+        "Status that waits until every parallel branch of the block has finished",
+    ),
+    ("usecase", "guard", "Condition of the choice that sends a case into the parallel block"),
+    ("usecase", "complete_each", "Action that completes each parallel branch on its own"),
+    ("api", "parallel", "Endpoint per branch, or one endpoint that knows which branch is done"),
+    ("ui", "progress", "Where people see which branches are done and which are still open"),
+    (
+        "test",
+        "branches",
+        "Tests for the other outcome of the choice, all branches done, and one branch still open",
+    ),
+]
+_XOR_OR: list[Item] = [
+    ("state", "sync_chosen", "Record of the branches chosen; the merge waits for those only"),
+    (
+        "usecase",
+        "choose",
+        "Rule for choosing: at least one branch, and which combinations are allowed",
+    ),
+    ("api", "choice", "Request field that carries the chosen branches"),
+    ("ui", "choice", "Control that lets a person pick one or more branches"),
+    ("test", "combinations", "Tests for one branch, several branches and an empty choice"),
+]
+_BLOCKS: list[Item] = [
+    ("state", "which_block", "Status that records which block a case is in"),
+    ("test", "blocks", "Tests for each block and for a case moving to the wrong block"),
+]
+_AND_OR: list[Item] = [*_XOR_AND, *_XOR_OR, *_BLOCKS]
+_STACK = {"XOR-AND": _XOR_AND, "XOR-OR": _XOR_OR, "AND-OR": _AND_OR}
+# The same stacks when only the system works in the block: the code that runs the block
+# synchronises it, so the items are about running every branch and storing the results together.
+_XOR_AND_SYSTEM: list[Item] = [
+    (
+        "state",
+        "sync_all",
+        "Results of every branch stored together in one transaction, none without the others",
+    ),
+    ("usecase", "guard", "Condition of the choice that sends a case into the block"),
+    ("usecase", "run_all", "The action after the choice runs every branch of the block"),
+    (
+        "test",
+        "branches",
+        "Tests that every branch's result is stored and that one failure stores none",
+    ),
+]
+_XOR_OR_SYSTEM: list[Item] = [
+    (
+        "state",
+        "sync_chosen",
+        "Record of the branches the system chose; the merge waits for those only",
+    ),
+    ("usecase", "choose", "Rule the system uses to choose the branches, at least one"),
+    ("test", "combinations", "Tests for one branch, several branches and no branch chosen"),
+]
+_STACK_SYSTEM = {
+    "XOR-AND": _XOR_AND_SYSTEM,
+    "XOR-OR": _XOR_OR_SYSTEM,
+    "AND-OR": [*_XOR_AND_SYSTEM, *_XOR_OR_SYSTEM, *_BLOCKS],
+}
+_MIGRATE: Item = (
+    "state",
+    "migrate",
+    "Cases already waiting under the old rule, such as both approvals when one is now enough",
+)
+
 TEMPLATES: dict[str, list[Item]] = {
+    "SEMANTIC_CONTRACT_CHANGED": [
+        (
+            "api",
+            "contract",
+            "Validate changed inputs and permissions against the business contract",
+        ),
+        (
+            "usecase",
+            "contract",
+            "Apply changed preconditions, effects and transaction requirements",
+        ),
+        ("state", "contract", "Reconcile changed pre-state and post-state requirements"),
+        ("ui", "contract", "Reconcile roles, fields, errors and visible action requirements"),
+        ("db", "contract", "Check persistence implications of changed data and effects"),
+        ("test", "contract", "Test changed acceptance criteria and denied or failed outcomes"),
+    ],
+    # A note is the business's own words; the planner reads what it asks for.
+    "NOTE_CHANGED": [
+        ("usecase", "rule", "Code that applies the rule the note states, or stops applying it"),
+        ("api", "validation", "Validation, error or response field the rule needs"),
+        ("ui", "feedback", "What people see because of the rule: a message, a value, a hint"),
+        ("db", "data", "Data the rule reads or writes, if the project does not have it yet"),
+        ("test", "rule", "Tests for the rule, at its edge and on both sides of it"),
+    ],
     "ACTIVITY_ADDED.user": _USER_STEP,
     "ACTIVITY_ADDED.service": _SERVICE_STEP,
     "ACTIVITY_ADDED.event": _EVENT,
@@ -66,7 +184,11 @@ TEMPLATES: dict[str, list[Item]] = {
     "INSERT_TASK.service": _SERVICE_STEP,
     "INSERT_TASK.event": _EVENT,
     "INSERT_TASK": _USER_STEP,
+    "ACTIVITY_REMOVED.service": _REMOVED_SERVICE_STEP,
+    "ACTIVITY_REMOVED.event": _REMOVED_EVENT,
     "ACTIVITY_REMOVED": _REMOVED_STEP,
+    "REMOVE_TASK_WITH_REWIRE.service": _REMOVED_SERVICE_STEP,
+    "REMOVE_TASK_WITH_REWIRE.event": _REMOVED_EVENT,
     "REMOVE_TASK_WITH_REWIRE": _REMOVED_STEP,
     "ACTIVITY_RENAMED": [
         ("ui", "label", "Labels, headings and messages that show the old name"),
@@ -175,6 +297,20 @@ TEMPLATES: dict[str, list[Item]] = {
         ("db", "migration", "Records already on the removed branch"),
         ("test", "branches", "Tests for the removed branch"),
     ],
+    "ADD_DECISION": [
+        ("state", "guard", "Guard that evaluates the condition, from data the process already has"),
+        ("usecase", "branch", "What happens on each outcome, the default one included"),
+        ("ui", "outcome", "Where people see which way it went, or choose it if a person decides"),
+        ("api", "decision", "Request field or response that carries the outcome"),
+        ("test", "branches", "One test per outcome and one at the edge of the condition"),
+    ],
+    "REMOVE_DECISION": [
+        ("state", "guard", "Guard of the removed decision, and the transitions it chose between"),
+        ("usecase", "branch", "Logic of the branches that are gone, and the path that remains"),
+        ("ui", "decision", "Controls or messages that showed the choice"),
+        ("db", "migration", "Records already on a branch that no longer exists"),
+        ("test", "branches", "Tests for the removed outcomes"),
+    ],
     "PARALLELIZE": _PARALLEL,
     "SERIALIZE": [
         ("usecase", "order", "Order the steps now run in"),
@@ -186,5 +322,38 @@ TEMPLATES: dict[str, list[Item]] = {
         ("usecase", "preconditions", "Preconditions the step relied on that may no longer hold"),
         ("ui", "navigation", "Where the step's screen sits in the workflow"),
         ("test", "flow", "Tests for the new order"),
+    ],
+    "STACK_FORMED": [
+        ("state", "sync", "Synchronisation where the stacked block merges again"),
+        ("test", "branches", "Tests for each outcome of the choice and each branch of the block"),
+    ],
+    **{f"STACK_FORMED.{kind}": items for kind, items in _STACK.items()},
+    **{f"STACK_FORMED.{kind}.system": items for kind, items in _STACK_SYSTEM.items()},
+    "STACK_DISSOLVED": [
+        ("state", "sync_remove", "Synchronisation of the old block, to remove or loosen"),
+        ("usecase", "guard", "Condition that sent a case into the block, and what replaces it"),
+        ("db", "migration", "Cases still waiting inside the old block"),
+        ("test", "update", "Tests of the old block to rewrite"),
+    ],
+    "STACK_TYPE_CHANGED": [_MIGRATE, ("test", "update", "Tests of the old rule to rewrite")],
+    **{f"STACK_TYPE_CHANGED.{kind}": [*items, _MIGRATE] for kind, items in _STACK.items()},
+    **{
+        f"STACK_TYPE_CHANGED.{kind}.system": [*items, _MIGRATE]
+        for kind, items in _STACK_SYSTEM.items()
+    },
+    "STACK_BRANCH_ADDED": [
+        ("state", "sync_update", "Synchronisation that now also covers the new branch"),
+        ("usecase", "complete_each", "Action that completes the new branch"),
+        ("ui", "progress", "Where the new branch shows next to the others"),
+        ("test", "branches", "Tests that include the new branch"),
+    ],
+    "STACK_BRANCH_REMOVED": [
+        ("state", "sync_update", "Synchronisation that no longer waits for the removed branch"),
+        ("db", "migration", "Cases waiting on the removed branch"),
+        ("test", "update", "Tests of the removed branch to rewrite"),
+    ],
+    "STACK_COMBINED": [
+        *_BLOCKS,
+        ("state", "migrate", "Cases already inside the block that was there before"),
     ],
 }

@@ -27,10 +27,16 @@ from app.embedding.base import Embedder, EmbedderUnavailable
 MatchMethod = Literal["confirmed", "id", "name", "semantic", "structure"]
 
 
+StackHandling = Literal["full", "generic"]
+
+
 @dataclass(frozen=True)
 class MatchSettings:
     threshold: float = 0.85
     ambiguous_from: float = 0.65
+    # "generic" is the ablation used to evaluate stack handling: τ with no stack kind, so no
+    # stack changes and no stack checklists (docs/metode-invisible-non-prime.md §8).
+    stack_handling: StackHandling = "full"
 
 
 @dataclass(frozen=True)
@@ -127,6 +133,8 @@ class _State:
         return [a for a in self.new.activities if a.key not in self.used_new]
 
     def allowed(self, old: Activity, new: Activity) -> bool:
+        if (old.semantic_contract or new.semantic_contract) and old.bpmn_id != new.bpmn_id:
+            return False
         return old.kind == new.kind and (old.key, new.key) not in self.rejected
 
     def pair(
@@ -160,7 +168,7 @@ def _propose_same_place(state: _State) -> None:
         if activity.kind != "task" or activity.key in offered_old:
             continue
         candidates = places.get(_place(state.old, activity, new_by_old), [])
-        if len(candidates) == 1 and (activity.key, candidates[0].key) not in state.rejected:
+        if len(candidates) == 1 and state.allowed(activity, candidates[0]):
             other = candidates[0]
             state.ambiguous.append(
                 AmbiguousPair(activity.key, other.key, activity.name, other.name, 0.0, "place")

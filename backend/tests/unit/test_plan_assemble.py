@@ -321,3 +321,26 @@ def test_an_item_written_with_its_change_or_alias_in_front_is_still_recognised()
 
     assert result.steps[0].checklist_items == ("api.endpoint",)
     assert result.dropped == []
+
+
+def test_state_items_can_be_met_by_domain_or_database_code() -> None:
+    # Projects often keep status rules in the domain layer or in constraints, with no "state"
+    # files at all; a guard written there still addresses the state item.
+    from dataclasses import replace
+
+    from app.plans.assemble import Assembly, _claimed_items
+
+    change = replace(
+        INSERT,
+        checklist=(
+            ChecklistItem("state.guard", "state", "Guard of the decision"),
+            ChecklistItem("api.endpoint", "api", "Endpoint that records the step"),
+        ),
+    )
+    for layer in ("usecase", "db", "state"):
+        out = Assembly()
+        claimed = _claimed_items(
+            draft(layer=layer, checklist_items=["state.guard", "api.endpoint"]), [change], out
+        )
+        assert claimed == ["state.guard"], layer
+        assert [d.detail for d in out.dropped] == ["api.endpoint"]

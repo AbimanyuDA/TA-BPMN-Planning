@@ -171,11 +171,19 @@ def _evidence(draft: DraftStep, book: EvidenceBook, out: Assembly) -> list[Evide
     return list({e.id: e for e in found}.values())
 
 
+# Status rules often live in domain code or in database constraints, with no file of their own,
+# so a use case or database step may answer a state item too.
+_ALSO_ANSWERS: dict[str, frozenset[str]] = {
+    "usecase": frozenset({"state"}),
+    "db": frozenset({"state"}),
+}
+
+
 def _claimed_items(draft: DraftStep, changes: Sequence[Change], out: Assembly) -> list[str]:
-    """Checklist items a step may claim: items of its own changes, in its own layer."""
-    allowed = {
-        item.id for change in changes for item in change.checklist if item.layer == draft.layer
-    }
+    """Checklist items a step may claim: items of its own changes, in its own layer (or state,
+    for use case and database steps)."""
+    layers = {draft.layer, *_ALSO_ANSWERS.get(draft.layer, frozenset())}
+    allowed = {item.id for change in changes for item in change.checklist if item.layer in layers}
     kept = []
     # Models sometimes put the change in front ("C1 api.endpoint"); the item is the last word.
     for item_id in dict.fromkeys(i.split()[-1] for i in draft.checklist_items if i.strip()):
@@ -320,7 +328,31 @@ _REQUIRED: dict[str, frozenset[str]] = {
 }
 
 
+# What a stack cannot do without (docs/metode-invisible-non-prime.md §6): the synchronisation
+# its kind implies and the tests of it. A plan must say how, not that it does not apply.
+_STACK_REQUIRED: dict[str, frozenset[str]] = {
+    "XOR-AND": frozenset({"state.sync_all", "test.branches"}),
+    "XOR-OR": frozenset({"state.sync_chosen", "usecase.choose", "test.combinations"}),
+}
+_STACK_REQUIRED["AND-OR"] = (
+    _STACK_REQUIRED["XOR-AND"]
+    | _STACK_REQUIRED["XOR-OR"]
+    | frozenset({"state.which_block", "test.blocks"})
+)
+_STACK_CHANGE_REQUIRED: dict[str, frozenset[str]] = {
+    "STACK_DISSOLVED": frozenset({"state.sync_remove"}),
+    "STACK_BRANCH_ADDED": frozenset({"state.sync_update"}),
+    "STACK_BRANCH_REMOVED": frozenset({"state.sync_update"}),
+    "STACK_COMBINED": frozenset({"state.which_block", "test.blocks"}),
+}
+
+
 def required_items(change: Change) -> frozenset[str]:
+    if change.type in ("STACK_FORMED", "STACK_TYPE_CHANGED"):
+        kind = str(change.details.get("to") or change.details.get("stack"))
+        return _STACK_REQUIRED.get(kind, frozenset())
+    if change.type in _STACK_CHANGE_REQUIRED:
+        return _STACK_CHANGE_REQUIRED[change.type]
     if change.type not in ("INSERT_TASK", "ACTIVITY_ADDED"):
         return frozenset()
     return _REQUIRED.get(str(change.details.get("variant")), frozenset())

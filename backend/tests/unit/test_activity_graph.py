@@ -136,8 +136,8 @@ def test_paper_structural_merge_stacked_xor_and_gets_invisible_non_prime_tasks()
     )
 
     entry, exit_ = "tau:x1>a1", "tau:a2>x2"
-    assert graph.activity(entry).invisible_kind == "stack"
-    assert graph.activity(exit_).invisible_kind == "stack"
+    assert graph.activity(entry).invisible_kind == "non_prime"
+    assert graph.activity(exit_).invisible_kind == "non_prime"
     assert rels(graph) == {
         ("PC", entry, "XOR", "SPLIT"),
         ("PC", "SQ", "XOR", "SPLIT"),
@@ -192,7 +192,7 @@ def test_gateway_that_joins_and_splits_gets_an_invisible_task_in_the_middle() ->
         [("A", "g"), ("B", "g"), ("g", "C"), ("g", "D")],
     )
 
-    assert graph.activity("tau:g").invisible_kind == "stack"
+    assert graph.activity("tau:g").invisible_kind == "mixed"
     assert rels(graph) == {
         ("A", "tau:g", "XOR", "JOIN"),
         ("B", "tau:g", "XOR", "JOIN"),
