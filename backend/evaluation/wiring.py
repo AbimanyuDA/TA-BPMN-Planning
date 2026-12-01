@@ -38,7 +38,9 @@ def build(settings: Settings, graph: GraphStore) -> Services:
         projects,
         Neo4jProcessRepository(graph),
         sbert,
-        MatchSettings(settings.match_threshold, settings.match_ambiguous_from),
+        MatchSettings(
+            settings.match_threshold, settings.match_ambiguous_from, settings.stack_handling
+        ),
     )
     mapping = MappingService(
         processes, Neo4jMappingRepository(graph), Neo4jCodeLookup(graph), KeyedLocks()

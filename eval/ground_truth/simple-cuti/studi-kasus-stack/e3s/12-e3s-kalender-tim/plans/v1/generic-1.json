@@ -1,0 +1,623 @@
+{
+ "id": "6e910c3548324c1da000f726826f427a",
+ "process_id": "9a72041804e84b65a4e0808ed0638886",
+ "version": 0,
+ "parent_version": null,
+ "status": "complete",
+ "snapshot_id": "2bddcb87cbe347f9ac01f6a745be3d8e",
+ "bpmn_from_hash": "8287645f515925f2eaeb36d78d1334945e7b1575ddec868d348c0c6946789339",
+ "bpmn_to_hash": "17b778e3ae60c90160c2276d163c20ca1e0ec0fb0387059d73736716e37fe6aa",
+ "language": "id",
+ "summary": "Rencana ini mengimplementasikan alur persetujuan cuti baru, mencakup pembaruan status ke APPROVED, pencatatan trace tugas persetujuan, otomatisasi penandaan jadwal di kalender tim oleh sistem, serta migrasi index pendukung query kalender.",
+ "changes": [
+  {
+   "id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "type": "ADD_BRANCH",
+   "summary": "\"Tinjau permintaan cuti\" gained the outcome \"Disetujui\" leading to an invisible stack task.",
+   "needs_human": false,
+   "details": {
+    "to": "tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   }
+  },
+  {
+   "id": "MOVE_TASK:LV-003",
+   "type": "MOVE_TASK",
+   "summary": "Moved \"Catat cuti disetujui\": it now comes after an invisible stack task and before an invisible stack task.",
+   "needs_human": false,
+   "details": {}
+  },
+  {
+   "id": "ACTIVITY_ADDED:LV-019",
+   "type": "ACTIVITY_ADDED",
+   "summary": "Added \"Tandai di kalender tim\" (Sistem).",
+   "needs_human": false,
+   "details": {
+    "notes": [
+     "Kalender tim menampilkan cuti yang sudah disetujui per tanggal, untuk semua karyawan."
+    ]
+   }
+  }
+ ],
+ "assumptions": [
+  "Keputusan 'setujui' sudah dipetakan ke fungsi review yang ada di backend.",
+  "Tugas 'Tandai di kalender tim' dijalankan secara otomatis oleh sistem saat permohonan cuti disetujui."
+ ],
+ "open_questions": [
+  "Bagaimana integrasi spesifik untuk tugas 'Tandai di kalender tim' (Sistem) harus dipicu secara otomatis setelah cuti disetujui?",
+  "Bagaimana spesifikasi teknis untuk penyimpanan dan tampilan data pada kalender tim?"
+ ],
+ "notices": [],
+ "risks": [
+  "Apakah 'Tandai di kalender tim' memerlukan tabel khusus (misalnya team_calendar_events) atau cukup membaca leave_requests dengan status APPROVED?",
+  "Perlu konfirmasi apakah penandaan kalender tim (C3) memerlukan pemanggilan service eksternal atau hanya mengandalkan event log dan status approved di database.",
+  "Bagaimana spesifikasi integrasi dan penanganan kegagalan untuk aktivitas otomatis 'Tandai di kalender tim' (C3) pada BPMN jika layanan kalender eksternal/internal tidak dapat dihubungi?",
+  "Apakah kegagalan saat menandai kalender tim harus membatalkan transaksi persetujuan cuti (rollback) atau dijalankan secara asynchronous/event-driven?",
+  "Jika penandaan kalender tim pada S5 bergantung pada layanan eksternal tanpa transaksi atau mekanisme retry, kegagalan penandaan berpotensi meninggalkan inkonsistensi status penandaan kalender."
+ ],
+ "user_constraints": [],
+ "steps": [
+  {
+   "id": "S1",
+   "change_ids": [
+    "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "db",
+   "action": "CREATE",
+   "target": {
+    "path": "backend/migrations/000003_team_calendar_events.up.sql",
+    "symbol": null
+   },
+   "title": "Buat migrasi untuk mendukung pencatatan atau query kalender tim",
+   "description": "Menambahkan index pendukung pada leave_requests untuk mempermudah query cuti yang disetujui (status = 'APPROVED') berdasarkan rentang tanggal start_date dan end_date untuk kalender tim.",
+   "rationale": "Perubahan C3 menambahkan aktivitas 'Tandai di kalender tim' yang menampilkan cuti yang disetujui untuk semua karyawan berdasarkan tanggal. Membutuhkan index filter pada leave_requests agar pencarian cuti disetujui efisien.",
+   "evidence": [
+    {
+     "id": "E13",
+     "path": "backend/migrations/000001_leave_requests.up.sql",
+     "start_line": 9,
+     "end_line": 23,
+     "quote": "CREATE TABLE leave_requests (\n    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n    employee_id TEXT NOT NULL REFERENCES employees (id),\n    start_date  DATE NOT NULL,\n    end_date    DATE NOT NULL,\n    days        INTEGER NOT NULL CHECK (days BETWEEN 1 AND 30),\n    reason      TEXT NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),\n    status      TEXT NOT NULL CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED')),\n    reviewer_id TEXT REFERENCES employees (id),\n    review_note TEXT NOT NULL DEFAULT '',\n    created_at  TIMESTAMPTZ NOT NULL,\n    decided_at  TIMESTAMPTZ,\n    CHECK (end_date >= start_date),\n    CHECK (status <> 'REJECTED' OR review_note <> '')\n);",
+     "kind": "baseline",
+     "symbol": "CREATE TABLE leave_requests",
+     "layer": "db"
+    }
+   ],
+   "code_sketch": {
+    "language": "sql",
+    "content": "CREATE INDEX idx_leave_requests_calendar ON leave_requests (start_date, end_date) WHERE status = 'APPROVED';"
+   },
+   "depends_on": [],
+   "acceptance_criteria": [
+    "Migrasi 000003_team_calendar_events.up.sql berhasil dieksekusi tanpa error.",
+    "Index idx_leave_requests_calendar terbuat pada tabel leave_requests."
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "state.transition"
+   ]
+  },
+  {
+   "id": "S2",
+   "change_ids": [
+    "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "MOVE_TASK:LV-003",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "db",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": null
+   },
+   "title": "Pastikan guard transisi status APPROVED tetap terjaga dan konsisten",
+   "description": "Memverifikasi dan memastikan pembaruan keputusan pada SaveDecision tetap menerapkan guard status awal SUBMITTED saat menyetujui (APPROVED) atau menolak permintaan.",
+   "rationale": "Sesuai checklist state.guard untuk luaran 'Disetujui' (C1), transisi status keputusan hanya boleh dilakukan jika status sebelumnya adalah 'SUBMITTED'.",
+   "evidence": [
+    {
+     "id": "E19",
+     "path": "backend/internal/leave/adapter/postgres/store.go",
+     "start_line": 83,
+     "end_line": 98,
+     "quote": "func (s Store) SaveDecision(ctx context.Context, req domain.LeaveRequest, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\ttag, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET status = $2, reviewer_id = $3, review_note = $4, decided_at = $5\nWHERE id::text = $1 AND status = 'SUBMITTED'`,\n\t\t\treq.ID, req.Status, req.ReviewerID, req.ReviewNote, req.DecidedAt)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"save decision: %w\", err)\n\t\t}\n\t\tif tag.RowsAffected() == 0 {\n\t\t\treturn domain.ErrConflict\n\t\t}\n\t\treturn event(ctx, tx, req.ID, req.ReviewerID, trace, req.Status, req)\n\t})\n}",
+     "kind": "baseline",
+     "symbol": "SaveDecision",
+     "layer": "db"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (s Store) SaveDecision(ctx context.Context, req domain.LeaveRequest, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\ttag, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET status = $2, reviewer_id = $3, review_note = $4, decided_at = $5\nWHERE id::text = $1 AND status = 'SUBMITTED'`,\n\t\t\treq.ID, req.Status, req.ReviewerID, req.ReviewNote, req.DecidedAt)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"save decision: %w\", err)\n\t\t}\n\t\tif tag.RowsAffected() == 0 {\n\t\t\treturn domain.ErrConflict\n\t\t}\n\t\treturn event(ctx, tx, req.ID, req.ReviewerID, trace, req.Status, req)\n\t})\n}"
+   },
+   "depends_on": [],
+   "acceptance_criteria": [
+    "SaveDecision mengembalikan domain.ErrConflict jika status saat ini bukan SUBMITTED.",
+    "Audit event berhasil dicatat dengan status baru APPROVED."
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "state.guard",
+    "state.transition"
+   ]
+  },
+  {
+   "id": "S3",
+   "change_ids": [
+    "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "Decide"
+   },
+   "title": "Perbarui penanganan keputusan persetujuan pada domain Decide",
+   "description": "Memastikan logika fungsi Decide memvalidasi hak akses reviewer (RoleManager), guard status pengajuan (StatusSubmitted), bukan self-review, dan jika decision bernilai DecisionApprove, status diubah menjadi StatusApproved beserta pencatatan ReviewerID dan DecidedAt.",
+   "rationale": "Sesuai perubahan C1 dan checklist usecase.branch, keputusan 'Disetujui' menghasilkan status yang benar pada domain model.",
+   "evidence": [
+    {
+     "id": "E11",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 116,
+     "end_line": 144,
+     "quote": "func Decide(req LeaveRequest, reviewer Employee, decision Decision, note string, now time.Time) (LeaveRequest, error) {\n\tif reviewer.Role != RoleManager {\n\t\treturn LeaveRequest{}, ErrForbidden\n\t}\n\tif req.EmployeeID == reviewer.ID {\n\t\treturn LeaveRequest{}, ErrSelfReview\n\t}\n\tif req.Status != StatusSubmitted {\n\t\treturn LeaveRequest{}, ErrNotPending\n\t}\n\tnote = strings.TrimSpace(note)\n\tnext := req\n\tswitch decision {\n\tcase DecisionApprove:\n\t\tnext.Status = StatusApproved\n\tcase DecisionReject:\n\t\tif note == \"\" {\n\t\t\treturn LeaveRequest{}, ErrNoteRequired\n\t\t}\n\t\tnext.Status = StatusRejected\n\tdefault:\n\t\treturn LeaveRequest{}, ErrUnknownDecision\n\t}\n\tdecided := now\n\tnext.ReviewerID = reviewer.ID\n\tnext.ReviewNote = note\n\tnext.DecidedAt = &decided\n\treturn next, nil\n}",
+     "kind": "baseline",
+     "symbol": "Decide",
+     "layer": "usecase"
+    },
+    {
+     "id": "E17",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "// Package domain holds the rules of BPMN process LV-L2-001 (Pengajuan cuti):\n// a request is submitted (LV-001), reviewed by a manager (LV-002), then\n// recorded as approved (LV-003) or rejected (LV-004).\npackage domain\n\nimport (\n\t\"errors\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype Role string\n\nconst (\n\tRoleEmployee Role = \"employee\"\n\tRoleManager  Role = \"manager\"\n)\n\ntype Status string\n\nconst (\n\tStatusSubmitted Status = \"SUBMITTED\"\n\tStatusApproved  Status = \"APPROVED\"\n\tStatusRejected  Status = \"REJECTED\"\n)\n\ntype Decision string\n\nconst (\n\tDecisionApprove Decision = \"approve\"\n\tDecisionReject  Decision = \"reject\"\n)\n\n// BPMN element ids written to leave_events, so every stored change points back\n// to the task that made it.\nconst (\n\tTraceSubmit  = \"LV-001\"\n\tTraceApprove = \"LV-003\"\n\tTraceReject  = \"LV-004\"\n)",
+     "kind": "exemplar",
+     "symbol": "(module)",
+     "layer": "usecase"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func Decide(req LeaveRequest, reviewer Employee, decision Decision, note string, now time.Time) (LeaveRequest, error) {\n\tif reviewer.Role != RoleManager {\n\t\treturn LeaveRequest{}, ErrForbidden\n\t}\n\tif req.EmployeeID == reviewer.ID {\n\t\treturn LeaveRequest{}, ErrSelfReview\n\t}\n\tif req.Status != StatusSubmitted {\n\t\treturn LeaveRequest{}, ErrNotPending\n\t}\n\tnote = strings.TrimSpace(note)\n\tnext := req\n\tswitch decision {\n\tcase DecisionApprove:\n\t\tnext.Status = StatusApproved\n\tcase DecisionReject:\n\t\tif note == \"\" {\n\t\t\treturn LeaveRequest{}, ErrNoteRequired\n\t\t}\n\t\tnext.Status = StatusRejected\n\tdefault:\n\t\treturn LeaveRequest{}, ErrUnknownDecision\n\t}\n\tdecided := now\n\tnext.ReviewerID = reviewer.ID\n\tnext.ReviewNote = note\n\tnext.DecidedAt = &decided\n\treturn next, nil\n}"
+   },
+   "depends_on": [
+    "S1",
+    "S2"
+   ],
+   "acceptance_criteria": [
+    "Decide mengembalikan LeaveRequest dengan status StatusApproved ketika decision adalah DecisionApprove",
+    "Decide mengembalikan ErrForbidden jika reviewer bukan RoleManager",
+    "Decide mengembalikan ErrSelfReview jika reviewer.ID sama dengan req.EmployeeID"
+   ],
+   "confidence": 1.0,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "usecase.branch"
+   ]
+  },
+  {
+   "id": "S4",
+   "change_ids": [
+    "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "MOVE_TASK:LV-003"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "Trace"
+   },
+   "title": "Pastikan Trace mengembalikan identitas tugas trace persetujuan",
+   "description": "Memastikan pemetaan trace untuk DecisionApprove mengembalikan TraceApprove (LV-003) untuk pencatatan riwayat event persetujuan.",
+   "rationale": "TraceApprove digunakan oleh use case application service saat menyimpan riwayat event audit alur persetujuan ke database.",
+   "evidence": [
+    {
+     "id": "E17",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "// Package domain holds the rules of BPMN process LV-L2-001 (Pengajuan cuti):\n// a request is submitted (LV-001), reviewed by a manager (LV-002), then\n// recorded as approved (LV-003) or rejected (LV-004).\npackage domain\n\nimport (\n\t\"errors\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype Role string\n\nconst (\n\tRoleEmployee Role = \"employee\"\n\tRoleManager  Role = \"manager\"\n)\n\ntype Status string\n\nconst (\n\tStatusSubmitted Status = \"SUBMITTED\"\n\tStatusApproved  Status = \"APPROVED\"\n\tStatusRejected  Status = \"REJECTED\"\n)\n\ntype Decision string\n\nconst (\n\tDecisionApprove Decision = \"approve\"\n\tDecisionReject  Decision = \"reject\"\n)\n\n// BPMN element ids written to leave_events, so every stored change points back\n// to the task that made it.\nconst (\n\tTraceSubmit  = \"LV-001\"\n\tTraceApprove = \"LV-003\"\n\tTraceReject  = \"LV-004\"\n)",
+     "kind": "exemplar",
+     "symbol": "(module)",
+     "layer": "usecase"
+    },
+    {
+     "id": "E21",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 147,
+     "end_line": 152,
+     "quote": "func (d Decision) Trace() string {\n\tif d == DecisionApprove {\n\t\treturn TraceApprove\n\t}\n\treturn TraceReject\n}",
+     "kind": "baseline",
+     "symbol": "Trace",
+     "layer": "usecase"
+    },
+    {
+     "id": "E25",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 146,
+     "end_line": 152,
+     "quote": "// Trace is the BPMN task that records this decision.\nfunc (d Decision) Trace() string {\n\tif d == DecisionApprove {\n\t\treturn TraceApprove\n\t}\n\treturn TraceReject\n}",
+     "kind": "exemplar",
+     "symbol": "Trace",
+     "layer": "usecase"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (d Decision) Trace() string {\n\tif d == DecisionApprove {\n\t\treturn TraceApprove\n\t}\n\treturn TraceReject\n}"
+   },
+   "depends_on": [
+    "S1",
+    "S2"
+   ],
+   "acceptance_criteria": [
+    "DecisionApprove.Trace() mengembalikan konstanta TraceApprove (\"LV-003\")",
+    "DecisionReject.Trace() mengembalikan konstanta TraceReject (\"LV-004\")"
+   ],
+   "confidence": 1.0,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "usecase.branch"
+   ]
+  },
+  {
+   "id": "S5",
+   "change_ids": [
+    "MOVE_TASK:LV-003",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Review"
+   },
+   "title": "Jalankan otomatisasi penandaan kalender tim pada use case Review saat pengajuan disetujui",
+   "description": "Memperbarui method Review pada Service untuk mengeksekusi penandaan kalender tim secara otomatis (usecase.automation untuk C3 / LV-019) segera setelah keputusan DecisionApprove berhasil dicatat ke store.",
+   "rationale": "Sesuai aktivitas baru C3 (Tandai di kalender tim) yang berjalan otomatis oleh sistem setelah cuti disetujui, handler otomatis dipicu secara sinkron di dalam use case Review tanpa memerlukan endpoint API terpisah.",
+   "evidence": [
+    {
+     "id": "E9",
+     "path": "backend/internal/leave/application/service.go",
+     "start_line": 75,
+     "end_line": 92,
+     "quote": "func (s Service) Review(ctx context.Context, actorID, requestID string, decision domain.Decision, note string) (domain.LeaveRequest, error) {\n\treviewer, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tdecided, err := domain.Decide(req, reviewer, decision, note, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.SaveDecision(ctx, decided, decision.Trace()); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn decided, nil\n}",
+     "kind": "baseline",
+     "symbol": "Review",
+     "layer": "usecase"
+    },
+    {
+     "id": "E10",
+     "path": "backend/internal/leave/application/service_test.go",
+     "start_line": 49,
+     "end_line": 71,
+     "quote": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestReviewRecordsTheBranchTask",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (s Service) Review(ctx context.Context, actorID, requestID string, decision domain.Decision, note string) (domain.LeaveRequest, error) {\n\treviewer, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tdecided, err := domain.Decide(req, reviewer, decision, note, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.SaveDecision(ctx, decided, decision.Trace()); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif decision == domain.DecisionApprove {\n\t\tif err := s.markTeamCalendar(ctx, decided); err != nil {\n\t\t\treturn domain.LeaveRequest{}, err\n\t\t}\n\t}\n\treturn decided, nil\n}"
+   },
+   "depends_on": [
+    "S1",
+    "S2"
+   ],
+   "acceptance_criteria": [
+    "Saat decision adalah DecisionApprove, penandaan kalender tim dieksekusi secara otomatis oleh use case Review",
+    "Saat decision adalah DecisionReject, penandaan kalender tim tidak dipanggil",
+    "Jika penandaan kalender tim gagal, Review mengembalikan error"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "usecase.automation"
+   ]
+  },
+  {
+   "id": "S6",
+   "change_ids": [
+    "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "test",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestReviewRecordsTheBranchTask"
+   },
+   "title": "Perbarui unit test TestReviewRecordsTheBranchTask untuk memverifikasi pencatatan event branch persetujuan",
+   "description": "Sesuaikan ekspektasi test case percabangan pada TestReviewRecordsTheBranchTask agar memastikan verifikasi status StatusApproved dan event trace persetujuan cuti tercatat dengan benar pada log penyimpanan.",
+   "rationale": "Sesuai keputusan analis untuk C1 [test.branches], pengujian unit pada service_test.go perlu memastikan jalur percabangan Disetujui tereksekusi dengan trace dan status yang tepat.",
+   "evidence": [
+    {
+     "id": "E10",
+     "path": "backend/internal/leave/application/service_test.go",
+     "start_line": 49,
+     "end_line": 71,
+     "quote": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestReviewRecordsTheBranchTask",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}"
+   },
+   "depends_on": [
+    "S3",
+    "S4"
+   ],
+   "acceptance_criteria": [
+    "TestReviewRecordsTheBranchTask berhasil dijalankan tanpa error untuk kedua cabang (Approve dan Reject)",
+    "Log event kedua pada store mencatat trace domain.TraceApprove untuk keputusan Approve dan domain.TraceReject untuk Reject"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "test.branches"
+   ]
+  }
+ ],
+ "checklist_coverage": [
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "state.guard",
+   "layer": "state",
+   "text": "Guard for the new outcome",
+   "status": "addressed",
+   "step_ids": [
+    "S2"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "ui.decision",
+   "layer": "ui",
+   "text": "Option for the new outcome where the decision is made",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Antarmuka pengguna untuk tombol setujui sudah ada dan tidak memerlukan opsi baru dari perubahan ini."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "api.decision",
+   "layer": "api",
+   "text": "Allowed values for the decision",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Titik akhir API untuk persetujuan (approve) sudah ada dan menerima nilai keputusan yang sesuai."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "usecase.branch",
+   "layer": "usecase",
+   "text": "Logic for the new branch",
+   "status": "addressed",
+   "step_ids": [
+    "S3",
+    "S4"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "test.branches",
+   "layer": "test",
+   "text": "Test for the new branch",
+   "status": "addressed",
+   "step_ids": [
+    "S6"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "usecase.automation",
+   "layer": "usecase",
+   "text": "Automated handler that performs the step",
+   "status": "addressed",
+   "step_ids": [
+    "S5"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "api.trigger",
+   "layer": "api",
+   "text": "What triggers it: a call from the previous step, a job or an event",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Pemicu otomatis sudah tertanam di dalam penanganan keputusan persetujuan pada lapisan use case dan tidak memerlukan endpoint API baru."
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "state.transition",
+   "layer": "state",
+   "text": "Status the document enters, and the transitions into and out of it",
+   "status": "addressed",
+   "step_ids": [
+    "S1",
+    "S2"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "ui.status",
+   "layer": "ui",
+   "text": "Where users see the outcome or status of the automated step",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Catatan kalender tim ditampilkan melalui antarmuka kalender tersendiri yang belum tercakup dalam file UI saat ini."
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "test.flow",
+   "layer": "test",
+   "text": "Tests for the automated step and for its failure handling",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Pengujian aliran otomatis tambahan untuk kalender tim belum didukung oleh berkas pengujian saat ini."
+  }
+ ],
+ "review": {
+  "findings": [],
+  "passed_checks": [
+   "Kepatuhan alur BPMN terhadap percabangan dan urutan tugas",
+   "Migrasi database dibuat sebagai file migrasi baru (bukan mengubah migrasi lama)",
+   "Konsistensi status dan transisi antar lapisan dari domain hingga adapter database",
+   "Validasi hak akses dan batasan logika domain (role manager dan pencegahan self-review)",
+   "Pembaruan cakupan pengujian unit test sesuai perubahan percabangan"
+  ]
+ },
+ "validation": {
+  "dropped": [
+   {
+    "what": "symbol",
+    "reason": "symbol not found in that file",
+    "detail": "backend/internal/leave/adapter/postgres/store.go::Store.SaveDecision"
+   }
+  ],
+  "notes": []
+ },
+ "run": {
+  "models": {
+   "analyst": "google_genai:gemini-3.5-flash-lite",
+   "planner": "google_genai:gemini-3.8-flash",
+   "reviewer": "google_genai:gemini-3.8-flash"
+  },
+  "prompt_version": "planner/12",
+  "input_tokens": 26304,
+  "output_tokens": 5581,
+  "calls": 8,
+  "latency_ms": 55874,
+  "trace": [
+   {
+    "node": "analyse C2",
+    "summary": "nothing on the checklist: no model call",
+    "duration_ms": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "analyse C3",
+    "summary": "0 items, 5 not applicable",
+    "duration_ms": 1831,
+    "input_tokens": 6249,
+    "output_tokens": 347,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "analyse C1",
+    "summary": "3 items, 2 not applicable",
+    "duration_ms": 2129,
+    "input_tokens": 6204,
+    "output_tokens": 534,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan",
+    "summary": "nothing left to plan for ui+style: no model call",
+    "duration_ms": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "plan test",
+    "summary": "1 steps",
+    "duration_ms": 6583,
+    "input_tokens": 4086,
+    "output_tokens": 695,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan api+usecase",
+    "summary": "2 steps",
+    "duration_ms": 8025,
+    "input_tokens": 2890,
+    "output_tokens": 890,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan db+state",
+    "summary": "2 steps",
+    "duration_ms": 10050,
+    "input_tokens": 1545,
+    "output_tokens": 923,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "validate",
+    "summary": "5 steps kept, 1 items dropped",
+    "duration_ms": 1,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "review",
+    "summary": "2 findings, 1 high",
+    "duration_ms": 5037,
+    "input_tokens": 879,
+    "output_tokens": 405,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan api+usecase",
+    "summary": "3 steps",
+    "duration_ms": 13290,
+    "input_tokens": 3470,
+    "output_tokens": 1551,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "validate",
+    "summary": "6 steps kept, 1 items dropped",
+    "duration_ms": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "review",
+    "summary": "0 findings, 0 high",
+    "duration_ms": 23862,
+    "input_tokens": 981,
+    "output_tokens": 236,
+    "thinking_tokens": 0,
+    "calls": 1
+   }
+  ],
+  "thinking_tokens": 0,
+  "fingerprint": "5d55145a557aa93173d3a5c27ff59eea0501bfd0a270cccf98859a9e2c942c56"
+ },
+ "created_at": "2026-11-30T17:24:31.511368Z",
+ "request": {
+  "confirmed": {},
+  "rejected": [],
+  "gateway_notes": {},
+  "force": false
+ },
+ "constraints": [],
+ "revision": null
+}
