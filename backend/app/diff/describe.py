@@ -5,7 +5,9 @@ from app.bpmn.activity_graph import Activity, ActivityGraph, Relation
 _INVISIBLE = {
     "skip": "an invisible skip path",
     "redo": "an invisible loop back",
-    "stack": "an invisible routing step",
+    "non_prime": "an invisible stack task",
+    "connector": "an invisible step between two gateways",
+    "mixed": "an invisible step inside a gateway that merges and splits",
 }
 _TASK_TYPES = {
     "task": "task",
@@ -31,7 +33,10 @@ _ROUTES = {
 
 def name_of(activity: Activity) -> str:
     if activity.kind == "invisible":
-        return _INVISIBLE[activity.invisible_kind or "stack"]
+        if activity.stack:
+            stack = activity.stack
+            return f"an invisible {stack.kind} stack task ({stack.side.lower()} side)"
+        return _INVISIBLE[activity.invisible_kind or "connector"]
     return f'"{activity.name or activity.key}"'
 
 

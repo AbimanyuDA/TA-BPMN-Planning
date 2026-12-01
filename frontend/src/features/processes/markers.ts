@@ -15,8 +15,14 @@ export function markersFor(diff: DiffResult): Record<string, MarkerKind[]> {
   };
 
   for (const change of diff.changes) {
-    if (REMOVED_TYPES.has(change.type)) continue;
+    if (REMOVED_TYPES.has(change.type) || change.type === "REMOVE_DECISION") continue;
+    if (change.type === "ADD_DECISION") {
+      // The new thing is the gateway; the step in front of it has its own change if it is new.
+      mark(change.details.gateway, "added");
+      continue;
+    }
     mark(change.new_key, ADDED_TYPES.has(change.type) ? "added" : "changed");
+    if (change.type === "NOTE_CHANGED") mark(change.details.element, "changed"); // gateway notes have no key
     mark(change.details.gateway, "changed");
     if (change.needs_human) mark(change.new_key, "review");
   }

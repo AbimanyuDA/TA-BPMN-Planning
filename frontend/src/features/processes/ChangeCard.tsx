@@ -5,6 +5,10 @@ import { Tag } from "@/components/ui/Tag";
 import type { Change, ChecklistLayer } from "@/lib/api/types";
 import { cn } from "@/lib/cn";
 import { t } from "@/messages/en";
+import { DecisionBranches } from "./DecisionBranches";
+import { decisionOf } from "./decision";
+import { NoteChange, NotesQuote } from "./NoteChange";
+import { notesIn } from "./notes";
 
 const LAYER_ORDER: ChecklistLayer[] = ["ui", "style", "api", "usecase", "db", "state", "test"];
 
@@ -17,7 +21,12 @@ interface ChangeCardProps {
 export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
-  const target = change.new_key && !change.new_key.startsWith("tau:") ? change.new_key : null;
+  const decision = decisionOf(change);
+  const wholeDecision = change.type === "ADD_DECISION" || change.type === "REMOVE_DECISION";
+  // A new decision is shown at its gateway; anything else at its step.
+  const step = change.new_key && !change.new_key.startsWith("tau:") ? change.new_key : null;
+  const noteOn = change.type === "NOTE_CHANGED" && typeof change.details.element === "string" ? change.details.element : null;
+  const target = change.type === "ADD_DECISION" && decision?.gateway ? decision.gateway : (noteOn ?? step);
   const checklist = [...change.checklist].sort(
     (a, b) => LAYER_ORDER.indexOf(a.layer) - LAYER_ORDER.indexOf(b.layer),
   );
@@ -44,7 +53,12 @@ export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
               </Tag>
               {change.needs_human && <Tag tone="error">{t.changes.needsDecision}</Tag>}
             </span>
-            <span className="mt-1.5 block text-small text-ink">{change.summary}</span>
+            {/* A whole decision reads better as its outcomes than as one long sentence. */}
+            {wholeDecision && decision ? (
+              <span className="sr-only">{change.summary}</span>
+            ) : (
+              <span className="mt-1.5 block text-small text-ink">{change.summary}</span>
+            )}
           </span>
         </button>
         {target && onShow && (
@@ -59,6 +73,25 @@ export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
           </button>
         )}
       </div>
+      {(change.type === "NOTE_CHANGED" || notesIn(change.details, "notes").length > 0) && !decision && (
+        <div className="-mt-1 px-3 pb-3">
+          {change.type === "NOTE_CHANGED" ? (
+            <NoteChange before={notesIn(change.details, "from")} after={notesIn(change.details, "to")} />
+          ) : (
+            <NotesQuote notes={notesIn(change.details, "notes")} />
+          )}
+        </div>
+      )}
+      {decision && (
+        <div className="-mt-1 px-3 pb-3">
+          <DecisionBranches
+            decision={decision}
+            removed={change.type === "REMOVE_DECISION"}
+            branchChange={change.type === "ADD_BRANCH" ? "added" : change.type === "REMOVE_BRANCH" ? "removed" : undefined}
+          />
+          <NotesQuote notes={notesIn(change.details, "notes")} />
+        </div>
+      )}
       {open && (
         <div id={bodyId} className="border-t border-line px-3 pt-3 pb-4">
           {checklist.length > 0 && (

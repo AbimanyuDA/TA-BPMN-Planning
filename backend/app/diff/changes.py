@@ -7,6 +7,8 @@ ChangeType = Literal[
     "ACTIVITY_REMOVED",
     "ACTIVITY_RENAMED",
     "TASK_TYPE_CHANGED",
+    "SEMANTIC_CONTRACT_CHANGED",
+    "NOTE_CHANGED",
     "ACTOR_CHANGED",
     # relation
     "RELATION_TYPE_CHANGED",
@@ -27,8 +29,17 @@ ChangeType = Literal[
     "MOVE_TASK",
     "ADD_BRANCH",
     "REMOVE_BRANCH",
+    "ADD_DECISION",
+    "REMOVE_DECISION",
     "PARALLELIZE",
     "SERIALIZE",
+    # stacked branching: invisible non-prime tasks compared (diff/stack_changes.py)
+    "STACK_FORMED",
+    "STACK_DISSOLVED",
+    "STACK_TYPE_CHANGED",
+    "STACK_BRANCH_ADDED",
+    "STACK_BRANCH_REMOVED",
+    "STACK_COMBINED",
 ]
 Category = Literal["node", "relation", "data", "actor", "composite"]
 Layer = Literal["ui", "style", "api", "usecase", "db", "state", "test"]

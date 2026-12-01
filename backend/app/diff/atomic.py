@@ -5,11 +5,14 @@ compared to merge two variants; here the same comparison, on the activities the 
 says what changed between an old and a new version.
 """
 
+from dataclasses import replace
+
 from app.bpmn.activity_graph import Activity, ActivityGraph, Relation
 from app.bpmn.model import BpmnProcess
 from app.diff.changes import Change
 from app.diff.describe import label, name_of, route, task_type, with_lane
 from app.diff.matcher import Matching, normalise
+from app.diff.notes import note_change
 
 
 def atomic_changes(
@@ -33,7 +36,25 @@ def atomic_changes(
         changes += _boundary_changes(old, new, before, after, matching)
     changes += _lane_changes(old, new)
     changes += _message_changes(old_process, new_process, matching)
-    return changes
+    return [_with_contracts(change, old, new) for change in changes]
+
+
+def _with_contracts(change: Change, old: ActivityGraph, new: ActivityGraph) -> Change:
+    """Keep task contracts on structural changes as well as metadata-only changes."""
+    keys = {change.old_key, change.new_key}
+    keys.update(
+        v for k, v in change.details.items() if k in ("target", "target_old") and isinstance(v, str)
+    )
+    contracts = {}
+    for version, graph in (("baseline", old), ("draft", new)):
+        contracts[version] = {
+            a.key: a.semantic_contract.model_dump()
+            for a in graph.activities
+            if a.key in keys and a.semantic_contract is not None
+        }
+    if any(contracts.values()):
+        return replace(change, details={**change.details, "semantic_contracts": contracts})
+    return change
 
 
 def _added(activity: Activity, ambiguous: bool) -> Change:
@@ -43,7 +64,7 @@ def _added(activity: Activity, ambiguous: bool) -> Change:
         category="node",
         summary=f"Added {with_lane(activity)}.",
         new_key=activity.key,
-        details={"name": activity.name, "lane": activity.lane, "activity_type": activity.type},
+        details=_node_details(activity),
         needs_human=ambiguous,
     )
 
@@ -55,14 +76,34 @@ def _removed(activity: Activity, ambiguous: bool) -> Change:
         category="node",
         summary=f"Removed {with_lane(activity)}.",
         old_key=activity.key,
-        details={"name": activity.name, "lane": activity.lane, "activity_type": activity.type},
+        details=_node_details(activity),
         needs_human=ambiguous,
     )
+
+
+def _node_details(activity: Activity) -> dict[str, object]:
+    details: dict[str, object] = {
+        "name": activity.name,
+        "lane": activity.lane,
+        "activity_type": activity.type,
+    }
+    return {**details, "notes": list(activity.notes)} if activity.notes else details
 
 
 def _node_changes(before: Activity, after: Activity) -> list[Change]:
     suffix = f"{before.key}:{after.key}"
     changes = []
+    noted = note_change(
+        subject=after.key,
+        on=name_of(after),
+        before=before.notes,
+        after=after.notes,
+        old_key=before.key,
+        new_key=after.key,
+        element=after.key,
+    )
+    if noted:
+        changes.append(noted)
     if normalise(before.name) != normalise(after.name):
         changes.append(
             Change(
@@ -70,9 +111,26 @@ def _node_changes(before: Activity, after: Activity) -> list[Change]:
                 type="ACTIVITY_RENAMED",
                 category="node",
                 summary=f"Renamed {name_of(before)} to {name_of(after)}.",
-                details={"from": before.name, "to": after.name},
+                details={"from": before.name, "to": after.name, "activity_type": after.type},
                 old_key=before.key,
                 new_key=after.key,
+            )
+        )
+    if before.semantic_contract != after.semantic_contract:
+        changes.append(
+            Change(
+                id=f"SEMANTIC_CONTRACT_CHANGED:{suffix}",
+                type="SEMANTIC_CONTRACT_CHANGED",
+                category="data",
+                summary=f"Business contract changed for {name_of(after)}.",
+                old_key=before.key,
+                new_key=after.key,
+                details={
+                    "from": before.semantic_contract.model_dump()
+                    if before.semantic_contract
+                    else None,
+                    "to": after.semantic_contract.model_dump() if after.semantic_contract else None,
+                },
             )
         )
     if before.type != after.type and before.kind == after.kind == "task":
@@ -96,7 +154,7 @@ def _node_changes(before: Activity, after: Activity) -> list[Change]:
                 category="actor",
                 summary=f"{name_of(after)} moved from {before.lane or 'no lane'} "
                 f"to {after.lane or 'no lane'}.",
-                details={"from": before.lane, "to": after.lane},
+                details={"from": before.lane, "to": after.lane, "activity_type": after.type},
                 old_key=before.key,
                 new_key=after.key,
             )

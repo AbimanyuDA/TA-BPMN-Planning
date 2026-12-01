@@ -19,19 +19,20 @@ def node_xml(node: Node, inner: str = "") -> str:
     return f"<bpmn:{tag} id={quoteattr(node_id)} name={quoteattr(name)}{extra}>{inner}</bpmn:{tag}>"
 
 
-def flow_xml(flow: Flow) -> str:
+def flow_xml(flow: Flow, name: str = "") -> str:
     source, target = flow[0], flow[1]
     flow_id = f"F_{source}_{target}"
+    named = f" name={quoteattr(name)}" if name else ""
     if len(flow) == 3:
         condition = (
             f'<bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">{flow[2]}'
             "</bpmn:conditionExpression>"
         )
         return (
-            f'<bpmn:sequenceFlow id="{flow_id}" sourceRef="{source}" targetRef="{target}">'
+            f'<bpmn:sequenceFlow id="{flow_id}"{named} sourceRef="{source}" targetRef="{target}">'
             f"{condition}</bpmn:sequenceFlow>"
         )
-    return f'<bpmn:sequenceFlow id="{flow_id}" sourceRef="{source}" targetRef="{target}" />'
+    return f'<bpmn:sequenceFlow id="{flow_id}"{named} sourceRef="{source}" targetRef="{target}" />'
 
 
 def process_xml(
@@ -42,6 +43,7 @@ def process_xml(
     name: str = "Process",
     lanes: dict[str, list[str]] | None = None,
     extra: str = "",
+    flow_names: dict[tuple[str, str], str] | None = None,
 ) -> str:
     lane_xml = ""
     if lanes:
@@ -52,7 +54,10 @@ def process_xml(
             for index, (lane, refs) in enumerate(lanes.items())
         )
         lane_xml = f'<bpmn:laneSet id="LS_{process_id}">{lane_items}</bpmn:laneSet>'
-    body = "".join(node_xml(node) for node in nodes) + "".join(flow_xml(f) for f in flows)
+    names = flow_names or {}
+    body = "".join(node_xml(node) for node in nodes) + "".join(
+        flow_xml(f, names.get((f[0], f[1]), "")) for f in flows
+    )
     return (
         f"<bpmn:process id={quoteattr(process_id)} name={quoteattr(name)}>"
         f"{lane_xml}{body}{extra}</bpmn:process>"

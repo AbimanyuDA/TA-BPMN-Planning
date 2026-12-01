@@ -1,8 +1,10 @@
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from lxml import etree
+from pydantic import ValidationError
 
+from app.bpmn.contracts import CONTRACT_NS, SemanticContract
 from app.bpmn.model import (
     BpmnDocument,
     BpmnProcess,
@@ -12,6 +14,8 @@ from app.bpmn.model import (
     MessageFlow,
     RelationType,
 )
+from app.bpmn.notes import with_notes
+from app.bpmn.structural_scope import project_structural_scopes
 from app.core.errors import InvalidInput
 
 BPMN_NS = "http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -74,7 +78,7 @@ def _q(name: str) -> str:
     return f"{{{BPMN_NS}}}{name}"
 
 
-def parse_bpmn(data: bytes) -> BpmnDocument:
+def parse_bpmn(data: bytes, semantic_contract: dict[str, object] | None = None) -> BpmnDocument:
     root = _load(data)
     participants = {
         p.get("processRef", ""): p.get("name") or p.get("id") or ""
@@ -94,11 +98,70 @@ def parse_bpmn(data: bytes) -> BpmnDocument:
     warnings: list[str] = []
     processes = []
     for element in root.findall(_q("process")):
-        process = _ProcessReader(element, warnings).read(
+        process_warnings: list[str] = []
+        try:
+            projected = project_structural_scopes(element)
+        except ValueError as exc:
+            raise BpmnParseError(str(exc)) from exc
+        removed_ids = {n.get("id") for n in element.iter() if n.get("id")} - {
+            n.get("id") for n in projected.iter() if n.get("id")
+        }
+        if any(m.source in removed_ids or m.target in removed_ids for m in message_flows):
+            raise BpmnParseError("Message flow references a structural scope or synthetic boundary")
+        process = _ProcessReader(projected, process_warnings).read(
             participants.get(element.get("id", "")), message_flows
         )
+        process = with_notes(process, root, element)
+        embedded = element.findall(f"{_q('extensionElements')}/{{{CONTRACT_NS}}}semanticContract")
+        try:
+            declarations = [n for n in element.iter() if _local(n.tag) == "semanticContract"]
+            if any(n.tag != f"{{{CONTRACT_NS}}}semanticContract" for n in declarations):
+                raise ValueError("Unsupported semantic contract namespace")
+            if len(declarations) != len(embedded):
+                raise ValueError("Semantic contract must be a direct process extension")
+            if len(embedded) > 1:
+                raise ValueError("Multiple semantic contracts on one process")
+            contract = (
+                SemanticContract.model_validate_json(embedded[0].text or "") if embedded else None
+            )
+            if semantic_contract is not None:
+                supplied = SemanticContract.model_validate(semantic_contract)
+                if supplied.processId == process.id:
+                    if contract is not None and contract != supplied:
+                        raise ValueError("XML and sidecar semantic contracts conflict")
+                    contract = supplied
+            if contract is not None:
+                from app.bpmn.finish_policy import validate_finish_scope
+
+                validate_finish_scope(element)
+                if contract.processId != process.id:
+                    raise ValueError("Semantic contract processId does not match its BPMN process")
+                by_id = {a.elementId: a for a in contract.actions}
+                tasks = {e.id for e in process.elements if e.kind == "task"}
+                if by_id.keys() - tasks:
+                    raise ValueError("Semantic contract references unknown or non-task elements")
+                ids = [e.id for e in process.elements]
+                if len(ids) != len(set(ids)):
+                    raise ValueError("Duplicate BPMN element ids in standardized process")
+                if process_warnings:
+                    raise ValueError("Standardized BPMN contains unsupported or invalid structure")
+                process = replace(
+                    process,
+                    elements=tuple(
+                        replace(e, semantic_contract=by_id.get(e.id)) for e in process.elements
+                    ),
+                )
+        except (ValidationError, ValueError) as exc:
+            raise BpmnParseError(str(exc), code="BPMN_SEMANTIC_CONTRACT_INVALID") from exc
+        warnings.extend(process_warnings)
         if process.elements:
             processes.append(process)
+    if semantic_contract is not None and not any(
+        p.id == semantic_contract.get("processId") for p in processes
+    ):
+        raise BpmnParseError(
+            "Sidecar references an unknown process", code="BPMN_SEMANTIC_CONTRACT_INVALID"
+        )
     return BpmnDocument(processes=tuple(processes), warnings=tuple(warnings))
 
 
@@ -273,6 +336,7 @@ class _ProcessReader:
             subprocess=sub.name if sub else None,
             data_inputs=self._data_refs(node, "dataInputAssociation", "sourceRef"),
             data_outputs=self._data_refs(node, "dataOutputAssociation", "targetRef"),
+            called_element=node.get("calledElement") or None,
         )
 
     def _data_refs(self, node: etree._Element, association: str, ref: str) -> tuple[str, ...]:

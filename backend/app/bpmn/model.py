@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Literal
 
+from app.bpmn.contracts import ActionContract
+
 ElementKind = Literal["task", "event", "gateway"]
 RelationType = Literal["SEQUENCE", "XOR", "AND", "OR"]
 
@@ -21,6 +23,9 @@ class Element:
     subprocess: str | None = None
     data_inputs: tuple[str, ...] = ()
     data_outputs: tuple[str, ...] = ()
+    semantic_contract: ActionContract | None = None
+    notes: tuple[str, ...] = ()  # text annotations joined to this element (app.bpmn.notes)
+    called_element: str | None = None  # callActivity: id of the process it runs
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,7 @@ class BpmnProcess:
     elements: tuple[Element, ...]
     flows: tuple[Flow, ...]
     message_flows: tuple[MessageFlow, ...] = ()
+    notes: tuple[str, ...] = ()  # notes on the process, its flows and lanes, or joined to nothing
 
     @cached_property
     def _by_id(self) -> dict[str, Element]:

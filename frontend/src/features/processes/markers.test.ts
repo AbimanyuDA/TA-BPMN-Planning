@@ -57,6 +57,19 @@ describe("markersFor", () => {
   });
 });
 
+describe("markersFor with decisions", () => {
+  it("marks a new decision's gateway as added and leaves the step before it alone", () => {
+    const result = markersFor(
+      diff([
+        change({ id: "d", type: "ADD_DECISION", category: "composite", new_key: "CHECK", details: { gateway: "GW-NEW" } }),
+        change({ id: "x", type: "REMOVE_DECISION", category: "composite", new_key: "CHECK", details: { gateway: "GW-OLD" } }),
+      ]),
+    );
+
+    expect(result).toEqual({ "GW-NEW": ["added"] });
+  });
+});
+
 describe("topLevel", () => {
   it("hides changes that a composite already explains", () => {
     const changes = [change({ id: "c1", covered_by: "x" }), change({ id: "c2" })];

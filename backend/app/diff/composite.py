@@ -10,7 +10,7 @@ from dataclasses import replace
 from app.bpmn.activity_graph import ActivityGraph
 from app.diff.changes import Change
 from app.diff.describe import label, name_of, with_lane
-from app.diff.matcher import Matching
+from app.diff.matcher import Matching, MatchPair
 
 RELATION_TYPES = ("RELATION_TYPE_CHANGED", "SUCCESSOR_ADDED", "SUCCESSOR_REMOVED")
 # For these the first part is the change the composite is about (the added step, the new branch).
@@ -40,7 +40,15 @@ def with_composites(
         if not parts:
             continue
         owner.update(dict.fromkeys(parts, composite.id))
-        kept.append(replace(composite, parts=parts))
+        contracts: dict[str, dict[str, object]] = {"baseline": {}, "draft": {}}
+        for child in changes:
+            if child.id in parts:
+                for version, actions in child.details.get("semantic_contracts", {}).items():
+                    contracts[version].update(actions)
+        details = composite.details
+        if any(contracts.values()):
+            details = {**details, "semantic_contracts": contracts}
+        kept.append(replace(composite, parts=parts, details=details))
     return kept + [replace(c, covered_by=owner[c.id]) if c.id in owner else c for c in changes]
 
 
@@ -169,7 +177,7 @@ class _Finder:
                 for r in self.new.outgoing(pair.new_key)
                 if (r.type, r.role) == ("AND", "SPLIT")
             }
-            if bool(was) == bool(now):
+            if bool(was) == bool(now) or self._or_split_on_other_side(pair, bool(now)):
                 continue
             kind = "PARALLELIZE" if now else "SERIALIZE"
             branches = sorted(now) if now else sorted(was)
@@ -191,6 +199,13 @@ class _Finder:
                 )
             )
         return found
+
+    def _or_split_on_other_side(self, pair: MatchPair, parallel_now: bool) -> bool:
+        """AND turned into OR, or back: the branches could run side by side before and still can,
+        only which of them must run changed. That is a relation type change, not a change of
+        order, and the atomic RELATION_TYPE_CHANGED says so."""
+        graph, key = (self.old, pair.old_key) if parallel_now else (self.new, pair.new_key)
+        return any((r.type, r.role) == ("OR", "SPLIT") for r in graph.outgoing(key))
 
     def branch_changes(self) -> list[Change]:
         found = []

@@ -46,7 +46,12 @@ def test_rename_keeps_identity_and_is_reported_once() -> None:
 
     (change,) = result.changes
     assert change.type == "ACTIVITY_RENAMED"
-    assert change.details == {"from": "Review purchase request", "to": "Approve purchase request"}
+    assert change.details == {
+        "from": "Review purchase request",
+        "to": "Approve purchase request",
+        "activity_type": "userTask",
+        "variant": "user",  # which checklist applied
+    }
     assert change.summary == 'Renamed "Review purchase request" to "Approve purchase request".'
 
 
@@ -61,7 +66,12 @@ def test_moving_a_task_to_another_lane_is_an_actor_change() -> None:
 
     (change,) = diff_xml(P2P, new).changes
     assert change.type == "ACTOR_CHANGED"
-    assert change.details == {"from": "Admin", "to": "Operator"}
+    assert change.details == {
+        "from": "Admin",
+        "to": "Operator",
+        "activity_type": "userTask",
+        "variant": "user",
+    }
     assert {item.layer for item in change.checklist} >= {"api", "ui", "test"}
 
 
@@ -216,6 +226,27 @@ def test_running_two_steps_side_by_side_is_parallelize() -> None:
     assert set(change.details["branches"]) == {"B", "C"}
     assert not of_type(diff_xml(parallel, SEQUENCE), "PARALLELIZE")
     assert of_type(diff_xml(parallel, SEQUENCE), "SERIALIZE")
+
+
+def test_a_parallel_split_made_inclusive_is_a_type_change_not_serialize() -> None:
+    # The branches of an OR split can still run side by side; what changes is which must run.
+    parallel = bpmn(
+        [
+            ("A", "task", "Receive order"),
+            ("p", "parallelGateway", ""),
+            ("B", "task", "Pick items"),
+            ("C", "task", "Print label"),
+            ("q", "parallelGateway", ""),
+            ("D", "task", "Ship"),
+        ],
+        [("A", "p"), ("p", "B"), ("p", "C"), ("B", "q"), ("C", "q"), ("q", "D")],
+    )
+    inclusive = parallel.replace(b"parallelGateway", b"inclusiveGateway")
+
+    for old, new in ((parallel, inclusive), (inclusive, parallel)):
+        result = diff_xml(old, new)
+        assert not of_type(result, "SERIALIZE") and not of_type(result, "PARALLELIZE")
+        assert [c for c in of_type(result, "RELATION_TYPE_CHANGED") if c.covered_by is None]
 
 
 def test_swapping_two_steps_is_a_move() -> None:
