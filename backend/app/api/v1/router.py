@@ -8,6 +8,7 @@ from app.api.v1 import (
     jobs,
     llm,
     mapping,
+    plan_bpmn,
     plans,
     processes,
     project_plans,
@@ -24,5 +25,6 @@ api_router.include_router(jobs.router)
 api_router.include_router(mapping.router)
 api_router.include_router(llm.router)
 api_router.include_router(plans.router)
+api_router.include_router(plan_bpmn.router)
 api_router.include_router(project_plans.router)
 api_router.include_router(eval_report.router)

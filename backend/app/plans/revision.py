@@ -166,8 +166,7 @@ class RevisionService:
             )
         ctx.update("saving", 0.97, "Saving the new version")
         plan = _with_turn(outcome.plan, outcome, classifier)
-        plan = plan.model_copy(update={"version": await self._plans.next_version(base.process_id)})
-        await self._plans.add(plan)
+        plan = await self._planning.save(plan)  # the next version, with its BPMN
         difference = compare(base, plan)
         return await self._reply(
             asked,

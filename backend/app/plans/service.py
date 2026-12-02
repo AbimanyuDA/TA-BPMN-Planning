@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from app.agents.planner.graph import (
@@ -34,6 +34,7 @@ from app.plans.models import (
     Finding,
     Notice,
     Plan,
+    PlanBpmn,
     PlanLayer,
     PlanListItem,
     PlanRequest,
@@ -55,6 +56,10 @@ def plan_job_kind(process_id: str) -> str:
 
 class PlanRepository(Protocol):
     async def add(self, plan: Plan) -> None: ...
+
+    async def keep_bpmn(self, plan_id: str, before: str | None, after: str | None) -> None: ...
+
+    async def bpmn(self, plan_id: str) -> PlanBpmn | None: ...
 
     async def next_version(self, process_id: str) -> int: ...
 
@@ -218,7 +223,36 @@ class PlanService:
         """Stores a plan as the process's next version."""
         plan = plan.model_copy(update={"version": await self._plans.next_version(plan.process_id)})
         await self._plans.add(plan)
+        await self._plans.keep_bpmn(plan.id, *await self._versions_of(plan))
         return plan
+
+    async def bpmn(self, plan_id: str) -> PlanBpmn:
+        """The BPMN a plan was made from. A plan made before it was kept borrows the process's
+        current baseline or draft, as long as that is still the version it was made from."""
+        plan = await self.get(plan_id)
+        kept = await self._plans.bpmn(plan_id)
+        if kept is not None and kept.before is not None and kept.after is not None:
+            return kept
+        before, after = await self._versions_of(plan)
+        return PlanBpmn(
+            before=kept.before if kept and kept.before else before,
+            after=kept.after if kept and kept.after else after,
+        )
+
+    async def _versions_of(self, plan: Plan) -> tuple[str | None, str | None]:
+        """The process's baseline and draft, each only while its hash is the plan's."""
+
+        async def version(kind: Literal["baseline", "draft"], wanted: str) -> str | None:
+            try:
+                xml = await self._processes.xml(plan.process_id, kind)
+            except NotFound:
+                return None
+            return xml if hashlib.sha256(xml.encode()).hexdigest() == wanted else None
+
+        return (
+            await version("baseline", plan.bpmn_from_hash),
+            await version("draft", plan.bpmn_to_hash),
+        )
 
     async def unchanged(self, run: PreparedRun) -> Plan | None:
         """The newest original plan, when it was made from exactly this input: the same BPMN,

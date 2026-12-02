@@ -70,6 +70,10 @@ class ChangeRef(Frozen):
     type: str
     summary: str
     needs_human: bool
+    # The BPMN ids of the element before and after, to colour the plan's diagram; None for
+    # plans made before they were kept.
+    old_key: str | None = None
+    new_key: str | None = None
     # Only what the plan page needs to draw a decision or a note; empty for old plans.
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
@@ -102,8 +106,17 @@ class ChangeRef(Frozen):
             type=change.type,
             summary=change.summary,
             needs_human=change.needs_human,
+            old_key=change.old_key,
+            new_key=change.new_key,
             details={k: change.details[k] for k in keep if k in change.details},
         )
+
+
+class PlanBpmn(BaseModel):
+    """The baseline and draft XML a plan was made from; None where it was not kept."""
+
+    before: str | None
+    after: str | None
 
 
 class ChecklistCoverage(Frozen):

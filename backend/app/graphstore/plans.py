@@ -7,7 +7,7 @@ from neo4j import exceptions as neo4j_errors
 
 from app.core.errors import Conflict
 from app.graphstore.driver import GraphStore
-from app.plans.models import Plan, PlanListItem
+from app.plans.models import Plan, PlanBpmn, PlanListItem
 
 
 class Neo4jPlanRepository:
@@ -37,6 +37,29 @@ class Neo4jPlanRepository:
             raise Conflict(
                 "The process was deleted while its plan was being made.", code="PROCESS_NOT_FOUND"
             )
+
+    async def keep_bpmn(self, plan_id: str, before: str | None, after: str | None) -> None:
+        """Kept beside the plan JSON, not in it, so reading a plan stays small."""
+        await self._graph.write(
+            """
+            MATCH (p:Plan {id: $id})
+            SET p.bpmn_before = coalesce($before, p.bpmn_before),
+                p.bpmn_after = coalesce($after, p.bpmn_after)
+            """,
+            id=plan_id,
+            before=before,
+            after=after,
+        )
+
+    async def bpmn(self, plan_id: str) -> PlanBpmn | None:
+        result = await self._graph.read(
+            "MATCH (p:Plan {id: $id}) RETURN p.bpmn_before AS before, p.bpmn_after AS after",
+            id=plan_id,
+        )
+        if not result.records:
+            return None
+        record = result.records[0]
+        return PlanBpmn(before=record["before"], after=record["after"])
 
     async def next_version(self, process_id: str) -> int:
         result = await self._graph.read(

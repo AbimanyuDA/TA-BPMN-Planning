@@ -299,6 +299,7 @@ Plan = {
 | POST | `/processes/{id}/plans` | `202 Job` (kind `plan:{process_id}`); `409 NO_DRAFT`, `409 NO_CHANGES`, `409 INDEX_MISSING`, `409 PLAN_BLOCKED` with `details.blockers: [{ kind, id, message }]`, `503 LLM_NOT_CONFIGURED` |
 | GET | `/processes/{id}/plans` | `200 { items: [{ id, version, parent_version, status, created_at, steps, changes, missing }], job }` |
 | GET | `/plans/{id}` | `200 Plan`; `404 PLAN_NOT_FOUND` |
+| GET | `/plans/{id}/bpmn` | `200 { before, after }`: the baseline and draft XML the plan was made from, kept when the plan was saved. A plan saved before they were kept gets the process's current baseline or draft while its hash still matches, otherwise `null`; `404 PLAN_NOT_FOUND` |
 | GET | `/plans/{id}/markdown` | `200 text/markdown`, the plan rendered from its JSON |
 
 ### Revision thread
