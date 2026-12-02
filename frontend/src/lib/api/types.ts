@@ -126,11 +126,19 @@ export interface ChecklistItem {
 export type ChangeCategory = "node" | "relation" | "data" | "actor" | "composite";
 
 /** A BPMN change as a plan keeps it; `details` holds only what is needed to draw a decision. */
+export interface PlanBpmn {
+  before: string | null;
+  after: string | null;
+}
+
 export interface PlanChange {
   id: string;
   type: string;
   summary: string;
   needs_human: boolean;
+  /** BPMN ids of the element before and after; missing for plans made before they were kept. */
+  old_key?: string | null;
+  new_key?: string | null;
   details?: Record<string, unknown>;
 }
 

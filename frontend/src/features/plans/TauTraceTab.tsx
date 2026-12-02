@@ -5,25 +5,14 @@ import { Tag, type TagTone } from "@/components/ui/Tag";
 import { TauStages } from "@/features/tau/TauStages";
 import { tauText } from "@/features/tau/tauText";
 import type { StackKind } from "@/lib/api/stacks";
-import type { Plan, PlanStep } from "@/lib/api/types";
+import type { Plan } from "@/lib/api/types";
 import { t } from "@/messages/en";
+import { StepLink } from "./StepLink";
 import { tauTrace, type TauTraceEntry } from "./tauTrace";
 
 const text = tauText.trace;
 const STATUS_TONE: Record<string, TagTone> = { addressed: "success", not_applicable: "neutral", missing: "error" };
 const isKind = (value: string | null): value is StackKind => value === "XOR-AND" || value === "XOR-OR" || value === "AND-OR";
-
-function StepLink({ step }: { step: PlanStep }) {
-  return (
-    <li className="text-small">
-      <Link to={`?tab=steps#step-${step.id}`} className="font-mono font-semibold text-link hover:underline">
-        {step.id}
-      </Link>{" "}
-      <span className="text-ink">{step.title}</span>
-      <span className="block break-all font-mono text-code text-ink-3">{step.target.path}</span>
-    </li>
-  );
-}
 
 function Entry({ entry }: { entry: TauTraceEntry }) {
   const kind = isKind(entry.kind) ? tauText.kind[entry.kind] : null;

@@ -5,7 +5,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "re
 import type BaseViewer from "bpmn-js/lib/BaseViewer";
 import { cn } from "@/lib/cn";
 
-export type MarkerKind = "added" | "changed" | "review" | "mapped" | "partial" | "unmapped" | "selected" | "tau";
+export type MarkerKind = "added" | "changed" | "removed" | "review" | "mapped" | "partial" | "unmapped" | "selected" | "tau";
 
 export interface BpmnCanvasHandle {
   focus: (elementId: string) => void;
@@ -88,6 +88,7 @@ function fitReadable(canvas: Canvas, editing: boolean) {
 const MARKER_CLASS: Record<MarkerKind, string> = {
   added: "cp-added",
   changed: "cp-changed",
+  removed: "cp-removed",
   review: "cp-review",
   mapped: "cp-mapped",
   partial: "cp-partial",

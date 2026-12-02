@@ -5,6 +5,7 @@ import {
   createPlan,
   createProjectPlan,
   getPlan,
+  getPlanBpmn,
   getPlanHistory,
   getPlanThread,
   getProjectPlan,
@@ -17,6 +18,7 @@ import type { PlanRequest, PlanThread } from "./types";
 export const planKeys = {
   list: (processId: string) => ["processes", processId, "plans"] as const,
   plan: (planId: string) => ["plans", planId] as const,
+  bpmn: (planId: string) => ["plans", planId, "bpmn"] as const,
   // One thread per process; keyed by process so every version's page shares it.
   thread: (processId: string) => ["processes", processId, "plan-thread"] as const,
   compare: (planId: string, otherId: string) => ["plans", planId, "compare", otherId] as const,
@@ -31,6 +33,11 @@ export function usePlans(processId: string) {
     queryFn: () => listPlans(processId),
     refetchInterval: (query) => (isRunning(query.state.data?.job) ? 4000 : false),
   });
+}
+
+/** A plan's BPMN never changes once kept, so it is fetched once. */
+export function usePlanBpmn(planId: string) {
+  return useQuery({ queryKey: planKeys.bpmn(planId), queryFn: () => getPlanBpmn(planId), staleTime: Infinity });
 }
 
 export function usePlan(planId: string) {

@@ -3,6 +3,7 @@ import { request } from "./client";
 import type {
   Job,
   Plan,
+  PlanBpmn,
   PlanComparison,
   PlanHistoryItem,
   PlanListItem,
@@ -25,6 +26,11 @@ export function listPlans(processId: string): Promise<{ items: PlanListItem[]; j
 
 export function getPlan(planId: string): Promise<Plan> {
   return request<Plan>(`/plans/${enc(planId)}`);
+}
+
+/** The baseline and draft XML the plan was made from; null where it was not kept. */
+export function getPlanBpmn(planId: string): Promise<PlanBpmn> {
+  return request<PlanBpmn>(`/plans/${enc(planId)}/bpmn`);
 }
 
 /** The rendered Markdown, fetched as text for download. */

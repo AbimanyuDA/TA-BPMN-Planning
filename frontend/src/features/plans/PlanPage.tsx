@@ -27,12 +27,13 @@ import { PlanOverview } from "./PlanOverview";
 import { PlanTrace } from "./PlanTrace";
 import { RevisionPanel } from "./RevisionPanel";
 import { StepCard } from "./StepCard";
+import { PlanDiagramTab } from "./PlanDiagramTab";
 import { TauTrace } from "./TauTraceTab";
 import { tauTrace } from "./tauTrace";
 import { groupByService } from "./services";
 
-type Tab = "overview" | "tau" | "steps" | "files" | "trace" | "compare";
-const TABS: Tab[] = ["overview", "tau", "steps", "files", "trace", "compare"];
+type Tab = "overview" | "diagram" | "tau" | "steps" | "files" | "trace" | "compare";
+const TABS: Tab[] = ["overview", "diagram", "tau", "steps", "files", "trace", "compare"];
 
 export function PlanPage() {
   const { planId = "" } = useParams();
@@ -158,7 +159,7 @@ function PlanView({ plan }: { plan: Plan }) {
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0">
-          {/* Six tabs do not fit a phone; the row scrolls instead of widening the page. */}
+          {/* The tabs do not fit a phone; the row scrolls instead of widening the page. */}
           <div className="-mx-1 overflow-x-auto px-1 pb-1">
             <SegmentedTabs
               tabs={tabs.map((value) => ({ value, label: value === "tau" ? `${t.plans.tabs.tau} · ${tauChanges}` : t.plans.tabs[value] }))}
@@ -171,6 +172,7 @@ function PlanView({ plan }: { plan: Plan }) {
 
           <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
             {tab === "overview" && <PlanOverview plan={plan} />}
+            {tab === "diagram" && <PlanDiagramTab plan={plan} />}
             {tab === "tau" && <TauTrace plan={plan} projectId={process.data?.project_id} />}
             {tab === "steps" && <Steps plan={plan} />}
             {tab === "files" && process.data && (

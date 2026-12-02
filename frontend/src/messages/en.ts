@@ -569,7 +569,7 @@ export const t = {
     status: { complete: "Complete", partial: "Partial" } as Record<string, string>,
     partialNote: "Part of the run did not finish; see the validator notes.",
     counts: (steps: number, changes: number) => `${steps} steps for ${changes} ${changes === 1 ? "change" : "changes"}`,
-    tabs: { overview: "Overview", tau: "τ trace", steps: "Steps by service", files: "Files", trace: "Agent trace", compare: "Compare" },
+    tabs: { overview: "Overview", diagram: "Diagram", tau: "τ trace", steps: "Steps by service", files: "Files", trace: "Agent trace", compare: "Compare" },
     tabsLabel: "Plan sections",
     summary: "Summary",
     changes: "BPMN changes",
