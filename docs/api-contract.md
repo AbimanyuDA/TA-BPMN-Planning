@@ -116,7 +116,8 @@ BpmnFile = { path: string, processes: { id, name, level: 0..3 | null }[], error:
 | GET | `/processes/{id}/graph?version=…` | | `200 { activity_graph, gateway_rules, warnings }` |
 | PUT | `/processes/{id}/draft` | `{ xml }` | `200 Process` |
 | DELETE | `/processes/{id}/draft` | | `200 Process` (draft removed) |
-| POST | `/processes/{id}/diff` | `{ to_xml, confirmed?: {old: new}, rejected?: [old, new][] }` | `200 DiffResult`; nothing is stored |
+| POST | `/processes/{id}/diff` | `{ to_xml, confirmed?: {old: new}, rejected?: [old, new][], stack_handling?: "full" \| "generic" }` | `200 DiffResult`; nothing is stored. `stack_handling` overrides the setting for this diff only (the ablation) |
+| POST | `/processes/{id}/stacks` | `{ xml }` | `200 { handling, stacks, taus, counts }`: the invisible non-prime tasks (τ) of the given XML, each with its gateways, flows, branches per block and obligations |
 
 Errors: `PROCESS_EXISTS` (409, `details.process_id`), `PROCESS_NOT_IN_FILE` (422, `details.available`),
 `PATH_OUTSIDE_PROJECT`, `FILE_NOT_FOUND`, `FILE_NOT_READABLE`, and the BPMN codes `BPMN_INVALID_XML`,

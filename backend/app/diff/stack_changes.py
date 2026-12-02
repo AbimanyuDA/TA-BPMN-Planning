@@ -28,7 +28,7 @@ _BLOCK = {
 
 
 @dataclass(frozen=True)
-class _Unit:
+class StackUnit:
     """One stack: the SPLIT-side task (two for AND-OR) and the gateways it stands between."""
 
     id: str
@@ -39,7 +39,7 @@ class _Unit:
 
 
 def stack_changes(old: ActivityGraph, new: ActivityGraph, matching: Matching) -> list[Change]:
-    old_units, new_units = _units(old), _units(new)
+    old_units, new_units = stack_units(old), stack_units(new)
     old_by_tau = {tau: unit for unit in old_units for tau in unit.taus}
     paired_old: set[str] = set()
     changes: list[Change] = []
@@ -53,7 +53,7 @@ def stack_changes(old: ActivityGraph, new: ActivityGraph, matching: Matching) ->
             None,
         )
         if before is None:
-            changes.append(_formed(new, unit))
+            changes.append(formed_change(new, unit))
             continue
         paired_old.add(before.id)
         changes += _compared(old, new, before, unit, matching)
@@ -61,9 +61,9 @@ def stack_changes(old: ActivityGraph, new: ActivityGraph, matching: Matching) ->
     return changes
 
 
-def _units(graph: ActivityGraph) -> list[_Unit]:
+def stack_units(graph: ActivityGraph) -> list[StackUnit]:
     by_outer: dict[str, list[str]] = {}
-    units: list[_Unit] = []
+    units: list[StackUnit] = []
     for activity in graph.activities:
         stack = activity.stack
         if stack is None or stack.side != "SPLIT":
@@ -72,12 +72,12 @@ def _units(graph: ActivityGraph) -> list[_Unit]:
             by_outer.setdefault(stack.outer, []).append(activity.key)
         else:
             units.append(
-                _Unit(activity.key, stack.kind, (activity.key,), stack.outer, (stack.inner,))
+                StackUnit(activity.key, stack.kind, (activity.key,), stack.outer, (stack.inner,))
             )
     for outer, taus in by_outer.items():
         ordered = tuple(sorted(taus))
         inner = tuple(_stack_of(graph, t).inner for t in ordered)
-        units.append(_Unit(f"AND-OR:{outer}", "AND-OR", ordered, outer, inner))
+        units.append(StackUnit(f"AND-OR:{outer}", "AND-OR", ordered, outer, inner))
     return sorted(units, key=lambda u: u.id)
 
 
@@ -116,7 +116,7 @@ _SYSTEM_TASKS = frozenset(
 )
 
 
-def _details(graph: ActivityGraph, unit: _Unit, **extra: object) -> dict[str, object]:
+def _details(graph: ActivityGraph, unit: StackUnit, **extra: object) -> dict[str, object]:
     branches = _branches(graph, unit.taus)
     return {
         "stack": unit.kind,
@@ -153,7 +153,7 @@ def _change(
     )
 
 
-def _formed(graph: ActivityGraph, unit: _Unit) -> Change:
+def formed_change(graph: ActivityGraph, unit: StackUnit) -> Change:
     details = _details(graph, unit)
     names = details["branches"]
     assert isinstance(names, list)
@@ -167,7 +167,7 @@ def _formed(graph: ActivityGraph, unit: _Unit) -> Change:
     )
 
 
-def _dissolved(graph: ActivityGraph, unit: _Unit) -> Change:
+def _dissolved(graph: ActivityGraph, unit: StackUnit) -> Change:
     details = _details(graph, unit)
     names = details["branches"]
     assert isinstance(names, list)
@@ -182,7 +182,7 @@ def _dissolved(graph: ActivityGraph, unit: _Unit) -> Change:
 
 
 def _compared(
-    old: ActivityGraph, new: ActivityGraph, before: _Unit, after: _Unit, matching: Matching
+    old: ActivityGraph, new: ActivityGraph, before: StackUnit, after: StackUnit, matching: Matching
 ) -> list[Change]:
     old_branches = _branches(old, before.taus)
     new_branches = _branches(new, after.taus)

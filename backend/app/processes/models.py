@@ -84,3 +84,12 @@ class DiffRequest(BaseModel):
     to_xml: Annotated[str, StringConstraints(min_length=1, max_length=5 * 1024 * 1024)]
     confirmed: dict[str, str] = Field(default_factory=dict)
     rejected: list[tuple[str, str]] = Field(default_factory=list)
+    # Overrides the STACK_HANDLING setting for this diff only, so the ablation can be shown next
+    # to the full method without a restart.
+    stack_handling: Literal["full", "generic"] | None = None
+
+
+class StacksRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    xml: Annotated[str, StringConstraints(min_length=1, max_length=5 * 1024 * 1024)]

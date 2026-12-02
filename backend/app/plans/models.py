@@ -83,7 +83,20 @@ class ChangeRef(Frozen):
             "NOTE_CHANGED": ("element", "on", "from", "to"),
         }.get(change.type, ("notes",))
         if change.type.startswith("STACK_"):
-            keep = ("stack", "outer", "inner", "from", "to", "parent")
+            keep = (
+                "stack",
+                "outer",
+                "inner",
+                "from",
+                "to",
+                "parent",
+                # The branches of each block, so the τ trace can name them.
+                "parallel_branches",
+                "chosen_branches",
+                "branches_added",
+                "branches_removed",
+                "system_block",
+            )
         return cls(
             id=change.id,
             type=change.type,

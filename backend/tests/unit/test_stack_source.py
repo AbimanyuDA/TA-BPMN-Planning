@@ -24,6 +24,16 @@ def test_a_stack_change_keeps_the_gateways_it_comes_from() -> None:
     assert (change.details["outer"], change.details["inner"]) == ("x1", "g1")
 
 
+def test_a_stack_change_keeps_the_branches_of_each_block_for_the_tau_trace() -> None:
+    formed = ref(long_leave(None), long_leave("parallelGateway"))
+    retyped = ref(long_leave("parallelGateway"), long_leave("inclusiveGateway"))
+
+    assert sorted(formed.details["parallel_branches"]) == ["Setujui atasan", "Verifikasi HRD"]  # type: ignore[arg-type]
+    assert formed.details["chosen_branches"] == []
+    assert formed.details["system_block"] is False
+    assert sorted(retyped.details["chosen_branches"]) == ["Setujui atasan", "Verifikasi HRD"]  # type: ignore[arg-type]
+
+
 def test_the_source_names_the_stack_and_its_two_gateways() -> None:
     formed = ref(long_leave(None), long_leave("parallelGateway"))
     retyped = ref(long_leave("parallelGateway"), long_leave("inclusiveGateway"))

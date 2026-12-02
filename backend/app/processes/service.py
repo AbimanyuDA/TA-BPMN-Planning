@@ -13,6 +13,7 @@ from app.bpmn.activity_graph import ActivityGraph, build_activity_graph
 from app.bpmn.model import BpmnProcess
 from app.bpmn.parser import bpmn_text, parse_bpmn
 from app.bpmn.relations import GatewayRule, classify_relations
+from app.bpmn.stack_overview import StackOverview, stack_overview
 from app.core.errors import Conflict, InvalidInput, NotFound
 from app.core.keyed_locks import KeyedLocks
 from app.diff.differ import DiffResult, diff_processes
@@ -221,11 +222,14 @@ class ProcessService:
         def compare() -> DiffResult:
             old, old_warnings = _pick(baseline, process.bpmn_process_id)
             new, new_warnings = _pick(edited, process.bpmn_process_id)
+            match = self._match
+            if request.stack_handling is not None:
+                match = replace(match, stack_handling=request.stack_handling)
             result = diff_processes(
                 old,
                 new,
                 self._embedder,
-                self._match,
+                match,
                 confirmed=request.confirmed,
                 rejected=request.rejected,
             )
@@ -236,6 +240,18 @@ class ProcessService:
         # would otherwise pile up work in the thread pool.
         async with self._diff_locks.get(process_id):
             return await to_thread.run_sync(compare)
+
+    async def stacks(self, process_id: str, xml: str) -> StackOverview:
+        """The invisible non-prime tasks of the given XML, which may be an unsaved edit."""
+        process = await self.get(process_id)
+        raw = xml.encode("utf-8")
+        handling = self._match.stack_handling
+
+        def build() -> StackOverview:
+            bpmn_process, _ = _pick(raw, process.bpmn_process_id)
+            return stack_overview(bpmn_process, handling)
+
+        return await to_thread.run_sync(build)
 
     def _version(
         self,

@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from app.api.deps import get_app_settings, get_graph
 from app.api.v1.projects import get_project_service
+from app.bpmn.stack_overview import StackOverview
 from app.core.config import Settings
 from app.core.keyed_locks import KeyedLocks
 from app.diff.differ import DiffResult
@@ -20,6 +21,7 @@ from app.processes.models import (
     Process,
     ProcessCreate,
     ProcessUpdate,
+    StacksRequest,
     VersionKind,
 )
 from app.processes.process_map import ProcessMap
@@ -141,3 +143,11 @@ async def discard_draft(process_id: str, service: Service) -> Process:
 )
 async def diff(process_id: str, body: DiffRequest, service: Service) -> DiffResult:
     return await service.diff(process_id, body)
+
+
+@router.post(
+    "/processes/{process_id}/stacks",
+    summary="Invisible non-prime tasks (τ) in the given BPMN, which may be an unsaved edit",
+)
+async def stacks(process_id: str, body: StacksRequest, service: Service) -> StackOverview:
+    return await service.stacks(process_id, body.xml)
