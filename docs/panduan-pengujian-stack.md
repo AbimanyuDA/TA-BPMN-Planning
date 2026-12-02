@@ -128,12 +128,17 @@ sama, **Tandai di kalender tim**, di cabang Disetujui. Yang berbeda hanya cara m
 | v4 | `4-kontrol` | Dicatat lalu ditandai, berurutan | tidak ada | tidak ada |
 
 1. Buka proyek **Simple Cuti (studi kasus τ)**, lalu proses **Permintaan cuti**, lalu daftar plan.
-2. Buka plan v1, tab **τ trace**. Di sana terlihat τ di BPMN, artinya, butir yang wajib dijaga
-   kode, dan langkah plan yang mengerjakannya.
-3. Buka plan v2 dan bandingkan. BPMN-nya hanya berbeda di tipe gateway, tetapi butir yang wajib
+2. Buka plan v1, tab **Diagram**. Kanvas menunjukkan BPMN sesudah perubahan: hijau untuk elemen
+   baru, kuning untuk yang berubah, ungu untuk gateway τ. Pilihan **Before** menunjukkan BPMN
+   sebelum perubahan, dengan elemen yang dihapus berwarna merah. Klik elemen berwarna, atau salah
+   satu perubahan di daftar di bawah kanvas, untuk melihat perubahan di elemen itu dan langkah plan
+   yang menanganinya.
+3. Masih di plan v1, buka tab **τ trace**. Di sana terlihat τ di BPMN, artinya, butir yang wajib
+   dijaga kode, dan langkah plan yang mengerjakannya.
+4. Buka plan v2 dan bandingkan. BPMN-nya hanya berbeda di tipe gateway, tetapi butir yang wajib
    dijaga dan langkah plan-nya berbeda.
-4. Buka plan v4. Plan ini tidak punya tab **τ trace**, karena BPMN-nya tidak punya τ.
-5. Untuk melihat diagramnya, buka proses, klik **Open BPMN file**, lalu pilih file draft di folder
+5. Buka plan v4. Plan ini tidak punya tab **τ trace**, karena BPMN-nya tidak punya τ.
+6. Untuk mengedit diagramnya, buka proses, klik **Open BPMN file**, lalu pilih file draft di folder
    studi kasus. Panel **Invisible tasks (τ)** menunjukkan τ-nya, dan **Compare without τ
    handling** di tab **Changes** menunjukkan apa yang hilang tanpa penanganan τ. Setelah selesai,
    klik **Discard draft**.
