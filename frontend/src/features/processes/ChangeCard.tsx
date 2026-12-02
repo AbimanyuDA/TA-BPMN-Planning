@@ -5,6 +5,7 @@ import { Tag } from "@/components/ui/Tag";
 import type { Change, ChecklistLayer } from "@/lib/api/types";
 import { cn } from "@/lib/cn";
 import { t } from "@/messages/en";
+import { StackChangeDetail } from "@/features/tau/StackChangeDetail";
 import { DecisionBranches } from "./DecisionBranches";
 import { decisionOf } from "./decision";
 import { NoteChange, NotesQuote } from "./NoteChange";
@@ -23,16 +24,18 @@ export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
   const bodyId = useId();
   const decision = decisionOf(change);
   const wholeDecision = change.type === "ADD_DECISION" || change.type === "REMOVE_DECISION";
-  // A new decision is shown at its gateway; anything else at its step.
+  const stack = change.type.startsWith("STACK_");
+  // A new decision is shown at its gateway, a τ change at its choice; anything else at its step.
   const step = change.new_key && !change.new_key.startsWith("tau:") ? change.new_key : null;
+  const choice = stack && typeof change.details.outer === "string" ? change.details.outer : null;
   const noteOn = change.type === "NOTE_CHANGED" && typeof change.details.element === "string" ? change.details.element : null;
-  const target = change.type === "ADD_DECISION" && decision?.gateway ? decision.gateway : (noteOn ?? step);
+  const target = change.type === "ADD_DECISION" && decision?.gateway ? decision.gateway : (choice ?? noteOn ?? step);
   const checklist = [...change.checklist].sort(
     (a, b) => LAYER_ORDER.indexOf(a.layer) - LAYER_ORDER.indexOf(b.layer),
   );
 
   return (
-    <li className={cn("rounded-card border bg-white", change.needs_human ? "border-error-border" : "border-line")}>
+    <li className={cn("rounded-card border bg-white", change.needs_human ? "border-error-border" : stack ? "border-tau-border" : "border-line")}>
       <div className="flex items-start gap-2 p-3">
         <button
           type="button"
@@ -48,7 +51,7 @@ export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
           />
           <span className="min-w-0">
             <span className="flex flex-wrap items-center gap-1.5">
-              <Tag tone={change.category === "composite" ? "info" : "neutral"}>
+              <Tag tone={stack ? "tau" : change.category === "composite" ? "info" : "neutral"}>
                 {t.changeTypes[change.type] ?? change.type}
               </Tag>
               {change.needs_human && <Tag tone="error">{t.changes.needsDecision}</Tag>}
@@ -80,6 +83,11 @@ export function ChangeCard({ change, parts, onShow }: ChangeCardProps) {
           ) : (
             <NotesQuote notes={notesIn(change.details, "notes")} />
           )}
+        </div>
+      )}
+      {stack && (
+        <div className="-mt-1 px-3 pb-3">
+          <StackChangeDetail type={change.type} details={change.details} />
         </div>
       )}
       {decision && (

@@ -23,12 +23,19 @@ import { t } from "@/messages/en";
 import { BpmnCanvas, type BpmnCanvasHandle } from "./BpmnCanvas";
 import { bpmnFileProblem } from "./bpmnFile";
 import { PlanBar } from "@/features/plans/PlanBar";
+import { AblationDialog } from "@/features/tau/AblationDialog";
+import { TauPanel } from "@/features/tau/TauPanel";
+import { mergeMarkers, tauMarkers } from "@/features/tau/tauMarkers";
+import { tauText } from "@/features/tau/tauText";
+import { useStacks } from "@/features/tau/useStacks";
+import type { StackInfo } from "@/lib/api/stacks";
 import { ChangesPanel } from "./ChangesPanel";
 import { LeaveGuard } from "./LeaveGuard";
 import { markersFor } from "./markers";
 import { useLiveDiff } from "./useLiveDiff";
 
 type Tab = "edit" | "baseline";
+type AsideTab = "changes" | "tau";
 
 export function ProcessPage() {
   const { processId = "" } = useParams();
@@ -72,6 +79,10 @@ function Workspace({ process }: { process: Process }) {
   // A diagram opened from a file is an edit: once bpmn-js has imported it, it is what Save stores.
   const [openedFile, setOpenedFile] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
+  // A process with no draft yet opens on its τ: what the method recognises before any edit.
+  const [asideTab, setAsideTab] = useState<AsideTab>(process.draft ? "changes" : "tau");
+  const [focusedStack, setFocusedStack] = useState<string | null>(null);
+  const [comparing, setComparing] = useState(false);
   const canvas = useRef<BpmnCanvasHandle>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -80,7 +91,20 @@ function Workspace({ process }: { process: Process }) {
   const currentXml = editedXml ?? editorXml;
   const dirty = editedXml !== null && editedXml !== (savedXml ?? importedXml);
   const live = useLiveDiff(process.id, currentXml);
-  const markers = useMemo(() => (live.diff ? markersFor(live.diff) : {}), [live.diff]);
+  const stacks = useStacks(process.id, currentXml);
+  const baselineStacks = useStacks(process.id, baseline.data ?? null);
+  const tau = useMemo(() => tauMarkers(stacks.overview, focusedStack), [stacks.overview, focusedStack]);
+  const baselineTau = useMemo(() => tauMarkers(baselineStacks.overview, null), [baselineStacks.overview]);
+  const markers = useMemo(() => mergeMarkers(tau.markers, live.diff ? markersFor(live.diff) : {}), [tau.markers, live.diff]);
+
+  function focusStack(stack: StackInfo) {
+    const next = focusedStack === stack.id ? null : stack.id;
+    setFocusedStack(next);
+    if (next) {
+      selectTab("edit");
+      canvas.current?.focus(stack.outer.id);
+    }
+  }
 
   const save = useSaveDraft(process.id);
   const discard = useDiscardDraft(process.id);
@@ -204,6 +228,7 @@ function Workspace({ process }: { process: Process }) {
                 xml={editorXml}
                 mode="edit"
                 markers={markers}
+                badges={tau.badges}
                 onChange={setEditedXml}
                 onReady={(xml) => (openedFile ? setEditedXml(xml) : setImportedXml(xml))}
                 onError={setImportError}
@@ -213,21 +238,40 @@ function Workspace({ process }: { process: Process }) {
           )}
           {baseline.data && (
             <TabPanel id="baseline" active={tab === "baseline"}>
-              <BpmnCanvas xml={baseline.data} mode="view" label={t.workspace.canvasBaseline} />
+              <BpmnCanvas xml={baseline.data} mode="view" markers={baselineTau.markers} badges={baselineTau.badges} label={t.workspace.canvasBaseline} />
             </TabPanel>
           )}
         </div>
         <aside className="flex max-h-[calc(100dvh-280px)] min-h-[520px] flex-col overflow-hidden rounded-card border border-line bg-gray-25">
-          <ChangesPanel
-            diff={live.diff}
-            comparing={live.comparing}
-            error={live.error}
-            onDecide={live.decide}
-            onShow={(id) => {
-              selectTab("edit");
-              canvas.current?.focus(id);
-            }}
-          />
+          <div className="border-b border-line bg-white px-3 py-2">
+            <SegmentedTabs
+              tabs={[
+                { value: "tau", label: tauText.panel.tab },
+                { value: "changes", label: t.changes.title },
+              ]}
+              value={asideTab}
+              onChange={setAsideTab}
+              label={t.workspace.tabsLabel}
+              idPrefix="aside"
+            />
+          </div>
+          <div role="tabpanel" id={`aside-panel-${asideTab}`} aria-labelledby={`aside-tab-${asideTab}`} className="flex min-h-0 flex-1 flex-col">
+            {asideTab === "tau" ? (
+              <TauPanel stacks={stacks} focused={focusedStack} onFocus={focusStack} />
+            ) : (
+              <ChangesPanel
+                diff={live.diff}
+                comparing={live.comparing}
+                error={live.error}
+                onDecide={live.decide}
+                onShow={(id) => {
+                  selectTab("edit");
+                  canvas.current?.focus(id);
+                }}
+                onCompare={live.diff && !live.comparing ? () => setComparing(true) : undefined}
+              />
+            )}
+          </div>
         </aside>
       </div>
 
@@ -251,6 +295,9 @@ function Workspace({ process }: { process: Process }) {
           <p className="text-body">{t.workspace.discardBody}</p>
           {discardError && <Alert tone="error" title={discardError} className="mt-3" />}
         </Dialog>
+      )}
+      {comparing && live.diff && currentXml && (
+        <AblationDialog processId={process.id} xml={currentXml} decisions={live.decisions} full={live.diff} onClose={() => setComparing(false)} />
       )}
       <LeaveGuard dirty={dirty} />
     </>

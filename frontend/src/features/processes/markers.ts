@@ -24,6 +24,11 @@ export function markersFor(diff: DiffResult): Record<string, MarkerKind[]> {
     mark(change.new_key, ADDED_TYPES.has(change.type) ? "added" : "changed");
     if (change.type === "NOTE_CHANGED") mark(change.details.element, "changed"); // gateway notes have no key
     mark(change.details.gateway, "changed");
+    if (change.type.startsWith("STACK_") && change.type !== "STACK_DISSOLVED") {
+      // A τ has no shape; its stack shows at the choice and the block's gateways.
+      mark(change.details.outer, "changed");
+      for (const inner of [change.details.inner].flat()) mark(inner, "changed");
+    }
     if (change.needs_human) mark(change.new_key, "review");
   }
   for (const rule of diff.relations) {

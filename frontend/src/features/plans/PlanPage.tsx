@@ -27,10 +27,12 @@ import { PlanOverview } from "./PlanOverview";
 import { PlanTrace } from "./PlanTrace";
 import { RevisionPanel } from "./RevisionPanel";
 import { StepCard } from "./StepCard";
+import { TauTrace } from "./TauTraceTab";
+import { tauTrace } from "./tauTrace";
 import { groupByService } from "./services";
 
-type Tab = "overview" | "steps" | "files" | "trace" | "compare";
-const TABS: Tab[] = ["overview", "steps", "files", "trace", "compare"];
+type Tab = "overview" | "tau" | "steps" | "files" | "trace" | "compare";
+const TABS: Tab[] = ["overview", "tau", "steps", "files", "trace", "compare"];
 
 export function PlanPage() {
   const { planId = "" } = useParams();
@@ -55,8 +57,9 @@ function PlanView({ plan }: { plan: Plan }) {
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const items = versions.data?.items ?? [];
-  // Compare needs a second version; until there is one the tab is not offered.
-  const tabs = items.length > 1 ? TABS : TABS.filter((x) => x !== "compare");
+  // Compare needs a second version, the τ trace a τ change; until then the tab is not offered.
+  const tauChanges = tauTrace(plan).length;
+  const tabs = TABS.filter((x) => (x !== "compare" || items.length > 1) && (x !== "tau" || tauChanges > 0));
   const tab: Tab = tabs.includes(params.get("tab") as Tab) ? (params.get("tab") as Tab) : "overview";
   const [exportError, setExportError] = useState<string | null>(null);
   const done = plan.checklist_coverage.filter((c) => c.status === "addressed").length;
@@ -155,16 +158,20 @@ function PlanView({ plan }: { plan: Plan }) {
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0">
-          <SegmentedTabs
-            tabs={tabs.map((value) => ({ value, label: t.plans.tabs[value] }))}
-            value={tab}
-            onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
-            label={t.plans.tabsLabel}
-            idPrefix="plan"
-          />
+          {/* Six tabs do not fit a phone; the row scrolls instead of widening the page. */}
+          <div className="-mx-1 overflow-x-auto px-1 pb-1">
+            <SegmentedTabs
+              tabs={tabs.map((value) => ({ value, label: value === "tau" ? `${t.plans.tabs.tau} · ${tauChanges}` : t.plans.tabs[value] }))}
+              value={tab}
+              onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
+              label={t.plans.tabsLabel}
+              idPrefix="plan"
+            />
+          </div>
 
           <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
             {tab === "overview" && <PlanOverview plan={plan} />}
+            {tab === "tau" && <TauTrace plan={plan} projectId={process.data?.project_id} />}
             {tab === "steps" && <Steps plan={plan} />}
             {tab === "files" && process.data && (
               <CodeExplorer projectId={process.data.project_id} changes={changesFromPlans([{ steps: plan.steps }])} />

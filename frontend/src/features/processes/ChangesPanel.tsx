@@ -1,8 +1,9 @@
-import { Loader2 } from "lucide-react";
+import { Loader2, Scale } from "lucide-react";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import type { AmbiguousPair, Change, DiffResult } from "@/lib/api/types";
+import { tauText } from "@/features/tau/tauText";
 import { t } from "@/messages/en";
 import { ChangeCard } from "./ChangeCard";
 import { topLevel } from "./markers";
@@ -13,10 +14,17 @@ interface ChangesPanelProps {
   error: string | null;
   onDecide: (pair: AmbiguousPair, same: boolean) => void;
   onShow: (elementId: string) => void;
+  /** Opens the same diff without τ handling. */
+  onCompare?: () => void;
 }
 
-export function ChangesPanel({ diff, comparing, error, onDecide, onShow }: ChangesPanelProps) {
+const isStack = (change: Change) => change.type.startsWith("STACK_");
+
+export function ChangesPanel({ diff, comparing, error, onDecide, onShow, onCompare }: ChangesPanelProps) {
   const changes = diff ? topLevel(diff.changes) : [];
+  // τ changes are what this planner is about, so they come first, under their own heading.
+  const stackChanges = changes.filter(isStack);
+  const otherChanges = changes.filter((c) => !isStack(c));
   const byId = new Map((diff?.changes ?? []).map((c) => [c.id, c]));
   const reviews = diff?.relations.filter((r) => r.needs_human_review) ?? [];
   const partsOf = (change: Change) =>
@@ -86,12 +94,38 @@ export function ChangesPanel({ diff, comparing, error, onDecide, onShow }: Chang
           </p>
         )}
 
-        {changes.length > 0 && (
-          <ul className="flex flex-col gap-2">
-            {changes.map((change) => (
-              <ChangeCard key={change.id} change={change} parts={partsOf(change)} onShow={onShow} />
-            ))}
-          </ul>
+        {stackChanges.length > 0 && (
+          <section aria-labelledby="tau-changes-title" className="flex flex-col gap-2">
+            <h3 id="tau-changes-title" className="text-label font-semibold text-tau">
+              {tauText.changes.heading} · {stackChanges.length}
+            </h3>
+            <ul className="flex flex-col gap-2">
+              {stackChanges.map((change) => (
+                <ChangeCard key={change.id} change={change} parts={partsOf(change)} onShow={onShow} />
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {otherChanges.length > 0 && (
+          <section aria-labelledby="other-changes-title" className="flex flex-col gap-2">
+            {stackChanges.length > 0 && (
+              <h3 id="other-changes-title" className="mt-1 text-label font-semibold text-ink-2">
+                {tauText.changes.others} · {otherChanges.length}
+              </h3>
+            )}
+            <ul className="flex flex-col gap-2" aria-labelledby={stackChanges.length > 0 ? "other-changes-title" : undefined}>
+              {otherChanges.map((change) => (
+                <ChangeCard key={change.id} change={change} parts={partsOf(change)} onShow={onShow} />
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {onCompare && changes.length > 0 && (
+          <Button size="sm" variant="secondary" icon={Scale} onClick={onCompare} className="self-start">
+            {tauText.changes.compare}
+          </Button>
         )}
 
         {diff && diff.warnings.length > 0 && (

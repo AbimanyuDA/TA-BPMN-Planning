@@ -195,6 +195,8 @@ export interface DiffRequest {
   to_xml: string;
   confirmed: Record<string, string>;
   rejected: [string, string][];
+  /** Overrides STACK_HANDLING for this diff only: "generic" is the ablation without τ handling. */
+  stack_handling?: "full" | "generic";
 }
 
 // Code index and search (M3)

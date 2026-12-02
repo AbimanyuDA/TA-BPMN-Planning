@@ -5,7 +5,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "re
 import type BaseViewer from "bpmn-js/lib/BaseViewer";
 import { cn } from "@/lib/cn";
 
-export type MarkerKind = "added" | "changed" | "review" | "mapped" | "partial" | "unmapped" | "selected";
+export type MarkerKind = "added" | "changed" | "review" | "mapped" | "partial" | "unmapped" | "selected" | "tau";
 
 export interface BpmnCanvasHandle {
   focus: (elementId: string) => void;
@@ -15,6 +15,8 @@ interface BpmnCanvasProps {
   xml: string;
   mode: "edit" | "view";
   markers?: Record<string, MarkerKind[]>;
+  /** Short labels drawn next to elements, keyed by element id: the τ on their flows. */
+  badges?: Record<string, string>;
   onChange?: (xml: string) => void;
   /** Called after a successful import with bpmn-js's own export, the reference for "unchanged". */
   onReady?: (xml: string) => void;
@@ -46,6 +48,24 @@ interface Canvas {
 interface ElementRegistry {
   get: (id: string) => unknown;
 }
+interface Overlays {
+  add: (
+    element: unknown,
+    type: string,
+    overlay: { position: { top?: number; left?: number }; html: HTMLElement; scale?: { min?: number; max?: number } },
+  ) => string;
+  remove: (filter: { type: string }) => void;
+}
+
+const BADGE_OVERLAY = "cp-badge";
+const NO_BADGES: Record<string, string> = {};
+
+function badgeElement(text: string): HTMLElement {
+  const badge = document.createElement("span");
+  badge.className = "cp-tau-badge";
+  badge.textContent = text;
+  return badge;
+}
 
 // Below this scale task labels become unreadable; wide processes are scrolled instead.
 const MIN_READABLE_SCALE = 0.6;
@@ -73,6 +93,7 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
   partial: "cp-partial",
   unmapped: "cp-unmapped",
   selected: "cp-selected",
+  tau: "cp-tau",
 };
 
 /**
@@ -80,7 +101,7 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
  * out through `onChange` with the exported XML.
  */
 export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function BpmnCanvas(
-  { xml, mode, markers = {}, onChange, onReady, onError, onElementClick, label, className },
+  { xml, mode, markers = {}, badges = NO_BADGES, onChange, onReady, onError, onElementClick, label, className },
   ref,
 ) {
   const container = useRef<HTMLDivElement>(null);
@@ -167,6 +188,18 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
     toggle(markers, true);
     applied.current = markers;
   }, [markers, ready]);
+
+  useEffect(() => {
+    const viewer = instance.current;
+    if (!viewer) return;
+    const overlays = viewer.get<Overlays>("overlays");
+    const registry = viewer.get<ElementRegistry>("elementRegistry");
+    overlays.remove({ type: BADGE_OVERLAY });
+    for (const [id, text] of Object.entries(badges)) {
+      const element = registry.get(id);
+      if (element) overlays.add(element, BADGE_OVERLAY, { position: { top: -22, left: 4 }, html: badgeElement(text), scale: { min: 1 } });
+    }
+  }, [badges, ready]);
 
   useImperativeHandle(ref, () => ({
     focus(elementId: string) {
