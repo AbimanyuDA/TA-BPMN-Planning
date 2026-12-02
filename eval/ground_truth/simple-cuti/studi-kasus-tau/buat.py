@@ -190,7 +190,7 @@ def main() -> None:
     drafts = []
     for d in DRAFTS:
         (HERE / d.id).mkdir(exist_ok=True)
-        (HERE / d.id / DRAFT).write_text(sk.bpmn(d.model), encoding="utf-8")
+        (HERE / d.id / DRAFT).write_text(sk.bpmn(d.model, spread_notes=True), encoding="utf-8")
         drafts.append({"id": d.id, "judul": d.judul, "draft": f"{d.id}/{DRAFT}", "arti": d.arti,
                        "tau": d.tau, "stack": d.stack, "perubahan": d.perubahan})
     kunci = {

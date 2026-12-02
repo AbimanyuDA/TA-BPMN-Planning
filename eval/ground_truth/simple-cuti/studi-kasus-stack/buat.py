@@ -610,7 +610,8 @@ def attr(**values: str) -> str:
     return "".join(f" {k}={quoteattr(v)}" for k, v in values.items() if v)
 
 
-def bpmn(model: Model) -> str:
+def bpmn(model: Model, spread_notes: bool = False) -> str:
+    """`spread_notes`: lihat note_columns. Mati untuk berkas studi kasus ini, yang sudah dipakai E3-S."""
     boxes, lanes = layout(model)
     outgoing: dict[str, list[Flow]] = {n.id: [] for n in model.nodes}
     incoming: dict[str, list[Flow]] = {n.id: [] for n in model.nodes}
@@ -654,7 +655,7 @@ def bpmn(model: Model) -> str:
         out.append(f'    <bpmn:textAnnotation id="NOTE-{node_id}"><bpmn:text>{escape(text)}</bpmn:text></bpmn:textAnnotation>')
         out.append(f'    <bpmn:association id="NOTE-{node_id}-LINK" sourceRef="{node_id}" targetRef="NOTE-{node_id}"/>')
     out.append("  </bpmn:process>")
-    out += diagram(model, boxes, lanes)
+    out += diagram(model, boxes, lanes, spread_notes)
     out.append("</bpmn:definitions>")
     return "\n".join(out) + "\n"
 
@@ -663,7 +664,23 @@ def bounds(x: float, y: float, w: float, h: float) -> str:
     return f'<dc:Bounds x="{x:.0f}" y="{y:.0f}" width="{w:.0f}" height="{h:.0f}"/>'
 
 
-def diagram(model: Model, boxes: dict[str, Box], lanes: list) -> list[str]:
+def note_columns(model: Model, boxes: dict[str, Box]) -> dict[str, float]:
+    """Catatan duduk di atas elemennya. Kalau kolom itu di lane yang sama sudah dipakai catatan
+    lain, catatan bergeser ke kolom kosong berikutnya supaya tidak bertumpuk."""
+    lane_of = {n.id: n.lane for n in model.nodes}
+    taken: set[tuple[str, int]] = set()
+    found: dict[str, float] = {}
+    for node_id, _ in model.notes:
+        b = boxes[node_id]
+        layer = b.layer
+        while (lane_of[node_id], layer) in taken:
+            layer += 1
+        taken.add((lane_of[node_id], layer))
+        found[node_id] = b.cx + (layer - b.layer) * COL
+    return found
+
+
+def diagram(model: Model, boxes: dict[str, Box], lanes: list, spread_notes: bool = False) -> list[str]:
     width = max(b.right for b in boxes.values()) + 80 - 160
     height = sum(h for _, _, _, h in lanes)
     out = [
@@ -701,14 +718,15 @@ def diagram(model: Model, boxes: dict[str, Box], lanes: list) -> list[str]:
         out.append("      </bpmndi:BPMNEdge>")
     lane_of = {n.id: n.lane for n in model.nodes}
     tops = {lane_id: top for lane_id, _, top, _ in lanes}
+    note_x = note_columns(model, boxes) if spread_notes else {i: boxes[i].cx for i, _ in model.notes}
     for node_id, _ in model.notes:
-        b, top = boxes[node_id], tops[lane_of[node_id]]
+        b, top, x = boxes[node_id], tops[lane_of[node_id]], note_x[node_id]
         out += [f'      <bpmndi:BPMNShape id="NOTE-{node_id}_di" bpmnElement="NOTE-{node_id}">',
-                f"        {bounds(b.cx - 78, top + 10, 156, NOTE_BAND - 20)}",
+                f"        {bounds(x - 78, top + 10, 156, NOTE_BAND - 20)}",
                 "      </bpmndi:BPMNShape>",
                 f'      <bpmndi:BPMNEdge id="NOTE-{node_id}-LINK_di" bpmnElement="NOTE-{node_id}-LINK">',
                 f'        <di:waypoint x="{b.cx:.0f}" y="{b.cy - b.h / 2:.0f}"/>',
-                f'        <di:waypoint x="{b.cx:.0f}" y="{top + NOTE_BAND - 10:.0f}"/>',
+                f'        <di:waypoint x="{x:.0f}" y="{top + NOTE_BAND - 10:.0f}"/>',
                 "      </bpmndi:BPMNEdge>"]
     out += ["    </bpmndi:BPMNPlane>", "  </bpmndi:BPMNDiagram>"]
     return out
