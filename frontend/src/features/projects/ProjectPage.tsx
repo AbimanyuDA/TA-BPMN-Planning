@@ -11,6 +11,7 @@ import type { Project } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
 import { CodeIndexCard } from "@/features/codeIndex/CodeIndexCard";
 import { EvaluationsCard } from "@/features/evaluation/EvaluationsCard";
+import { StackEvalCard } from "@/features/evaluation/stack/StackEvalCard";
 import { CodeSearch } from "@/features/codeIndex/CodeSearch";
 import { ProcessesCard } from "@/features/processes/ProcessesCard";
 import { ProjectPlansCard } from "@/features/plans/ProjectPlansCard";
@@ -67,6 +68,7 @@ export function ProjectPage() {
         <ProcessImportNotice />
         <ProcessesCard projectId={data.id} />
         <ProjectPlansCard projectId={data.id} />
+        <StackEvalCard projectId={data.id} />
         <EvaluationsCard projectId={data.id} rootPath={data.root_path} />
         <CodeIndexCard projectId={data.id} />
         <CodeSearch projectId={data.id} />

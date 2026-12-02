@@ -42,6 +42,11 @@ export const router = createBrowserRouter([
         path: "projects/:projectId/eval/:reportId",
         lazy: async () => ({ Component: (await import("@/features/evaluation/EvaluationPage")).EvaluationPage }),
       },
+      {
+        // Temporary: E1-S, E2-S and E3-S on the stack case study (M15).
+        path: "projects/:projectId/eval-stack",
+        lazy: async () => ({ Component: (await import("@/features/evaluation/stack/StackEvalPage")).StackEvalPage }),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

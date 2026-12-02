@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.core.errors import NotFound
 from app.plans.service import PlanService
 from app.projects.service import ProjectService
+from app.reports import stack_eval
 from app.reports.llm_reference import (
     EvalReference,
     LlmReferenceReport,
@@ -89,3 +90,34 @@ async def project_eval_references(
                 )
             )
     return ReferenceList(items=items)
+
+
+@router.get(
+    "/projects/{project_id}/stack-eval",
+    summary="E1-S, E2-S and E3-S: the stack case study, full method against the ablation",
+)
+async def project_stack_eval(
+    project_id: str, projects: Projects, settings: AppSettings
+) -> stack_eval.StackReport:
+    project = await projects.get(project_id)
+    return await to_thread.run_sync(
+        stack_eval.report_for_project, settings.eval_root, project.root_path
+    )
+
+
+@router.get(
+    "/projects/{project_id}/stack-eval/runs/{iteration}/{scenario}/{run}",
+    summary="One judged E3-S plan: key points and steps with the judge's reasons",
+)
+async def project_stack_eval_run(
+    project_id: str,
+    iteration: str,
+    scenario: str,
+    run: str,
+    projects: Projects,
+    settings: AppSettings,
+) -> stack_eval.RunDetail:
+    project = await projects.get(project_id)
+    return await to_thread.run_sync(
+        stack_eval.run_for_project, settings.eval_root, project.root_path, iteration, scenario, run
+    )
