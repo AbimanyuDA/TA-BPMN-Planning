@@ -33,6 +33,7 @@ Tes yang khusus untuk metode TA ini:
 | `tests/unit/test_stack_changes.py` | Enam jenis perubahan stack dan checklist-nya, termasuk butir wajib dan varian blok tugas sistem |
 | `tests/unit/test_stack_source.py` | Plan menyebut τ sumber setiap perubahan stack |
 | `tests/unit/test_stack_ablation.py` | Mode ablation hanya mematikan penanganan stack |
+| `tests/unit/test_tau_case_study.py` | Studi kasus τ: keempat draft cocok dengan kuncinya, draft XOR-AND dan XOR-OR mendapat kewajiban berbeda, ablation tidak melihat stack |
 | `tests/unit/test_eval_stacks.py`, `test_eval_e3s.py` | Cara E1-S, E2-S, dan E3-S menghitung skor |
 
 Hasil yang benar: semua `passed`, tidak ada `failed`.
@@ -99,6 +100,11 @@ Alurnya:
    - F1;
    - recall butir stack: angka terpenting untuk TA ini.
 
+Hasil E1-S, E2-S, dan E3-S juga bisa dilihat di aplikasi. Buka proyek **Simple Cuti (evaluasi
+stack)**, lalu klik kartu **Evaluasi invisible task (τ)**. Angkanya dihitung ulang setiap kali halaman dibuka,
+dan setiap plan E3-S bisa dibuka untuk melihat nilai serta alasan penilai per butir dan per
+langkah.
+
 Hasil dan bacaannya: `eval/ground_truth/simple-cuti/studi-kasus-stack/e3s/hasil.md`. Alasan
 setiap penilaian ada di folder `penilaian/` tiap skenario, dan sebaiknya dicek sebagian secara
 manual.
@@ -108,28 +114,75 @@ manual.
 Cara ini untuk melihat sendiri, atau untuk demo ke dosen, apa yang dilakukan metode pada satu
 perubahan BPMN.
 
+### C1. Studi kasus τ (mulai dari sini)
+
+Proyek **Simple Cuti (studi kasus τ)** khusus untuk τ dan sudah berisi plan untuk setiap draft
+(`eval/ground_truth/simple-cuti/studi-kasus-tau/README.md`). Keempat draft menambah task yang
+sama, **Tandai di kalender tim**, di cabang Disetujui. Yang berbeda hanya cara menyambungnya:
+
+| Plan | Draft | Bentuk | Perubahan τ | Butir sinkronisasi |
+|---|---|---|---|---|
+| v1 | `1-xor-and` | Blok AND: dicatat dan ditandai | New τ stack XOR-AND | `state.sync_all` |
+| v2 | `2-xor-or` | Blok OR: ditandai hanya kalau karyawan mengizinkan | New τ stack XOR-OR | `state.sync_chosen` |
+| v3 | `3-and-or` | v1 ditambah blok OR di cabang Ditolak | New τ stack AND-OR | keduanya, ditambah `state.which_block` |
+| v4 | `4-kontrol` | Dicatat lalu ditandai, berurutan | tidak ada | tidak ada |
+
+1. Buka proyek **Simple Cuti (studi kasus τ)**, lalu proses **Permintaan cuti**, lalu daftar plan.
+2. Buka plan v1, tab **τ trace**. Di sana terlihat τ di BPMN, artinya, butir yang wajib dijaga
+   kode, dan langkah plan yang mengerjakannya.
+3. Buka plan v2 dan bandingkan. BPMN-nya hanya berbeda di tipe gateway, tetapi butir yang wajib
+   dijaga dan langkah plan-nya berbeda.
+4. Buka plan v4. Plan ini tidak punya tab **τ trace**, karena BPMN-nya tidak punya τ.
+5. Untuk melihat diagramnya, buka proses, klik **Open BPMN file**, lalu pilih file draft di folder
+   studi kasus. Panel **Invisible tasks (τ)** menunjukkan τ-nya, dan **Compare without τ
+   handling** di tab **Changes** menunjukkan apa yang hilang tanpa penanganan τ. Setelah selesai,
+   klik **Discard draft**.
+
+Draft yang tersimpan di proses itu adalah `1-xor-and`, jadi panel τ langsung menampilkan stack
+XOR-AND-nya. Kalau ingin membuat ulang plan sebuah draft, buka file draft itu, **Save draft**, lalu
+**Generate plan**.
+
+### C2. Draft lain dari studi kasus stack
+
 1. Buka http://localhost:5180, pilih proyek **Simple Cuti (evaluasi stack)**, lalu proses
    **Permintaan cuti**.
-2. Klik **Open BPMN file** dan pilih salah satu draft, misalnya:
+2. Lihat tab **Invisible tasks (τ)** di panel kanan. Tab ini terbuka lebih dulu bila proses belum
+   punya draft, dan berisi semua τ di diagram yang sedang diedit:
+   - jenis setiap τ dan aturan yang dibawanya;
+   - cabang setiap blok;
+   - butir yang wajib dijaga kode (**What the code must keep true**).
+
+   Di kanvas, τ ditandai garis putus-putus ungu dengan badge, misalnya `τ AND-OR`. Tombol bidik
+   pada sebuah kartu memusatkan kanvas ke stack itu. Baseline proses ini belum punya τ, jadi
+   untuk melihatnya buka dulu model stack di langkah 3.
+3. Klik **Open BPMN file** dan pilih salah satu draft, misalnya:
    - `eval/ground_truth/simple-cuti/studi-kasus-stack/14-e3s-cuti-panjang-singkat/l2-permintaan-cuti.bpmn`
      (AND-OR);
    - `.../12-e3s-kalender-tim/l2-permintaan-cuti.bpmn` (XOR-AND);
    - `.../model/l2-permintaan-cuti-stack.bpmn` (ketiga stack sekaligus).
-3. Lihat panel **Changes** di kanan. Perubahan stack muncul dengan label **New stack**, ringkasan
-   yang menyebut jenis stack dan cabangnya, dan daftar **What the plan must cover** (checklist
-   stack).
-4. Klik **Save draft**, lalu **Generate plan**. Tunggu sekitar satu menit.
-5. Di halaman plan, periksa:
-   - daftar perubahan BPMN: perubahan stack diakhiri τ sumbernya, misalnya
-     `τ AND-OR GW-LV-LAMA → GW-LV-PANJANG-SPLIT`;
-   - langkah plan: langkah untuk perubahan stack punya baris **Sumber: τ …**;
-   - cakupan checklist: butir sinkronisasi stack (`state.sync_all`, `state.sync_chosen`) harus
-     **ditangani**. Butir ini wajib, jadi tidak bisa dijawab "tidak berlaku".
-6. Selesai mencoba, klik **Discard draft** supaya proses kembali ke baseline.
+4. Buka tab **Changes**. Perubahan τ ada paling atas, di bawah judul **Invisible task (τ)
+   changes**, dengan label seperti **New τ stack** atau **τ stack type**. Setiap kartu menunjukkan:
+   - jenis τ sebelum dan sesudah;
+   - cabang tiap blok;
+   - daftar **What the plan must cover** (checklist τ).
 
-Untuk melihat perbedaan dengan ablation di aplikasi, tambahkan `STACK_HANDLING=generic` ke `.env`,
-restart backend, lalu ulangi langkah 2 sampai 5. Panel Changes tidak lagi menampilkan perubahan
-stack, dan plan tidak punya checklist stack. Hapus baris itu lagi setelah selesai.
+   Tombol **Compare without τ handling** menjalankan diff yang sama dengan ablation, lalu
+   menampilkan perubahan dan butir checklist yang hilang tanpa penanganan τ.
+5. Klik **Save draft**, lalu **Generate plan**. Tunggu sekitar satu menit.
+6. Di halaman plan, buka tab **τ trace**. Untuk setiap perubahan τ, tab ini menampilkan:
+   - τ sumbernya, misalnya `τ AND-OR GW-LV-LAMA → GW-LV-PANJANG-SPLIT`;
+   - artinya bagi sebuah kasus;
+   - tabel butir yang wajib dijaga kode, beserta status cakupannya dan langkah plan yang
+     mengerjakannya (berikut file-nya).
+
+   Butir sinkronisasi (`state.sync_all`, `state.sync_chosen`) harus **Addressed**. Butir ini wajib,
+   jadi tidak bisa dijawab "tidak berlaku".
+7. Selesai mencoba, klik **Discard draft** supaya proses kembali ke baseline.
+
+Untuk membandingkan plan, bukan hanya diff, dengan ablation, tambahkan `STACK_HANDLING=generic`
+ke `.env`, restart backend, lalu ulangi langkah 3 sampai 6. Tab τ di panel kanan akan memberi tahu
+bahwa penanganan τ sedang mati, dan plan tidak punya checklist τ. Hapus baris itu lagi setelah
+selesai.
 
 Tip: jangan mencoba di proyek evaluasi ketika `e3s` sedang berjalan, karena eksperimen memakai
 draft proses yang sama.
