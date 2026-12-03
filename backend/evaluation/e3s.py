@@ -1,7 +1,7 @@
-"""E3-S: plans for the three one-stack scenarios, with the full method and with the ablation.
+"""E3-S: plans for the one-stack scenarios, with the full method and with the ablation.
 
-For each scenario of eval/ground_truth/simple-cuti/studi-kasus-stack/e3s (12, 13, 14) the draft
-BPMN is saved on the evaluation project's L2 process, then the planner runs a few times in each
+For each scenario of eval/ground_truth/simple-cuti/studi-kasus-stack/e3s the draft BPMN is saved
+on the evaluation project's L2 process, then the planner runs a few times in each
 stack handling mode. Every plan is written next to the scenario's answer key, as JSON and as the
 Markdown a person reads, so it can be judged against the key afterwards.
 
@@ -24,13 +24,24 @@ from evaluation import stacks, wiring
 
 ROOT = stacks.KEY / "e3s"
 SCENARIOS = ("12-e3s-kalender-tim", "13-e3s-dokumen-cuti-khusus", "14-e3s-cuti-panjang-singkat")
+# Not looked at while the impact rules were revised (docs/plans/m22-checklist-leaks.md); their keys
+# were locked before their first plan. Their drafts live in their own folders, so E1-S and E2-S
+# keep the stack case study's models.
+HELD_OUT = ("15-e3s-serah-terima", "16-e3s-pengganti-atau-catatan")
+ALL = SCENARIOS + HELD_OUT
+DRAFT = "l2-permintaan-cuti.bpmn"
 
 
-def plan_path(scenario: str, mode: StackHandling, attempt: int) -> Path:
-    return ROOT / scenario / "plans" / f"{mode}-{attempt}.json"
+def plan_path(scenario: str, mode: StackHandling, attempt: int, iteration: str = "") -> Path:
+    """Plans of the current iteration sit in plans/; a later one gets its own folder, so the plans
+    an earlier one was judged on stay as they were."""
+    return ROOT / scenario / "plans" / iteration / f"{mode}-{attempt}.json"
 
 
 def _draft(scenario: str) -> str:
+    own = ROOT / scenario / DRAFT
+    if own.exists():
+        return own.read_text(encoding="utf-8")
     key = json.loads((stacks.KEY / "kunci.json").read_text(encoding="utf-8"))
     entry = next(s for s in key["skenario"] if s["id"] == scenario)
     return (stacks.KEY / str(entry["draft"])).read_text(encoding="utf-8")
@@ -43,6 +54,7 @@ async def run(
     scenarios: Sequence[str],
     modes: Sequence[StackHandling],
     repeats: int,
+    iteration: str = "",
 ) -> list[dict[str, Any]]:
     built = {
         mode: wiring.build(settings.model_copy(update={"stack_handling": mode}), graph)
@@ -59,7 +71,7 @@ async def run(
                 services = built[mode]
                 prepared = None
                 for attempt in range(1, repeats + 1):
-                    path = plan_path(scenario, mode, attempt)
+                    path = plan_path(scenario, mode, attempt, iteration)
                     if path.exists():
                         continue
                     prepared = prepared or await services.plans.prepare(process_id, PlanRequest())
