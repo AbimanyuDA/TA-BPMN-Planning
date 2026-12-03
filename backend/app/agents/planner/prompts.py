@@ -11,7 +11,7 @@ from app.plans.assemble import required_items
 from app.plans.context import TaskRef
 from app.plans.models import Evidence, Finding, PlanLayer, Step
 
-PROMPT_VERSION = "planner/12"
+PROMPT_VERSION = "planner/13"
 
 LANGUAGES = {"id": "Indonesian (Bahasa Indonesia)", "en": "English"}
 
@@ -32,6 +32,9 @@ proposed by an agent and not yet confirmed; "exemplar" evidence is similar code 
 
 For every checklist item, either list the code to change, create or delete, or say why the item
 does not apply to this change. Rules:
+- "Does not apply" means this change needs nothing of that kind, such as a screen for a step only
+  the system does. That the code does not exist yet is never the reason: code the change needs
+  and the project lacks is code to CREATE.
 - MODIFY or DELETE only files that appear in the evidence. Use the exact path.
 - CREATE new files next to similar existing ones, following the folders listed for the layer.
 - Cite evidence ids (E1, E2, ...) for every item. Never invent ids, paths or function names.
@@ -148,7 +151,9 @@ Check:
 - consistency across layers: every new endpoint has a caller, field and status names match from
   the database to the screen, states and transitions agree;
 - permissions for any new actor or lane, validation of new input, edge cases;
-- checklist items still missing.
+- checklist items still missing, and items ruled out only because the code does not exist yet:
+  code the change needs and the project lacks has to be created, so report that as high for the
+  item's layer.
 Report findings with a severity (high: the plan is wrong or incomplete; medium: likely bug;
 low: improvement) and the step ids involved, and name the layer that has to fix a high finding.
 Then summarise the plan in a few sentences for a developer.
@@ -216,10 +221,12 @@ def planner_messages(
     process_notes: Sequence[str] = (),
     elsewhere: Sequence[str] = (),
 ) -> list[Message]:
+    seen = _layers_seen(layers, folders)
     lines = [
         f"Process: {process}",
         *_process_notes(process_notes),
         *_elsewhere(elsewhere),
+        *_state_in_domain(layers, seen),
         "",
         "Changes:",
     ]
@@ -229,7 +236,7 @@ def planner_messages(
         lines += [f"    {line}" for line in extra if not line.startswith("Details:")]
         if change.type == "SEMANTIC_CONTRACT_CHANGED" or "semantic_contracts" in change.details:
             lines.append(f"    Business contract before/after: {change.details}")
-        items = [i for i in change.checklist if i.layer in layers]
+        items = [i for i in change.checklist if i.layer in seen]
         lines += [f"    checklist {i.id}: {i.text}" for i in items]
     lines += ["", "Analyst decisions for your layers:"]
     for alias, change in changes.items():
@@ -237,7 +244,7 @@ def planner_messages(
         if not analysis:
             continue
         for item in analysis.items:
-            if item.layer in layers:
+            if item.layer in seen:
                 target = f"{item.path}" + (f" ({item.symbol})" if item.symbol else "")
                 lines.append(
                     f"- {alias} {item.layer} {item.action} {target} [{item.checklist_item or '-'}] "
@@ -245,7 +252,7 @@ def planner_messages(
                 )
         for skip in analysis.not_applicable:
             required = skip.checklist_item in required_items(change)
-            if skip.checklist_item.split(".")[0] in layers and not required:
+            if skip.checklist_item.split(".")[0] in seen and not required:
                 lines.append(f"- {alias} {skip.checklist_item} not applicable: {skip.reason}")
     if previous:
         lines += ["", "The previous steps for these layers (keep what is still right):"]
@@ -274,6 +281,7 @@ def reviewer_messages(
     missing: Iterable[str],
     constraints: Sequence[str] = (),
     request: str = "",
+    ruled_out: Sequence[str] = (),
 ) -> list[Message]:
     lines = [f"Process: {process}", "", "Changes:"]
     lines += [f"- {alias} ({c.type}): {c.summary}" for alias, c in changes.items()]
@@ -297,7 +305,33 @@ def reviewer_messages(
     missing = list(missing)
     if missing:
         lines += ["", "Checklist items no step addresses:", *[f"- {m}" for m in missing]]
+    if ruled_out:
+        # Without the reasons the review could not tell "no screen for a system step" from
+        # "the screen does not exist yet", and the second kind went through every run.
+        lines += ["", "Checklist items ruled out, with the reason given:"]
+        lines += [f"- {r}" for r in ruled_out]
     return _messages(REVIEWER.format(language=_language(language)), lines)
+
+
+def _layers_seen(layers: Sequence[PlanLayer], folders: Mapping[str, list[str]]) -> set[str]:
+    """The layers whose checklist items a planner group gets. A project with no state folder keeps
+    its status rules in domain or use case code, so that group gets the state items too; the data
+    group still gets them for columns and constraints."""
+    seen: set[str] = set(layers)
+    if "usecase" in seen and not folders.get("state"):
+        seen.add("state")
+    return seen
+
+
+def _state_in_domain(layers: Sequence[PlanLayer], seen: set[str]) -> list[str]:
+    if "state" in layers or "state" not in seen:
+        return []
+    return [
+        "",
+        "The project has no folder of its own for state: statuses, transitions and guards live in "
+        "the domain or use case code. The state items below are yours for that code; the data "
+        "group writes their columns and constraints.",
+    ]
 
 
 def _elsewhere(lines: Sequence[str]) -> list[str]:

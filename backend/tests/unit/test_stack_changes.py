@@ -193,14 +193,19 @@ def test_each_stack_kind_gets_the_checklist_of_its_synchronisation() -> None:
         "usecase.complete_each",
         "api.parallel",
         "ui.progress",
+        "usecase.after_block",
         "test.branches",
+        "test.existing",
     ]
     assert xor_or["STACK_FORMED"] == [
+        "state.record_chosen",
         "state.sync_chosen",
         "usecase.choose",
+        "usecase.after_block",
         "api.choice",
         "ui.choice",
         "test.combinations",
+        "test.existing",
     ]
 
 
@@ -211,7 +216,7 @@ def test_a_changed_stack_type_asks_about_cases_waiting_under_the_old_rule() -> N
 
     ids = [i.id for i in change.checklist]
     assert change.details["variant"] == "XOR-OR"
-    assert ids[0] == "state.sync_chosen" and ids[-1] == "state.migrate"
+    assert "state.sync_chosen" in ids and ids[-1] == "state.migrate"
 
 
 def test_dissolved_and_branch_changes_have_their_own_checklists() -> None:
@@ -270,11 +275,57 @@ def test_the_synchronisation_of_a_stack_cannot_be_ruled_out() -> None:
     or_block = stack_changes(diff_xml(long_leave(None), long_leave("inclusiveGateway")))[0]
     dissolved = stack_changes(diff_xml(long_leave("parallelGateway"), long_leave(None)))[0]
 
-    assert {"state.sync_all", "test.branches"} <= required_items(and_block)
-    assert {"state.sync_chosen", "usecase.choose", "test.combinations"} <= required_items(or_block)
+    assert {"state.sync_all", "usecase.after_block", "test.branches"} <= required_items(and_block)
+    assert {
+        "state.sync_chosen",
+        "usecase.choose",
+        "usecase.after_block",
+        "api.choice",
+        "ui.choice",
+        "test.combinations",
+    } <= required_items(or_block)
     assert "state.sync_remove" in required_items(dissolved)
     for change in (and_block, or_block, dissolved):
         assert required_items(change) <= {i.id for i in change.checklist}
+
+
+def test_an_or_block_keeps_the_choice_and_waits_for_it_as_two_items() -> None:
+    # Multi-choice and synchronising merge are two patterns: keeping which branches were chosen
+    # is not yet a status that holds the case until they are done.
+    (change,) = stack_changes(diff_xml(long_leave(None), long_leave("inclusiveGateway")))
+    text = {i.id: i.text for i in change.checklist}
+
+    assert text["state.record_chosen"].startswith("Record of which branches")
+    assert text["state.sync_chosen"].startswith("Status that waits until every chosen branch")
+
+
+def test_the_step_after_a_block_people_work_in_must_wait_for_it() -> None:
+    and_block = stack_changes(diff_xml(long_leave(None), long_leave("parallelGateway")))[0]
+    system = stack_changes(diff_xml(long_leave(None), system_block("parallelGateway")))[0]
+
+    after = next(i for i in and_block.checklist if i.id == "usecase.after_block")
+    assert "refuses to start" in after.text
+    # The system runs its block in one transaction; there is nothing for a next step to wait on.
+    assert "usecase.after_block" not in {i.id for i in system.checklist}
+
+
+def test_every_stack_item_names_the_branches_it_is_about() -> None:
+    and_block = stack_changes(diff_xml(long_leave(None), long_leave("parallelGateway")))[0]
+    or_block = stack_changes(diff_xml(long_leave(None), long_leave("inclusiveGateway")))[0]
+
+    for change in (and_block, or_block):
+        for item in change.checklist:
+            assert "Verifikasi HRD" in item.text and "Setujui atasan" in item.text, item.id
+
+
+def test_a_system_block_asks_for_no_screen_to_choose_on() -> None:
+    from app.plans.assemble import required_items
+
+    (change,) = stack_changes(diff_xml(long_leave(None), system_block("inclusiveGateway")))
+
+    ids = {i.id for i in change.checklist}
+    assert not {"ui.choice", "api.choice", "usecase.after_block"} & ids
+    assert required_items(change) <= ids
 
 
 def test_and_or_items_name_the_branches_of_their_own_block() -> None:
@@ -292,3 +343,55 @@ def test_and_or_items_name_the_branches_of_their_own_block() -> None:
         "Potong sisa cuti" in text["state.which_block"]
         and "Kirim email" in text["state.which_block"]
     )
+
+
+def redrawn(xml: bytes) -> bytes:
+    """The same diagram with every element given a new id, as another editor would export it."""
+    from evaluation.representations import regenerate_ids
+
+    text, _ = regenerate_ids(xml.decode(), keep={"P"})
+    return text.encode()
+
+
+def test_a_branch_added_in_a_redrawn_draft_is_still_a_branch_added() -> None:
+    director = [("DIR", "task", "Setujui direksi")]
+    added = stack_changes(
+        diff_xml(long_leave("parallelGateway"), redrawn(long_leave("parallelGateway", director)))
+    )
+    removed = stack_changes(
+        diff_xml(long_leave("parallelGateway", director), redrawn(long_leave("parallelGateway")))
+    )
+
+    assert [c.type for c in added] == ["STACK_BRANCH_ADDED"]
+    assert [c.type for c in removed] == ["STACK_BRANCH_REMOVED"]
+
+
+def test_a_redrawn_draft_does_not_pair_a_dissolved_stack_with_an_unrelated_one() -> None:
+    nodes = [
+        *START,
+        ("NOTE", "task", "Catat alasan cuti panjang"),
+        ("g1", "parallelGateway", ""),
+        ("HR", "task", "Verifikasi HRD"),
+        ("MG", "task", "Setujui atasan"),
+        ("g2", "parallelGateway", ""),
+        *END,
+    ]
+    flows = [
+        ("S", "x1"),
+        ("x1", "NOTE"),
+        ("NOTE", "g1"),
+        ("x1", "SH"),
+        ("g1", "HR"),
+        ("g1", "MG"),
+        ("HR", "g2"),
+        ("MG", "g2"),
+        ("g2", "x2"),
+        ("SH", "x2"),
+        ("x2", "E"),
+    ]
+
+    types = [
+        c.type
+        for c in stack_changes(diff_xml(long_leave("parallelGateway"), redrawn(bpmn(nodes, flows))))
+    ]
+    assert types == ["STACK_DISSOLVED"]

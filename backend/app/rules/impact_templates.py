@@ -93,20 +93,37 @@ _XOR_AND: list[Item] = [
     ("api", "parallel", "Endpoint per branch, or one endpoint that knows which branch is done"),
     ("ui", "progress", "Where people see which branches are done and which are still open"),
     (
+        "usecase",
+        "after_block",
+        "The step after the block refuses to start while any of its branches is still open",
+    ),
+    (
         "test",
         "branches",
         "Tests for the other outcome of the choice, all branches done, and one branch still open",
     ),
 ]
+# Keeping the choice (multi-choice) and waiting for it (synchronising merge) are two patterns;
+# as one item, plans kept the choice in a table and left the status as it was.
 _XOR_OR: list[Item] = [
-    ("state", "sync_chosen", "Record of the branches chosen; the merge waits for those only"),
+    ("state", "record_chosen", "Record of which branches were chosen for the case"),
+    (
+        "state",
+        "sync_chosen",
+        "Status that waits until every chosen branch has finished; the case moves on only then",
+    ),
     (
         "usecase",
         "choose",
         "Rule for choosing: at least one branch, and which combinations are allowed",
     ),
+    (
+        "usecase",
+        "after_block",
+        "The step after the block refuses to start while a chosen branch is still open",
+    ),
     ("api", "choice", "Request field that carries the chosen branches"),
-    ("ui", "choice", "Control that lets a person pick one or more branches"),
+    ("ui", "choice", "Control that lets a person pick one or more of the branches"),
     ("test", "combinations", "Tests for one branch, several branches and an empty choice"),
 ]
 _BLOCKS: list[Item] = [
@@ -115,6 +132,12 @@ _BLOCKS: list[Item] = [
 ]
 _AND_OR: list[Item] = [*_XOR_AND, *_XOR_OR, *_BLOCKS]
 _STACK = {"XOR-AND": _XOR_AND, "XOR-OR": _XOR_OR, "AND-OR": _AND_OR}
+# A block put on a path that already ran changes what the tests of that path expect.
+_EXISTING_TESTS: Item = (
+    "test",
+    "existing",
+    "Existing tests of the path that now runs through the block, to update",
+)
 # The same stacks when only the system works in the block: the code that runs the block
 # synchronises it, so the items are about running every branch and storing the results together.
 _XOR_AND_SYSTEM: list[Item] = [
@@ -327,8 +350,11 @@ TEMPLATES: dict[str, list[Item]] = {
         ("state", "sync", "Synchronisation where the stacked block merges again"),
         ("test", "branches", "Tests for each outcome of the choice and each branch of the block"),
     ],
-    **{f"STACK_FORMED.{kind}": items for kind, items in _STACK.items()},
-    **{f"STACK_FORMED.{kind}.system": items for kind, items in _STACK_SYSTEM.items()},
+    **{f"STACK_FORMED.{kind}": [*items, _EXISTING_TESTS] for kind, items in _STACK.items()},
+    **{
+        f"STACK_FORMED.{kind}.system": [*items, _EXISTING_TESTS]
+        for kind, items in _STACK_SYSTEM.items()
+    },
     "STACK_DISSOLVED": [
         ("state", "sync_remove", "Synchronisation of the old block, to remove or loosen"),
         ("usecase", "guard", "Condition that sent a case into the block, and what replaces it"),

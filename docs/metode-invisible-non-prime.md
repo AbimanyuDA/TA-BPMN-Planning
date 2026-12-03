@@ -217,7 +217,10 @@ tahu bahwa status sinkronisasi XOR–OR berada di dalam cabang paralel XOR–AND
 
 Perubahan dideteksi dengan membandingkan himpunan τ non-prime baseline dan draft. τ dipasangkan
 lewat gateway BPMN-nya, atau lewat tetangga bila id gateway berubah karena diagram digambar ulang.
-Mekanisme pemasangan ini sudah ada di `diff/matcher.py`.
+Tetangga dicocokkan persis lebih dulu. Bila tidak ada yang cocok persis (cabang ditambah atau dihapus
+pada diagram yang digambar ulang), τ dengan jenis, stack, dan sisi yang sama dipasangkan lewat indeks
+Jaccard tetangganya, asal pendahulu dan penerusnya sama-sama beririsan dan pasangannya saling
+terbaik. Mekanisme pemasangan ini ada di `diff/matcher.py`.
 
 | Kode | Terjadi bila | Contoh di Simple-Cuti |
 |---|---|---|
@@ -238,8 +241,8 @@ sudah ada (`rules/impact_templates.py`). Aturan ini deterministik dan tidak dite
 
 | Stack | Makna bagi perangkat lunak | Butir checklist |
 |---|---|---|
-| **XOR–AND** | Setelah keputusan, beberapa pekerjaan wajib berjalan paralel, dan proses baru boleh lanjut setelah **semuanya** selesai | `state.sync_all`: status yang menunggu semua cabang paralel selesai<br>`usecase.guard`: syarat masuk cabang paralel (kondisi XOR)<br>`usecase.complete_each`: setiap cabang punya aksi penyelesaian sendiri<br>`api.parallel`: endpoint per cabang, atau satu endpoint dengan peran<br>`ui.progress`: tampilan cabang mana yang sudah dan belum selesai<br>`test.branches`: tes cabang XOR lain, tes semua cabang AND selesai, tes satu cabang belum selesai |
-| **XOR–OR** | Setelah keputusan, satu atau lebih pekerjaan opsional dipilih, dan proses lanjut setelah **cabang yang dipilih** selesai | `state.sync_chosen`: penyimpanan cabang mana yang dipilih, dan join hanya menunggu cabang itu<br>`usecase.choose`: aturan pemilihan (minimal satu, kombinasi yang sah)<br>`api.choice`: request membawa pilihan cabang<br>`ui.choice`: pengguna bisa memilih lebih dari satu<br>`test.combinations`: tes satu cabang, beberapa cabang, dan pilihan kosong |
+| **XOR–AND** | Setelah keputusan, beberapa pekerjaan wajib berjalan paralel, dan proses baru boleh lanjut setelah **semuanya** selesai | `state.sync_all`: status yang menunggu semua cabang paralel selesai<br>`usecase.guard`: syarat masuk cabang paralel (kondisi XOR)<br>`usecase.complete_each`: setiap cabang punya aksi penyelesaian sendiri<br>`api.parallel`: endpoint per cabang, atau satu endpoint dengan peran<br>`ui.progress`: tampilan cabang mana yang sudah dan belum selesai<br>`usecase.after_block`: langkah sesudah blok menolak dijalankan selama ada cabang yang belum selesai<br>`test.branches`: tes cabang XOR lain, tes semua cabang AND selesai, tes satu cabang belum selesai |
+| **XOR–OR** | Setelah keputusan, satu atau lebih pekerjaan opsional dipilih, dan proses lanjut setelah **cabang yang dipilih** selesai | `state.record_chosen`: penyimpanan cabang mana yang dipilih<br>`state.sync_chosen`: status yang menunggu sampai semua cabang terpilih selesai<br>`usecase.choose`: aturan pemilihan (minimal satu, kombinasi yang sah)<br>`usecase.after_block`: langkah sesudah blok menolak dijalankan selama ada cabang terpilih yang belum selesai<br>`api.choice`: request membawa pilihan cabang<br>`ui.choice`: pengguna bisa memilih lebih dari satu<br>`test.combinations`: tes satu cabang, beberapa cabang, dan pilihan kosong |
 | **AND–OR** | Keputusan memilih antara blok wajib-paralel dan blok opsional; kedua blok bertemu lagi di XOR join | Gabungan butir XOR–AND dan XOR–OR untuk bloknya masing-masing, ditambah:<br>`state.which_block`: status yang mencatat blok mana yang sedang berjalan<br>`test.blocks`: tes untuk tiap blok dan perpindahan antarblok yang tidak sah |
 
 Untuk tiap jenis perubahan:
@@ -272,6 +275,25 @@ makna stack:
   disimpan bersama dalam satu transaksi (varian `<stack>.system`).
 - **Nama cabang di butir.** Butir state dan test menyebut cabang yang dimaksud. Di AND-OR, setiap
   butir menyebut cabang bloknya sendiri.
+
+**Revisi setelah E3-S kedua (3 Des 2026, `docs/plans/m22-checklist-leaks.md`).** Rencana iterasi 2
+dibaca satu per satu. Ada enam kebocoran, dan perbaikannya tidak menyebut domain mana pun:
+
+- **"Tidak berlaku" karena kodenya belum ada.** 45 dari 223 jawaban "tidak berlaku" memakai alasan
+  bahwa layar, field, atau tes itu belum ada. Prompt analis sekarang menyatakan bahwa kode yang
+  dibutuhkan tetapi belum ada adalah kode yang harus dibuat. Reviewer juga diberi daftar butir
+  yang dinyatakan tidak berlaku beserta alasannya.
+- **Butir XOR-OR dipecah dua.** `state.record_chosen` menyimpan pilihan (*multi-choice*), dan
+  `state.sync_chosen` adalah status yang menunggu cabang terpilih (*synchronizing merge*).
+  Sebelumnya satu butir berbunyi "record", dan rencana menjawabnya dengan tabel tanpa status.
+- **`usecase.after_block`.** Langkah sesudah blok menolak dijalankan selama blok belum selesai.
+  Butir ini wajib untuk blok yang dikerjakan orang. Varian tugas sistem sudah meminta satu
+  transaksi.
+- **Butir state untuk perencana usecase.** Proyek tanpa folder state menyimpan aturan status di
+  kode domain, jadi perencana usecase juga menerima butir state.
+- **Semua butir stack menyebut cabangnya.** Untuk blok yang dikerjakan orang, `ui.choice` dan
+  `api.choice` wajib.
+- **`test.existing`** pada stack yang terbentuk: tes lama di jalur yang sekarang melewati blok.
 
 Plan menyebut τ sumbernya. Misalnya: *"S4 · Status MENUNGGU_SEMUA_PERSETUJUAN (dari τ
 XOR–AND GW-PANJANG→GW-PARALEL)"*. Dengan begitu, dosen penguji bisa menelusuri langkah plan

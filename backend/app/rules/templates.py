@@ -70,15 +70,26 @@ def checklist_for(change: Change) -> tuple[ChecklistItem, ...]:
 
 
 # Which branches an item is about: the parallel block's, the chosen block's, or all of them.
-_PARALLEL_ITEMS = frozenset({"state.sync_all", "test.branches"})
-_CHOSEN_ITEMS = frozenset({"state.sync_chosen", "test.combinations"})
+_PARALLEL_ITEMS = frozenset(
+    {"state.sync_all", "usecase.complete_each", "api.parallel", "ui.progress", "test.branches"}
+)
+_CHOSEN_ITEMS = frozenset(
+    {
+        "state.record_chosen",
+        "state.sync_chosen",
+        "usecase.choose",
+        "api.choice",
+        "ui.choice",
+        "test.combinations",
+    }
+)
 
 
 def _with_branches(change: Change, item_id: str, text: str) -> str:
-    """A stack's synchronisation and tests are about its branches; naming them keeps the planner
-    from reading the item as being about some other part of the process. In AND-OR each item
-    names the branches of its own block."""
-    if not change.type.startswith("STACK_") or item_id.split(".")[0] not in ("state", "test"):
+    """Every item of a stack is about its branches; naming them keeps the planner from reading
+    an item as being about some other part of the process, and from offering one branch of two.
+    In AND-OR each item names the branches of its own block."""
+    if not change.type.startswith("STACK_"):
         return text
     key = (
         "parallel_branches"

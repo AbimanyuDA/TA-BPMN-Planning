@@ -339,6 +339,13 @@ _STACK_REQUIRED["AND-OR"] = (
     | _STACK_REQUIRED["XOR-OR"]
     | frozenset({"state.which_block", "test.blocks"})
 )
+# When people work in the block, the next step has to wait for them, and in an inclusive block
+# somebody has to be able to choose: a screen and a request field for it.
+_PEOPLE_REQUIRED: dict[str, frozenset[str]] = {
+    "XOR-AND": frozenset({"usecase.after_block"}),
+    "XOR-OR": frozenset({"usecase.after_block", "api.choice", "ui.choice"}),
+}
+_PEOPLE_REQUIRED["AND-OR"] = _PEOPLE_REQUIRED["XOR-AND"] | _PEOPLE_REQUIRED["XOR-OR"]
 _STACK_CHANGE_REQUIRED: dict[str, frozenset[str]] = {
     "STACK_DISSOLVED": frozenset({"state.sync_remove"}),
     "STACK_BRANCH_ADDED": frozenset({"state.sync_update"}),
@@ -350,7 +357,10 @@ _STACK_CHANGE_REQUIRED: dict[str, frozenset[str]] = {
 def required_items(change: Change) -> frozenset[str]:
     if change.type in ("STACK_FORMED", "STACK_TYPE_CHANGED"):
         kind = str(change.details.get("to") or change.details.get("stack"))
-        return _STACK_REQUIRED.get(kind, frozenset())
+        required = _STACK_REQUIRED.get(kind, frozenset())
+        if change.details.get("system_block"):
+            return required
+        return required | _PEOPLE_REQUIRED.get(kind, frozenset())
     if change.type in _STACK_CHANGE_REQUIRED:
         return _STACK_CHANGE_REQUIRED[change.type]
     if change.type not in ("INSERT_TASK", "ACTIVITY_ADDED"):

@@ -16,7 +16,7 @@ def test_an_event_that_only_marks_an_outcome_is_not_treated_as_code() -> None:
 
 
 def test_the_prompt_version_moved_with_the_rules() -> None:
-    assert PROMPT_VERSION == "planner/12"
+    assert PROMPT_VERSION == "planner/13"
 
 
 def test_agents_take_rules_only_from_the_bpmn_and_contracts() -> None:
@@ -211,3 +211,68 @@ def test_a_change_whose_branches_are_names_reaches_the_analyst_as_details() -> N
     details = next(line for line in text.splitlines() if line.startswith("Details: "))
     assert "branches=" in details and "Verifikasi HRD" in details and "stack=XOR-AND" in details
     assert "Decision" not in text
+
+
+def test_missing_code_is_never_a_reason_to_rule_an_item_out() -> None:
+    # 45 of 223 items ruled out in iteration 2 gave "belum ada" as the reason: the screen or the
+    # field the change needs did not exist yet, which is the reason to create it.
+    assert "code the change needs and the project lacks is code to CREATE" in _flat(ANALYST)
+    assert "only because the code does not exist yet" in _flat(REVIEWER)
+
+
+def test_the_reviewer_reads_why_items_were_ruled_out() -> None:
+    from app.agents.planner.prompts import reviewer_messages
+    from tests.unit.test_plan_assemble import INSERT
+
+    text = reviewer_messages(
+        language="id",
+        process="P",
+        changes={"C1": INSERT},
+        gateway_notes={},
+        steps=[],
+        missing=[],
+        ruled_out=["C1 ui.screen: Form pilihan belum ada di kode."],
+    )[-1].content
+
+    assert "Checklist items ruled out, with the reason given:" in text
+    assert "- C1 ui.screen: Form pilihan belum ada di kode." in text
+
+
+def _stack_change():  # type: ignore[no-untyped-def]
+    from app.diff.changes import Change
+    from app.rules.templates import with_checklists
+
+    (change,) = with_checklists(
+        [
+            Change(
+                id="STACK_FORMED:x1",
+                type="STACK_FORMED",
+                category="composite",
+                summary="New XOR-OR stack.",
+                details={"stack": "XOR-OR", "branches": ["Unggah surat"], "system_block": False},
+            )
+        ]
+    )
+    return change
+
+
+def test_state_items_reach_the_use_case_planner_when_the_project_has_no_state_folder() -> None:
+    from app.agents.planner.prompts import planner_messages
+
+    def text(folders: dict[str, list[str]]) -> str:
+        return planner_messages(
+            language="id",
+            process="P",
+            layers=("api", "usecase"),
+            changes={"C1": _stack_change()},
+            analyses={},
+            folders=folders,
+            evidence=[],
+        )[-1].content
+
+    without = text({"usecase": ["backend/internal/leave/domain"], "state": []})
+    with_folder = text({"usecase": ["backend/internal/leave/domain"], "state": ["src/state"]})
+
+    assert "checklist state.sync_chosen" in without
+    assert "no folder of its own for state" in without
+    assert "checklist state.sync_chosen" not in with_folder

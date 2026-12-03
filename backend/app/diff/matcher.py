@@ -229,8 +229,57 @@ def _match_invisible_by_neighbours(state: _State) -> None:
             if len(found) == 1 and found[0] not in state.used_new:
                 state.pair(activity.key, found[0], "structure")
                 progress = True
-        if not progress:
+        if not progress and not _match_invisible_by_overlap(state):
             return
+
+
+def _match_invisible_by_overlap(state: _State) -> bool:
+    """A branch added to or taken from a block changes the neighbours of its invisible tasks, so
+    in a redrawn draft no exact signature fits. Pair an invisible task with the one of the same
+    kind and stack side whose paired neighbours overlap on both sides, when each is the other's
+    only best candidate (Jaccard over the neighbours). Returns whether anything was paired."""
+    new_by_old = {p.old_key: p.new_key for p in state.pairs}
+    olds = [a for a in state.open_old() if a.kind == "invisible"]
+    news = [a for a in state.open_new() if a.kind == "invisible"]
+    scores: dict[tuple[str, str], float] = {}
+    for old in olds:
+        before, after = _sides(state.old, old, new_by_old)
+        for new in news:
+            if _role(old) != _role(new):
+                continue
+            n_before, n_after = _sides(state.new, new, None)
+            if before & n_before and after & n_after:
+                union = (before | after) | (n_before | n_after)
+                scores[(old.key, new.key)] = len((before | after) & (n_before | n_after)) / len(
+                    union
+                )
+    paired = False
+    for (old_key, new_key), score in scores.items():
+        rivals_old = [v for (o, _), v in scores.items() if o == old_key]
+        rivals_new = [v for (_, n), v in scores.items() if n == new_key]
+        unique = rivals_old.count(score) == 1 and rivals_new.count(score) == 1
+        if unique and score == max(rivals_old) == max(rivals_new):
+            state.pair(old_key, new_key, "structure", round(score, 3))
+            paired = True
+    return paired
+
+
+def _role(activity: Activity) -> tuple[object, ...]:
+    stack = activity.stack
+    return (activity.invisible_kind, stack.kind if stack else None, stack.side if stack else None)
+
+
+def _sides(
+    graph: ActivityGraph, activity: Activity, translate: Mapping[str, str] | None
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Paired neighbours before and after, in the new version's keys; unpaired ones are left out."""
+
+    def keys(found: Iterable[str]) -> frozenset[str]:
+        if translate is None:
+            return frozenset(found)
+        return frozenset(translate[k] for k in found if k in translate)
+
+    return keys(graph.predecessors(activity.key)), keys(graph.successors(activity.key))
 
 
 def _signature(

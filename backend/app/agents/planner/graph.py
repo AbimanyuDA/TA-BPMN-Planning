@@ -467,6 +467,11 @@ class PlannerAgent:
             for c in assembly.coverage
             if c.status == "missing"
         ]
+        ruled_out = [
+            f"{self._alias_of.get(c.change_id, c.change_id)} {c.item_id}: {c.reason or ''}"
+            for c in assembly.coverage
+            if c.status == "not_applicable"
+        ]
         messages = reviewer_messages(
             language=self._in.language,
             process=self._in.process,
@@ -476,6 +481,7 @@ class PlannerAgent:
             missing=missing,
             constraints=self._constraints,
             request=self._request,
+            ruled_out=ruled_out,
         )
         if not assembly.steps and not missing:
             self.trace.append(

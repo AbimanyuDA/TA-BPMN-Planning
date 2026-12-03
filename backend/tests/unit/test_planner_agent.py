@@ -384,3 +384,18 @@ async def test_a_change_with_nothing_to_check_costs_no_call_at_all() -> None:
     assert (script.analysed, script.planned, script.reviews) == (0, [], 0)
     assert result.assembly.steps == [] and result.usage.calls == 0
     assert any("no model call" in t.summary for t in result.trace if t.node == "plan")
+
+
+async def test_the_review_is_shown_the_items_the_analyst_ruled_out() -> None:
+    script = Script()
+    seen: list[str] = []
+
+    def recording(schema: Any, messages: list[Any]) -> Any:
+        if schema is ReviewAnswer:
+            seen.append(messages[-1].content)
+        return script(schema, messages)
+
+    llm = ScriptedLLM(recording)
+    await PlannerAgent(inputs(), Models(llm, llm, llm), lambda *_: None).run()
+
+    assert any("style.screen: Reuses styles" in text for text in seen)
