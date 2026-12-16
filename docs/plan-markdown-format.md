@@ -125,14 +125,31 @@ Rules a reader can rely on:
 
 ## The single-plan Markdown
 
-`GET /api/v1/plans/{id}/markdown` is one file: summary, BPMN changes, notes for the implementer,
-then two views of the same steps.
+`GET /api/v1/plans/{id}/markdown` is one file, written so the person who writes the code reads
+the overview first and opens the rest when needed (design: `docs/plans/m27-plan-markdown-rapi.md`).
+Headings follow the plan language; the English ones are in brackets.
 
-- **Peta perubahan ke langkah / Steps for each BPMN change**: a table, one row per BPMN change
-  that has steps and one column per layer that has steps, in build order. A row is named by the
-  first quoted name in the change summary, then the change type in code; a cell lists step ids,
-  or `-`. A step that serves several changes is listed in each of their rows. Changes without a
-  step are not in the table; the change list and the checklist coverage show them. The section
-  is left out when the plan has no steps. A `|` in a name is escaped as `\|`.
-- **Langkah per lapisan / Steps by layer**: every step once, under `### <layer>`, each a level-4
-  heading `#### <step id>. <title>`.
+1. **Header line**: version, status, `N langkah di M file` (steps in distinct files), the date.
+2. **Ringkasan** (Summary).
+3. **Perhatikan sebelum menulis kode** (Read before writing code): the implementer notes in the
+   usual order of kinds. A note whose words overlap an earlier one by 0.6 or more (Jaccard) is
+   left out. Assumptions and risks are in the appendix.
+4. **Perubahan BPMN** (BPMN changes): a table `# | Perubahan | Elemen | Langkah`, one row per
+   change, numbered B1, B2, … in plan order. The text is the summary in the plan language
+   (`app/plans/change_text.py`), with "(perlu keputusan manusia)" when the change needs a person.
+   *Elemen* is the τ of a stack, the gateway of a decision, or the element id; internal change
+   keys are not shown. *Langkah* lists step ids, with three or more in a row written `S1–S4`,
+   or `–` when none.
+5. **Urutan kerja** (Build order): one row per step in build order (database, backend,
+   frontend, tests): step, layer, action, file, and the steps it waits for. Left out when the
+   plan has no steps.
+6. **Langkah per lapisan** (Steps by layer): every step once, under `### <layer>`, as a card:
+   `#### <id> · <title>`; a line with file, symbol, action and the B numbers it serves; the τ
+   source when there is one; "Perlu dicek: keyakinan planner 60% (…)" when confidence is below
+   0.7; description, *Alasan*, *Selesai bila*. The code sketch and the evidence are folded in one
+   `<details>` whose summary gives the language and number of lines.
+7. **Lampiran** (Appendix), every part folded with `<details>`: checklist coverage (counts in the
+   summary line, one row per item), assumptions, risks, review findings that are not already in
+   the notes, and the automatic checks (what the validator dropped, confidence per step, the run).
+
+Model text is escaped so it cannot add headings, end a table cell or close a code fence.

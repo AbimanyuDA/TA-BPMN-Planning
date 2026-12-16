@@ -85,7 +85,9 @@ def test_the_plan_markdown_cites_the_source_by_the_change_and_by_its_steps() -> 
     text = render(stack_plan(), "Pengajuan cuti")
 
     change = stack_plan().changes[0]
-    assert f"- `{change.id}`: {change.summary} · τ XOR-AND x1 → g1" in text
+    row = next(line for line in text.splitlines() if line.startswith("| B1 |"))
+    assert change.summary.rstrip(".") in row
+    assert "| τ XOR-AND x1 → g1 | S1 |" in row
     assert "Source: τ XOR-AND x1 → g1" in text
 
 

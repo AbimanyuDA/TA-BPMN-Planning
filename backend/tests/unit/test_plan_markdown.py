@@ -77,19 +77,91 @@ def plan(**step_overrides: object) -> Plan:
     )
 
 
-def test_the_markdown_has_a_stable_shape() -> None:
+def _two_changes(**update: object) -> Plan:
+    """Four steps for one change and none for the other, with readable summaries."""
+    steps = tuple(
+        plan()
+        .steps[0]
+        .model_copy(
+            update={"id": f"S{i}", "title": f"Step {i}", "depends_on": ("S1",) if i > 1 else ()}
+        )
+        for i in range(1, 5)
+    )
+    changes = (
+        ChangeRef(
+            id="INSERT_TASK:X",
+            type="INSERT_TASK",
+            summary='Inserted "Check budget" (Finance) between "Ask" and "Pay".',
+            needs_human=False,
+            new_key="X",
+        ),
+        ChangeRef(
+            id="LANE_ADDED:Finance",
+            type="LANE_ADDED",
+            summary='New lane "Finance".',
+            needs_human=True,
+        ),
+    )
+    return plan().model_copy(update={"steps": steps, "changes": changes, **update})
+
+
+def test_the_markdown_opens_with_what_a_reader_needs_first() -> None:
     text = render(plan(), "Procure-to-Pay")
 
     assert text.splitlines()[:3] == [
         "# Change plan: Procure-to-Pay",
         "",
-        "Version 2 · complete · Created 2026-10-15 09:30 UTC",
+        "Version 2 · complete · 1 step in 1 file · created 15 October 2026",
     ]
-    assert "#### S1. Allow the new status" in text
-    assert "**CREATE** `backend/migrations/000010_budget.up.sql` · inferred · 90%" in text
-    assert "```sql\nALTER TABLE t ADD CHECK (s IN ('A'));\n```" in text
-    assert "- `INSERT_TASK:X` `db.schema`: addressed (S1)" in text
-    assert "- step: not a usable path (``a`b``)" in text
+    order = [
+        "## Summary",
+        "## Read before writing code",
+        "## BPMN changes",
+        "## Build order",
+        "## Steps by layer",
+        "## Appendix",
+    ]
+    assert [text.index(h) for h in order] == sorted(text.index(h) for h in order)
+
+
+def test_bpmn_changes_are_numbered_with_their_element_and_steps() -> None:
+    text = render(_two_changes(), "P")
+
+    assert "| # | Change | Element | Steps |\n|---|---|---|---|" in text
+    assert '| B1 | Inserted "Check budget" (Finance) between "Ask" and "Pay" | X | S1–S4 |' in text
+    assert '| B2 | New lane "Finance" (needs a human decision) | Finance | – |' in text
+    assert "INSERT_TASK:X" not in text.split("## Appendix")[0]
+
+
+def test_the_build_order_lists_every_step_once_with_what_it_waits_for() -> None:
+    text = render(_two_changes(), "P")
+
+    table = text.split("## Build order")[1].split("##")[0]
+    assert "| Step | Layer | Action | File | After |" in table
+    assert "| S1 | Database | create | `backend/migrations/000010_budget.up.sql` | – |" in table
+    assert "| S4 | Database | create | `backend/migrations/000010_budget.up.sql` | S1 |" in table
+    assert sum(line.startswith("| S") and line[3].isdigit() for line in table.splitlines()) == 4
+
+
+def test_a_step_is_a_short_card_with_its_sketch_folded() -> None:
+    text = render(plan(), "P")
+
+    card = text.split("#### S1 · Allow the new status")[1].split("## Appendix")[0]
+    assert "`backend/migrations/000010_budget.up.sql` · create · for B1" in card
+    assert "Widen the constraint." in card
+    assert "**Why:** The column has a CHECK constraint." in card
+    assert "**Done when:**\n\n- The migration runs." in card
+    assert (
+        "<details><summary>Code sketch (sql, 1 line)</summary>\n\n"
+        "```sql\nALTER TABLE t ADD CHECK (s IN ('A'));\n```\n\n</details>"
+    ) in card
+    assert "inferred" not in card and "90%" not in card
+
+
+def test_only_a_doubtful_step_shows_how_sure_the_planner_is() -> None:
+    card = render(plan(confidence=0.6), "P").split("#### S1")[1]
+
+    assert "Check this: the planner is 60% sure (inferred)." in card
 
 
 def test_model_text_cannot_change_the_document_structure() -> None:
@@ -104,16 +176,20 @@ def test_model_text_cannot_change_the_document_structure() -> None:
 
     lines = text.splitlines()
     assert "## Injected heading" not in lines
-    assert "#### S1. Evil ## Injected heading" in lines
+    assert "#### S1 · Evil ## Injected heading" in lines
     fence_open = next(line for line in lines if line.startswith("`````"))
     assert fence_open == "`````gox"
     assert "``a`b.go``" in text
 
 
-def test_notes_for_the_implementer_come_before_the_steps_and_say_each_point_once() -> None:
+def test_notes_come_first_and_a_repeated_question_is_asked_once() -> None:
     noted = plan().model_copy(
         update={
-            "open_questions": ("Can HR set a quota for last year?",),
+            "open_questions": (
+                "Can HR set a quota for last year?",
+                "Can HR set the quota for last year too?",
+                "Who approves a quota change?",
+            ),
             "review": Review(
                 findings=(
                     Finding(severity="high", message="The quota table is never read."),
@@ -133,60 +209,65 @@ def test_notes_for_the_implementer_come_before_the_steps_and_say_each_point_once
 
     text = render(noted, "Tetapkan jatah")
 
-    notes_at = text.index("## Notes for the implementer")
-    assert notes_at < text.index("## Steps by layer")
-    assert "check with the user" in text[notes_at:]
-    gateway = text.index("**Unclear gateway**: Gateway G1")
-    finding = text.index("**Review finding**: The quota table is never read.")
-    question = text.index("**To confirm**: Can HR set a quota for last year?")
-    elsewhere = text.index("**Planned elsewhere**: Detailed in Lihat sisa cuti")
-    assert gateway < finding < question < elsewhere
-    # Said once, in the notes; only the low finding stays under the review section.
-    assert text.count("Can HR set a quota for last year?") == 1
+    notes = text.split("## Read before writing code")[1].split("## BPMN changes")[0]
+    assert "check with the user" in notes
+    gateway = notes.index("**Unclear gateway**: Gateway G1")
+    finding = notes.index("**Review finding**: The quota table is never read.")
+    question = notes.index("**To confirm**: Can HR set a quota for last year?")
+    other = notes.index("**To confirm**: Who approves a quota change?")
+    elsewhere = notes.index("**Planned elsewhere**: Detailed in Lihat sisa cuti")
+    assert gateway < finding < question < other < elsewhere
+    assert "too?" not in text
     assert text.count("The quota table is never read.") == 1
-    assert "## Open questions" not in text
-    assert "## Other review findings\n\n- **low**: Name the migration after the table." in text
+    appendix = text.split("## Appendix")[1]
+    assert "Other review findings (1)" in appendix
+    assert "- **low**: Name the migration after the table." in appendix
 
 
 def test_a_plan_without_notes_says_so() -> None:
-    text = render(plan(), "P")
-
-    assert "## Notes for the implementer" in text
-    assert "No notes." in text
+    assert "Nothing to check." in render(plan(), "P")
 
 
-def test_the_change_map_comes_right_before_the_steps() -> None:
-    named = plan().model_copy(
-        update={
-            "changes": (
-                ChangeRef(
-                    id="INSERT_TASK:X",
-                    type="INSERT_TASK",
-                    summary='Inserted "Check | budget" before "Pay".',
-                    needs_human=False,
-                ),
-            )
-        }
-    )
+def test_the_appendix_keeps_the_rest_folded_with_counts() -> None:
+    text = render(plan().model_copy(update={"assumptions": ("A1", "A2"), "risks": ("R1",)}), "P")
 
-    text = render(named, "P")
-
-    map_at = text.index("## Steps for each BPMN change")
-    assert text.index("## Notes for the implementer") < map_at < text.index("## Steps by layer")
+    appendix = text.split("## Appendix")[1]
     assert (
-        "| BPMN change | Database |\n|---|---|\n| Check \\| budget · `INSERT_TASK` | S1 |" in text
+        "<details><summary>Checklist coverage: 1 addressed, 0 not applicable, 0 missing"
+        "</summary>" in appendix
     )
+    assert "| B1 | `db.schema` | addressed | S1 |" in appendix
+    assert "<details><summary>Assumptions (2)</summary>\n\n- A1\n- A2\n\n</details>" in appendix
+    assert "<details><summary>Risks (1)</summary>" in appendix
+    assert "- step: not a usable path (``a`b``)" in appendix
+    assert "planner: m · prompt planner/3 · 2 calls · 15 tokens · 4 s" in appendix
+    assert appendix.count("<details>") == appendix.count("</details>")
 
 
-def test_a_plan_without_steps_has_no_change_map() -> None:
+def test_a_plan_without_steps_has_no_build_order() -> None:
     empty = plan().model_copy(update={"steps": (), "checklist_coverage": ()})
 
-    assert "## Steps for each BPMN change" not in render(empty, "P")
+    text = render(empty, "P")
+
+    assert "## Build order" not in text
+    assert "| B1 | Inserted it | X | – |" in text
 
 
-def test_the_indonesian_markdown_says_layer() -> None:
-    text = render(plan().model_copy(update={"language": "id"}), "P")
+def test_the_indonesian_markdown_reads_in_indonesian() -> None:
+    text = render(_two_changes(language="id"), "P")
 
-    assert "## Peta perubahan ke langkah" in text
-    assert "| Perubahan BPMN | Database |" in text
-    assert "## Langkah per lapisan" in text
+    assert "Versi 2 · lengkap · 4 langkah di 1 file · dibuat 15 Oktober 2026" in text
+    for heading in (
+        "## Perhatikan sebelum menulis kode",
+        "## Perubahan BPMN",
+        "## Urutan kerja",
+        "## Langkah per lapisan",
+        "## Lampiran",
+    ):
+        assert heading in text
+    assert (
+        '| B1 | "Check budget" (Finance) disisipkan di antara "Ask" dan "Pay" | X | S1–S4 |' in text
+    )
+    assert '| B2 | Lane baru "Finance" (perlu keputusan manusia) | Finance | – |' in text
+    assert "`backend/migrations/000010_budget.up.sql` · buat · untuk B1" in text
+    assert "**Selesai bila:**" in text

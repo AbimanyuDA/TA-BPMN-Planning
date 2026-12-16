@@ -1,6 +1,6 @@
 # M27: a plan Markdown a developer can read in one sitting
 
-Status: concept, not started.
+Status: built. The renderer follows this layout with the changes listed under *As built* at the end.
 
 ## Why
 
@@ -160,7 +160,8 @@ Simbol yang dibuang validator, keyakinan per langkah, dan eksekusi: 13 panggilan
 **Header line.** Version, mode, number of steps, number of distinct files, date in the plan
 language. No UTC clock time.
 
-**Konfirmasi dulu.** Replaces *Catatan untuk implementer* and the top of *Risiko*. It lists the
+**Konfirmasi dulu** (built as *Perhatikan sebelum menulis kode*). Replaces *Catatan untuk
+implementer* and the top of *Risiko*. It lists the
 planner's open questions and the implementer notes (unclear gateway, uncertain match, conflict,
 review finding, step missing, the call-link notes) in the existing order of kinds. Near-duplicates
 are merged by a plain rule: lowercase, drop stop words, and keep only the first of two lines whose
@@ -223,3 +224,37 @@ the planner unfrozen and a new evaluation round, so not before the defence:
 - A question asked several times in the old file appears once.
 - No internal change key appears outside the appendix.
 - The per-layer export and every evaluation number are unchanged.
+
+## As built
+
+Where the build differs from the rules above, and why:
+
+- **Notes heading.** *Perhatikan sebelum menulis kode* / *Read before writing code*, not
+  *Konfirmasi dulu*: most notes are things to keep in mind, and only some need the user. The
+  intro says when to check with the user. Empty: "Tidak ada yang perlu diperhatikan."
+- **Step source kept.** Each card keeps its `Sumber: τ …` line next to "untuk B…". The abstract
+  says every step names the τ it comes from, so the card says it directly.
+- **No folding of changes.** Every change keeps its own B row, `ADD_BRANCH` into a new stack
+  included. Folding would hide which change a step serves.
+- **Coverage.** One row per checklist item (change B number, item, status, steps or the reason),
+  not one row per change.
+- **Header.** Keeps the plan status (`lengkap` / `sebagian`), since "mode" is not stored.
+- **Change text.** The templates live in `app/plans/change_text.py`, not in `markdown.py`, and
+  work from the stored summary sentence. Every one of the 1,894 summaries in the evaluation
+  plans (11 change types) is translated; anything unknown falls back to the English sentence.
+- **Peta perubahan removed.** `app/plans/change_map.py` had no other caller and went with it.
+
+Measured on the 60 v5 full plans (scenarios 12 to 23, five runs each):
+
+| | Scenario 19 run 1 | Median of 60 | Largest |
+|---|---|---|---|
+| Overview lines (header to build order) | 55 | 54 | 79 |
+| Lines visible with folds closed | 439 | 437 | 729 |
+| Lines in the file | 1,250 | 1,262 | |
+
+Scenario 19 run 1 meets both targets. The file as a whole is not shorter, because nothing is
+dropped; the reader sees less of it at once. Repeats are removed only when the word overlap is
+0.6 or more. In scenario 19 the two questions about when the employee picks the preparation
+branch overlap less than that, so both stay. Merging them needs the planner change listed under
+*Out of scope*. The assumptions and risks that repeated the questions are now in the appendix.
+
