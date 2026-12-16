@@ -1,11 +1,11 @@
-import type { Prf, StackMode, Stat } from "@/lib/api/stackEval";
+import type { IterationPart, IterationQuality, Prf, StackMode, Stat } from "@/lib/api/stackEval";
 
 /** Text for the stack evaluation, in Indonesian like the E3 page and the thesis. */
 export const stackText = {
   crumb: "Evaluasi invisible task (τ)",
   title: "Evaluasi invisible non-prime task",
   description:
-    "E1-S, E2-S, dan E3-S: metode lengkap dibandingkan dengan ablation pada studi kasus stack XOR-AND, XOR-OR, dan AND-OR.",
+    "E1-S, E2-S, dan E3-S: mode lengkap dibandingkan dengan mode generik pada studi kasus stack XOR-AND, XOR-OR, dan AND-OR.",
   loading: "Menghitung hasil evaluasi",
   loadFailed: "Hasil evaluasi stack tidak dapat dimuat",
   setup: {
@@ -13,18 +13,18 @@ export const stackText = {
     process: (process: string) =>
       `Satu proses: L2 "Permintaan cuti" (${process}) dari Simple-Cuti. Proses aslinya tidak punya invisible task, jadi dibuat model studi kasus yang berisi ketiga jenis stack.`,
     modes:
-      "Setiap eksperimen dijalankan dua kali. Metode lengkap: τ diberi jenis stack, sisi, dan pasangannya, lalu perubahan stack dan checklist-nya ikut ke plan. Ablation: semua τ dianggap stack generik tanpa jenis. Penanganan lain sama, jadi selisihnya berasal dari penanganan stack saja.",
+      "Setiap eksperimen dijalankan dua kali. Mode lengkap: τ diberi jenis stack, sisi, dan pasangannya, lalu perubahan stack dan checklist-nya ikut ke plan. Mode generik: semua τ dianggap generik, tanpa jenis stack. Penanganan lain sama, jadi selisihnya berasal dari penanganan stack saja.",
     split: "Hasil dipilah per jenis stack, per jenis perubahan, dan per skenario, bukan per proses.",
     order: "E1-S dan E2-S mengukur apakah sistem membaca stack dengan benar. E3-S mengukur apakah plan perubahannya jadi lebih baik.",
   },
   summary: {
     label: "Ringkasan",
-    e1s: { name: "E1-S", question: "τ dikenali jenis dan sisinya", ablation: (n: number, total: number) => `Ablation: ${n} dari ${total}` },
-    e2s: { name: "E2-S", question: "Perubahan stack terdeteksi", ablation: (n: number, total: number) => `Ablation: ${n} dari ${total}` },
+    e1s: { name: "E1-S", question: "τ dikenali jenis dan sisinya", ablation: (n: number, total: number) => `Mode generik: ${n} dari ${total}` },
+    e2s: { name: "E2-S", question: "Perubahan stack terdeteksi", ablation: (n: number, total: number) => `Mode generik: ${n} dari ${total}` },
     e3s: {
       name: "E3-S",
-      question: "Recall butir stack di plan",
-      ablation: (value: string, p: string) => `Ablation: ${value} · p ${p}`,
+      question: "Recall butir stack di plan, iterasi 5 pada skenario uji",
+      ablation: (value: string, p: string) => `Mode generik: ${value} · p ${p}`,
     },
     of: (n: number, total: number) => `${n} dari ${total}`,
   },
@@ -52,7 +52,7 @@ export const stackText = {
     level: "Tingkat",
     levels: { tau: "τ ditemukan", label: "Jenis dan sisi benar", partner: "Pasangan benar" } as Record<string, string>,
     reading:
-      "Ablation menemukan semua τ, tetapi tidak tahu jenisnya. Kunci dan kode ditulis oleh orang yang sama, jadi angka 1,00 menunjukkan keduanya konsisten; manfaat metodenya diukur di E3-S.",
+      "Mode generik menemukan semua τ, tetapi tidak tahu jenisnya. Kunci dan kode ditulis oleh orang yang sama, jadi angka 1,00 menunjukkan keduanya konsisten; manfaat metodenya diukur di E3-S.",
   },
   e2s: {
     title: "E2-S: apakah perubahan stack terdeteksi?",
@@ -63,27 +63,32 @@ export const stackText = {
     type: "Jenis perubahan",
     expected: "Diharapkan",
     fullFound: "Lengkap menemukan",
-    instead: "Ablation melaporkan sebagai gantinya",
+    instead: "Mode generik melaporkan sebagai gantinya",
     reading:
-      "Ablation tidak pernah melaporkan perubahan stack. Ia hanya melihat jejaknya: task atau cabang ditambah dan dihapus, relasi berubah. Skenario 11 adalah kontrol: tidak boleh ada perubahan stack.",
+      "Mode generik tidak pernah melaporkan perubahan stack. Ia hanya melihat jejaknya: task atau cabang ditambah dan dihapus, relasi berubah. Skenario 11 adalah kontrol: tidak boleh ada perubahan stack.",
   },
   e3s: {
     title: "E3-S: apakah plan-nya lebih baik?",
     how: [
-      "Tiga skenario, satu per jenis stack, semuanya dari L2 Permintaan cuti yang asli.",
+      "Sembilan skenario dari L2 Permintaan cuti yang asli. Skenario 12–14 dipakai sejak iterasi 1, satu per jenis stack. Skenario 15–20 ditambahkan bertahap untuk menguji iterasi berikutnya.",
       "Setiap skenario diimplementasikan sungguhan di kode Simple-Cuti sampai tesnya lulus. Dari implementasi itu disusun butir kunci: apa yang harus direncanakan. Butir yang ada karena makna stack-nya diberi tanda stack.",
-      "Planner membuat plan 5 kali dengan metode lengkap dan 5 kali dengan ablation per skenario.",
-      "Model lain (penilai) menilai setiap plan terhadap butir kunci tanpa tahu mode plan itu: butir bernilai 1, 0,5, atau 0, dan setiap langkah plan dinilai sesuai, wajar, tidak perlu, atau keliru.",
+      "Planner membuat plan 5 kali dengan mode lengkap dan 5 kali dengan mode generik per skenario.",
+      "Model penilai menilai setiap plan terhadap butir kunci tanpa tahu mode plan itu: butir bernilai 1, 0,5, atau 0, dan setiap langkah plan dinilai sesuai, wajar, tidak perlu, atau keliru.",
+      "Mulai iterasi 4, setiap iterasi diuji pada dua skenario baru yang kuncinya dikunci sebelum planner iterasi itu dibekukan. Aturan tidak diperbaiki berdasarkan skenario itu. Hasil utamanya adalah iterasi 5 pada skenario 19 dan 20.",
     ],
-    metricsTitle: "E3-S metode lengkap dibanding ablation",
-    plans: (full: number, generic: number) => `${full} plan metode lengkap, ${generic} plan ablation`,
+    pickTitle: "Iterasi yang ditampilkan",
+    iterationLabel: (iteration: Pick<IterationQuality, "id" | "part">) =>
+      `Iterasi ${iteration.id.slice(1)} · ${PART_LABEL[iteration.part]}`,
+    finalTag: "hasil utama",
+    metricsTitle: "E3-S mode lengkap dibanding mode generik",
+    plans: (full: number, generic: number) => `${full} plan mode lengkap, ${generic} plan mode generik`,
     judge: (judge: string) => `Penilai: ${judge}`,
     metric: "Metrik",
     diff: "Selisih",
     p: "p",
     significant: "signifikan",
     notDifferent: "tidak berbeda",
-    pHint: "Uji Mann-Whitney U dua sisi antara plan metode lengkap dan plan ablation. p < 0,05 berarti selisihnya bukan kebetulan.",
+    pHint: "Uji Mann-Whitney U dua sisi antara plan mode lengkap dan plan mode generik. p < 0,05 berarti selisihnya bukan kebetulan.",
     layersTitle: "Recall per layer",
     layersHint: "Di layer mana perbedaannya terjadi. Sinkronisasi stack ada di layer state.",
     points: (n: number) => `${n} butir`,
@@ -94,14 +99,18 @@ export const stackText = {
     runsHint: "Klik satu plan untuk melihat nilai dan alasan penilai per butir dan per langkah.",
     runLabel: (mode: StackMode, attempt: number) => `${MODE_LABEL[mode]} #${attempt}`,
     runSummary: (f1: string, stack: string, steps: number) => `F1 ${f1} · stack ${stack} · ${steps} langkah`,
-    iterationsTitle: "Iterasi v1 dan v2",
+    iterationsTitle: "Riwayat iterasi E3-S",
     iterationsHint:
-      "v1 memakai aturan dampak awal. Temuannya: butir sinkronisasi boleh dijawab \"tidak berlaku\", checklist XOR-AND mengandaikan cabang dikerjakan orang, dan butir stack terlalu umum. v2 memperbaikinya berdasarkan makna stack, bukan isi kunci. Ablation tidak terpengaruh revisi ini.",
+      "Setiap baris dihitung ulang dari penilaian iterasinya. Iterasi 1–3 diperbaiki pada skenario yang sama dengan tempat ia dinilai. Baris skenario uji iterasi 4 dan 5 menunjukkan apakah perbaikannya berlaku pada skenario yang belum pernah dilihat.",
+    iteration: "Iterasi",
+    scenarioIds: "Skenario",
+    pF1: "p F1",
     threatsTitle: "Ancaman validitas",
     threats: [
-      "Implementasi referensi dan kuncinya ditulis oleh satu model. Penilainya model lain, tetapi kunci bisa condong ke satu cara implementasi.",
-      "Revisi v2 diuji pada skenario yang sama dengan v1. Karena itu v1 tetap dilaporkan.",
-      "Lima plan per mode per skenario masih sedikit; simpangan baku dan nilai p ikut dilaporkan.",
+      "Implementasi referensi dan kuncinya ditulis oleh satu model. Kunci itu bisa condong ke satu cara implementasi. Penilainya model lain dari penulis kunci, tetapi sama dengan model penulis plan.",
+      "Iterasi 1–3 dinilai pada skenario tempat aturannya diperbaiki, jadi angkanya cenderung optimistis. Iterasi sebelumnya tetap dilaporkan.",
+      "Lima plan per mode per skenario dan dua skenario uji per iterasi masih sedikit; simpangan baku dan nilai p ikut dilaporkan.",
+      "Semua skenario berasal dari satu aplikasi, dan skenario uji iterasi 5 tidak memuat stack AND-OR.",
     ],
   },
   run: {
@@ -115,7 +124,7 @@ export const stackText = {
   },
   card: {
     title: "Evaluasi invisible task (τ)",
-    hint: "E1-S, E2-S, dan E3-S untuk invisible non-prime task: metode lengkap dibanding ablation.",
+    hint: "E1-S, E2-S, dan E3-S untuk invisible non-prime task: mode lengkap dibanding mode generik.",
     metrics: (full: string, generic: string) => `Recall butir stack ${full} vs ${generic}`,
     detection: (labelled: number, taus: number, found: number, changes: number) =>
       `τ dikenali ${labelled}/${taus} · perubahan stack ${found}/${changes}`,
@@ -124,7 +133,14 @@ export const stackText = {
     "Dihitung ulang setiap halaman dibuka dari eval/ground_truth/simple-cuti/studi-kasus-stack/: E1-S dan E2-S menjalankan kode eksperimen, E3-S membaca penilaian di folder penilaian/.",
 } as const;
 
-export const MODE_LABEL: Record<StackMode, string> = { full: "Lengkap", generic: "Ablation" };
+export const MODE_LABEL: Record<StackMode, string> = { full: "Lengkap", generic: "Generik" };
+
+export const PART_LABEL: Record<IterationPart, string> = {
+  held_out: "skenario uji",
+  extra: "uji tambahan",
+  development: "skenario pengembangan",
+  all: "semua skenario",
+};
 
 export const METRIC_LABEL: Record<string, string> = {
   recall_stack: "Recall butir stack",

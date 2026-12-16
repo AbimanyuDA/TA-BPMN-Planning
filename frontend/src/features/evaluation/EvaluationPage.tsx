@@ -38,11 +38,7 @@ export function EvaluationPage() {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: projectName, to: `/projects/${projectId}` },
-          { label: evalText.crumb },
-        ]}
+        back={{ label: projectName, to: `/projects/${projectId}` }}
         title={report.data ? `${evalText.titlePrefix}: ${report.data.title}` : evalText.titlePrefix}
         description={report.data?.description}
         actions={<Tag tone="warning">{evalText.temporary}</Tag>}

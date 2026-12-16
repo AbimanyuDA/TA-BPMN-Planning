@@ -52,11 +52,13 @@ test("register, rename and delete a project", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1, name: "Sample shop" })).toBeVisible();
   await screenshotAtWidths(page, "project-detail");
 
-  await page.getByRole("link", { name: "Projects" }).first().click();
-  await expect(page.getByRole("link", { name: "Sample shop" })).toBeVisible();
+  await page.getByRole("link", { name: "Back to All projects" }).click();
+  // The sidebar lists the projects too; the card on the page is the one under test.
+  const main = page.getByRole("main");
+  await expect(main.getByRole("link", { name: "Sample shop" })).toBeVisible();
   await screenshotAtWidths(page, "projects-list");
 
-  await page.getByRole("link", { name: "Sample shop" }).click();
+  await main.getByRole("link", { name: "Sample shop" }).click();
   await page.getByRole("button", { name: "Delete project" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete project" }).click();
   await expect(page.getByRole("heading", { name: "No projects yet" })).toBeVisible();
@@ -105,7 +107,7 @@ test("processes found in the folder are added with the project", async ({ page }
   await page.getByRole("button", { name: "Create project" }).click();
 
   await expect(page.getByRole("heading", { level: 1, name: "Shop with BPMN" })).toBeVisible();
-  await expect(page.getByRole("link", { name: /Mini ERP/ })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("link", { name: /Mini ERP/ })).toBeVisible();
 
   await page.getByRole("button", { name: "Delete project" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete project" }).click();

@@ -9,15 +9,21 @@ import type { Plan, PlanStep } from "@/lib/api/types";
 import { server } from "@/test/setup";
 import { PlanDiagramTab } from "./PlanDiagramTab";
 
+const view = vi.hoisted(() => ({ zoomIn: vi.fn(), zoomOut: vi.fn(), fit: vi.fn(), focus: vi.fn() }));
+
 // bpmn-js needs a real browser; the stand-in draws each marked element as a button.
 vi.mock("@/features/processes/BpmnCanvas", async () => {
-  const { forwardRef } = await import("react");
+  const { forwardRef, useImperativeHandle } = await import("react");
   return {
-    BpmnCanvas: forwardRef(function Canvas(props: {
-      label: string;
-      markers?: Record<string, MarkerKind[]>;
-      onElementClick?: (id: string) => void;
-    }) {
+    BpmnCanvas: forwardRef(function Canvas(
+      props: {
+        label: string;
+        markers?: Record<string, MarkerKind[]>;
+        onElementClick?: (id: string) => void;
+      },
+      ref,
+    ) {
+      useImperativeHandle(ref, () => view);
       return (
         <ul aria-label={props.label}>
           {Object.entries(props.markers ?? {}).map(([id, kinds]) => (
@@ -47,6 +53,7 @@ const step = (id: string, change_ids: string[], title: string) =>
 const plan = {
   id: "plan1",
   process_id: "p1",
+  created_at: "2026-12-02T14:13:51Z",
   changes: [
     { id: "ACTIVITY_ADDED:LV-019", type: "ACTIVITY_ADDED", summary: "Added 'Tandai di kalender tim'", needs_human: false, new_key: "LV-019", old_key: null },
     { id: "ACTIVITY_REMOVED:LV-OLD", type: "ACTIVITY_REMOVED", summary: "Removed 'Kirim email'", needs_human: false, new_key: null, old_key: "LV-OLD" },
@@ -106,6 +113,40 @@ describe("PlanDiagramTab", () => {
 
     expect(await screen.findByRole("list", { name: "BPMN before the edit" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Kirim email" })).toBeInTheDocument();
+  });
+
+  it("says the diagram is the one saved with the plan", async () => {
+    show({ before: BEFORE, after: AFTER });
+
+    expect(await screen.findByText(/Saved with this plan on 2 Dec 2026/)).toBeInTheDocument();
+    expect(screen.getByText(/later edits to the draft do not change it/i)).toBeInTheDocument();
+  });
+
+  it("zooms and fits the diagram from the toolbar", async () => {
+    show({ before: BEFORE, after: AFTER });
+    await screen.findByRole("list", { name: "BPMN after the edit" });
+
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    await userEvent.click(screen.getByRole("button", { name: "Zoom out" }));
+    await userEvent.click(screen.getByRole("button", { name: "Fit the whole diagram" }));
+
+    expect(view.zoomIn).toHaveBeenCalledOnce();
+    expect(view.zoomOut).toHaveBeenCalledOnce();
+    expect(view.fit).toHaveBeenCalledOnce();
+  });
+
+  it("lists every change as a row naming its element, and marks the selected one", async () => {
+    show({ before: BEFORE, after: AFTER });
+
+    const list = await screen.findByRole("list", { name: "Changes in this plan" });
+    const row = within(list).getByRole("button", { name: /Added 'Tandai di kalender tim'/ });
+    expect(row).toHaveTextContent("Tandai di kalender tim");
+    expect(row).toHaveAttribute("aria-pressed", "false");
+
+    await userEvent.click(row);
+
+    expect(row).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("region", { name: "Tandai di kalender tim" })).toBeInTheDocument();
   });
 
   it("says so when the plan's diagram was not kept", async () => {

@@ -1,20 +1,14 @@
-import { FolderGit2, Plus, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { NavLink } from "react-router";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
+import { ProjectNav } from "@/features/navigation/ProjectNav";
+import { useNavContext } from "@/features/navigation/useNavContext";
+import { WorkspaceNav } from "@/features/navigation/WorkspaceNav";
 import { DESKTOP_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
-import { useProjects } from "@/lib/api/queries";
 import { cn } from "@/lib/cn";
 import { APP_NAME, APP_VERSION, LAB_NAME } from "@/lib/config";
 import { t } from "@/messages/en";
-
-const navClass = ({ isActive }: { isActive: boolean }) =>
-  cn(
-    "relative flex h-9 items-center gap-3 rounded-control px-3 text-body text-ink-2 hover:bg-gray-50 hover:text-ink",
-    isActive &&
-      "bg-white font-bold text-heading before:absolute before:inset-y-1 before:left-0 before:w-[3px] before:rounded-pill before:bg-brand hover:bg-white",
-  );
 
 interface SidebarProps {
   open: boolean;
@@ -22,7 +16,7 @@ interface SidebarProps {
 }
 
 export function Sidebar({ open, onClose }: SidebarProps) {
-  const projects = useProjects();
+  const context = useNavContext();
   const isDesktop = useMediaQuery(DESKTOP_QUERY);
   const closeButton = useRef<HTMLButtonElement>(null);
   const drawerOpen = open && !isDesktop;
@@ -63,20 +57,27 @@ export function Sidebar({ open, onClose }: SidebarProps) {
             <Icon icon={X} />
           </button>
         </div>
-        <div className="px-3 pt-5 lg:pt-5">
-          <Button to="/projects/new" icon={Plus} className="w-full">
-            {t.nav.newProject}
-          </Button>
+        {/* Inside a project, "New project" sits in the project switcher. */}
+        {!context.projectId && (
+          <div className="px-3 pt-5">
+            <Button to="/projects/new" icon={Plus} size="sm" variant="secondary" className="w-full">
+              {t.nav.newProject}
+            </Button>
+          </div>
+        )}
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-5 pb-6">
+          {context.projectId ? (
+            <ProjectNav
+              projectId={context.projectId}
+              processId={context.processId}
+              planId={context.planId}
+              projectPlanId={context.projectPlanId}
+            />
+          ) : (
+            <WorkspaceNav />
+          )}
         </div>
-        <nav aria-label={t.nav.label} className="mt-6 flex flex-col gap-0.5 px-3">
-          <p className="px-3 pb-2 text-label text-ink-2">{t.nav.workspace}</p>
-          <NavLink to="/" end className={navClass}>
-            <Icon icon={FolderGit2} size={20} />
-            <span className="flex-1">{t.nav.projects}</span>
-            {projects.data && <span className="text-small text-ink-3">{projects.data.length}</span>}
-          </NavLink>
-        </nav>
-        <p className="mt-auto border-t border-line px-6 py-5 text-small text-ink-2">
+        <p className="border-t border-line px-5 py-4 text-label font-normal text-ink-3">
           {APP_NAME} {APP_VERSION}
           <br />
           {LAB_NAME}

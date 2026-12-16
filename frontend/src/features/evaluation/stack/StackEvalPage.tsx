@@ -8,6 +8,7 @@ import { errorMessage } from "@/lib/api/errors";
 import { getStackReport, type StackReport } from "@/lib/api/stackEval";
 import { useProject } from "@/lib/api/queries";
 import { t } from "@/messages/en";
+import { GraphCompareCard } from "../graph/GraphCompareCard";
 import { evalText } from "../text";
 import { CaseStudySection } from "./CaseStudySection";
 import { E1sSection, E2sSection } from "./DetectionSections";
@@ -27,11 +28,7 @@ export function StackEvalPage() {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? t.common.loading, to: `/projects/${projectId}` },
-          { label: stackText.crumb },
-        ]}
+        back={{ label: project.data?.name ?? t.common.loading, to: `/projects/${projectId}` }}
         title={stackText.title}
         description={stackText.description}
         actions={<Tag tone="warning">{evalText.temporary}</Tag>}
@@ -51,6 +48,7 @@ function Report({ projectId, report }: { projectId: string; report: StackReport 
   return (
     <div className="flex flex-col gap-6">
       <Setup report={report} />
+      <GraphCompareCard projectId={projectId} />
       <CaseStudySection study={report.case} />
       <E1sSection e1s={report.e1s} />
       <E2sSection e2s={report.e2s} />

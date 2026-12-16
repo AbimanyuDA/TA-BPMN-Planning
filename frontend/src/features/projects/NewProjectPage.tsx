@@ -72,7 +72,7 @@ export function NewProjectPage() {
   return (
     <>
       <PageHeader
-        crumbs={[{ label: t.projects.title, to: "/" }, { label: t.newProject.title }]}
+        back={{ label: t.nav.allProjects, to: "/" }}
         title={t.newProject.title}
         description={t.newProject.intro}
       />

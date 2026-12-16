@@ -91,12 +91,8 @@ function MappingWorkspace({ process, mapping }: { process: Process; mapping: Map
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? "…", to: `/projects/${process.project_id}` },
-          { label: process.name, to: `/processes/${process.id}` },
-          { label: t.mapping.title },
-        ]}
+        back={{ label: process.name, to: `/processes/${process.id}` }}
+        context={project.data?.name}
         title={t.mapping.title}
         description={t.mapping.description}
         actions={

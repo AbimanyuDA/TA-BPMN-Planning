@@ -15,7 +15,7 @@ export function ProjectsPage() {
   return (
     <>
       <PageHeader
-        crumbs={[{ label: t.nav.workspace }, { label: t.projects.title }]}
+        context={t.nav.workspace}
         title={t.projects.title}
         description={count ? t.projects.count(count) : undefined}
         actions={

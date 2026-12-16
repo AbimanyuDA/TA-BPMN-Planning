@@ -120,8 +120,8 @@ export function useAddProcess(projectId: string) {
   });
 }
 
-export function useProcess(id: string) {
-  return useQuery({ queryKey: queryKeys.process(id), queryFn: () => getProcess(id) });
+export function useProcess(id: string, enabled = true) {
+  return useQuery({ queryKey: queryKeys.process(id), queryFn: () => getProcess(id), enabled });
 }
 
 export function useProcessXml(id: string, version: VersionKind, enabled = true) {

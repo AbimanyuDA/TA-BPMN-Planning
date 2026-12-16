@@ -40,9 +40,9 @@ export function usePlanBpmn(planId: string) {
   return useQuery({ queryKey: planKeys.bpmn(planId), queryFn: () => getPlanBpmn(planId), staleTime: Infinity });
 }
 
-export function usePlan(planId: string) {
+export function usePlan(planId: string, enabled = true) {
   // Plans never change once stored.
-  return useQuery({ queryKey: planKeys.plan(planId), queryFn: () => getPlan(planId), staleTime: Infinity });
+  return useQuery({ queryKey: planKeys.plan(planId), queryFn: () => getPlan(planId), staleTime: Infinity, enabled });
 }
 
 export function useCreatePlan(processId: string) {
@@ -98,12 +98,13 @@ export function useProjectPlans(projectId: string) {
   });
 }
 
-export function useProjectPlan(planId: string) {
+export function useProjectPlan(planId: string, enabled = true) {
   // Stored once, never changed.
   return useQuery({
     queryKey: planKeys.projectPlan(planId),
     queryFn: () => getProjectPlan(planId),
     staleTime: Infinity,
+    enabled,
   });
 }
 

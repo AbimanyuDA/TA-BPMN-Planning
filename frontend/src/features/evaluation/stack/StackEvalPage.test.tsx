@@ -76,7 +76,40 @@ const report: StackReport = {
   e3s: {
     iterations: [
       {
+        id: "v5",
+        part: "held_out",
+        judge: "google_genai:gemini-3.8-flash",
+        plans_per_mode: { full: 10, generic: 10 },
+        metrics: [metric("recall_stack", 0.693, 0.102, 0.00055), metric("f1", 0.905, 0.684, 0.0002)],
+        layers: [],
+        scenarios: [
+          {
+            id: "19-e3s-persiapan-berangkat",
+            title: "E3-S XOR-OR: persiapan berangkat",
+            stack: "XOR-OR",
+            task: "",
+            points: 12,
+            stack_points: 3,
+            core_points: 9,
+            metrics: [metric("f1", 0.9, 0.7, 0.01)],
+            runs: [],
+          },
+          {
+            id: "20-e3s-tindak-penolakan",
+            title: "E3-S XOR-AND: tindak penolakan",
+            stack: "XOR-AND",
+            task: "",
+            points: 12,
+            stack_points: 3,
+            core_points: 9,
+            metrics: [metric("f1", 0.91, 0.67, 0.01)],
+            runs: [],
+          },
+        ],
+      },
+      {
         id: "v2",
+        part: "all",
         judge: "google_genai:gemini-3.8-flash",
         plans_per_mode: { full: 15, generic: 15 },
         metrics: [
@@ -119,6 +152,7 @@ const report: StackReport = {
       },
       {
         id: "v1",
+        part: "all",
         judge: "google_genai:gemini-3.8-flash",
         plans_per_mode: { full: 9, generic: 9 },
         metrics: [metric("recall_stack", 0.438, 0.29, 0.064), metric("f1", 0.476, 0.44, 0.5)],
@@ -178,7 +212,7 @@ describe("StackEvalPage", () => {
     const headline = screen.getByRole("region", { name: "Ringkasan" });
     expect(within(headline).getByText("101 dari 101")).toBeInTheDocument();
     expect(within(headline).getByText("16 dari 16")).toBeInTheDocument();
-    expect(within(headline).getByText("0,77")).toBeInTheDocument();
+    expect(within(headline).getByText("0,69")).toBeInTheDocument();
   });
 
   it("lists the case study scenarios with their expected stack change", async () => {
@@ -200,23 +234,42 @@ describe("StackEvalPage", () => {
     expect(within(e2s).getByRole("row", { name: /01-dokumen-wajib-semua/ })).toHaveTextContent("RELATION_TYPE_CHANGED (6)");
   });
 
-  it("compares the full method with the ablation in E3-S, with p and the earlier iteration", async () => {
+  it("leads E3-S with the final iteration on its held-out scenarios", async () => {
     renderPage();
 
-    const metrics = await screen.findByRole("table", { name: "E3-S metode lengkap dibanding ablation" });
+    const metrics = await screen.findByRole("table", { name: "E3-S mode lengkap dibanding mode generik" });
+    const stackRow = within(metrics).getByRole("row", { name: /Recall butir stack/ });
+    expect(stackRow).toHaveTextContent("0,69");
+    expect(stackRow).toHaveTextContent("0,10");
+    expect(screen.getByRole("button", { name: "Iterasi 5 · skenario uji" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("heading", { name: "E3-S XOR-AND: tindak penolakan" })).toBeInTheDocument();
+    const history = screen.getByRole("table", { name: "Riwayat iterasi E3-S" });
+    const final = within(history).getByRole("row", { name: /Iterasi 5 · skenario uji/ });
+    expect(final).toHaveTextContent("19, 20");
+    expect(final).toHaveTextContent("0,91");
+    expect(final).toHaveTextContent("0,68");
+    expect(within(history).getByRole("row", { name: /Iterasi 1 · semua skenario/ })).toHaveTextContent("0,48");
+  });
+
+  it("shows an earlier iteration with its p values when picked", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Iterasi 2 · semua skenario" }));
+
+    const metrics = screen.getByRole("table", { name: "E3-S mode lengkap dibanding mode generik" });
     const stackRow = within(metrics).getByRole("row", { name: /Recall butir stack/ });
     expect(stackRow).toHaveTextContent("0,77");
-    expect(stackRow).toHaveTextContent("0,30");
     expect(stackRow).toHaveTextContent("< 0,001");
     expect(within(metrics).getByRole("row", { name: /^Precision/ })).toHaveTextContent("tidak berbeda");
-    const iterations = screen.getByRole("table", { name: "Iterasi v1 dan v2" });
-    expect(within(iterations).getByRole("row", { name: /Recall butir stack/ })).toHaveTextContent("0,44");
+    expect(screen.getByRole("heading", { name: "E3-S XOR-AND: kalender tim" })).toBeInTheDocument();
   });
 
   it("opens one run with the judge's reasons", async () => {
     const user = userEvent.setup();
     renderPage();
 
+    await user.click(await screen.findByRole("button", { name: "Iterasi 2 · semua skenario" }));
     await user.click(await screen.findByRole("button", { name: /Lengkap #1/ }));
 
     expect(await screen.findByText("S1 menulis keduanya dalam satu transaksi.")).toBeInTheDocument();
@@ -232,7 +285,7 @@ describe("StackEvalCard", () => {
 
     const link = await screen.findByRole("link", { name: /Evaluasi invisible task/ });
     expect(link).toHaveAttribute("href", "/projects/p1/eval-stack");
-    expect(link).toHaveTextContent("Recall butir stack 0,77 vs 0,30");
+    expect(link).toHaveTextContent("Recall butir stack 0,69 vs 0,10");
   });
 
   it("stays hidden when the project has no case study", async () => {

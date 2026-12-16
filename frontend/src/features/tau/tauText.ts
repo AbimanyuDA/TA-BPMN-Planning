@@ -26,7 +26,7 @@ export const tauText = {
       "Where a choice leads straight into an AND or OR gateway, the BPMN holds a task with no name and no shape: τ. It carries a rule the code has to keep. The planner finds every τ, follows what your edit does to it, and turns that into plan steps.",
     counts: (stacks: number, taus: number) => `${stacks} ${stacks === 1 ? "stack" : "stacks"} · ${taus} τ`,
     none: "This diagram has no τ: no choice leads straight into an AND or OR gateway.",
-    off: "τ handling is switched off (STACK_HANDLING=generic), the ablation of the evaluation. The planner reads every τ as a plain connector.",
+    off: "τ handling is switched off (STACK_HANDLING=generic), the generic mode of the evaluation. The planner reads every τ as a plain connector.",
     choice: "Choice",
     block: "Block",
     merge: "Merge",
@@ -54,11 +54,11 @@ export const tauText = {
   ablation: {
     title: "The same edit without τ handling",
     intro:
-      "The ablation of the evaluation: the same diff with every τ read as a plain connector, so stacks are not recognised. Everything else stays the same.",
+      "The generic mode of the evaluation: the same diff with every τ read as a plain connector, so stacks are not recognised. Everything else stays the same.",
     full: "With τ handling",
-    generic: "Without τ handling (ablation)",
+    generic: "Without τ handling (generic mode)",
     onlyFull: "Changes only the full method reports",
-    onlyGeneric: "Changes only the ablation reports",
+    onlyGeneric: "Changes only the generic mode reports",
     lost: "Checklist items the planner would not get",
     shared: (n: number) => `Both report the other ${n} ${n === 1 ? "change" : "changes"} the same way.`,
     nothing: "Nothing.",

@@ -45,11 +45,7 @@ export function LevelPage() {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? "…", to: `/projects/${projectId}` },
-          { label: t.levels.title },
-        ]}
+        back={{ label: project.data?.name ?? "…", to: `/projects/${projectId}` }}
         title={title}
       />
       {/* Six tabs do not fit a phone; the row scrolls sideways instead of wrapping. */}

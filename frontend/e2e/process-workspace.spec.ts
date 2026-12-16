@@ -74,7 +74,7 @@ test("editing a process shows the changes against the baseline", async ({ page }
   await page.getByRole("button", { name: "Save draft" }).click();
   await expect(page.getByText(/^Draft saved/)).toBeVisible();
 
-  await page.getByRole("link", { name: "Shop" }).click();
+  await page.getByRole("link", { name: "Back to Shop" }).click();
   await expect(page.getByText("Draft in progress")).toBeVisible();
 
   // Clean up: deleting the project takes its process and draft with it.

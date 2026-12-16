@@ -11,11 +11,7 @@ export function CodePage() {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? "…", to: `/projects/${projectId}` },
-          { label: t.code.title },
-        ]}
+        back={{ label: project.data?.name ?? "…", to: `/projects/${projectId}` }}
         title={t.code.pageTitle}
       />
       <p className="mb-5 max-w-[760px] text-body text-ink-2">{t.code.pageBody}</p>

@@ -2,6 +2,7 @@ import { FolderOpen, ListChecks, RotateCcw, Save } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { useCallerBack } from "@/features/navigation/useCallerBack";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
@@ -58,6 +59,7 @@ export function ProcessPage() {
 
 function Workspace({ process }: { process: Process }) {
   const project = useProject(process.project_id);
+  const back = useCallerBack(process, project.data?.name);
   const startVersion = process.draft ? "draft" : "baseline";
   const start = useProcessXml(process.id, startVersion);
   const [tab, setTab] = useState<Tab>("edit");
@@ -160,11 +162,13 @@ function Workspace({ process }: { process: Process }) {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? "…", to: `/projects/${process.project_id}` },
-          { label: process.name },
-        ]}
+        back={back}
+        context={[
+          process.level !== null ? t.levels.badge(process.level, t.levels.name[process.level] ?? "") : null,
+          project.data?.name,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
         title={process.name}
         actions={
           <>

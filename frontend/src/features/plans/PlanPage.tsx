@@ -1,12 +1,12 @@
 import { Download, FolderArchive } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
-import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { Select } from "@/components/ui/Select";
 import { Status } from "@/components/ui/Status";
+import { Tabs } from "@/components/ui/Tabs";
 import { Tag } from "@/components/ui/Tag";
 import { downloadJson } from "@/features/mapping/transfer";
 import { ApiError, errorMessage } from "@/lib/api/errors";
@@ -15,11 +15,13 @@ import { getPlanMarkdown } from "@/lib/api/plans";
 import { API_BASE_URL } from "@/lib/config";
 import { useProcess, useProject } from "@/lib/api/queries";
 import { PLAN_LAYER_ORDER, type Plan, type PlanChange } from "@/lib/api/types";
+import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
 import { t } from "@/messages/en";
 import { CodeExplorer } from "@/features/code/CodeExplorer";
 import { changesFromPlans } from "@/features/code/planChanges";
 import { PlanEvaluation } from "@/features/evaluation/PlanEvaluation";
+import { ChangeMapTable } from "./ChangeMapTable";
 import { ImplementerNotes } from "./ImplementerNotes";
 import { notesOf } from "./planNotes";
 import { PlanCompare } from "./PlanCompare";
@@ -67,6 +69,7 @@ function PlanView({ plan }: { plan: Plan }) {
   const na = plan.checklist_coverage.filter((c) => c.status === "not_applicable").length;
   const missing = plan.checklist_coverage.length - done - na;
   const processName = process.data?.name ?? "…";
+  const wide = tab === "diagram";
 
   // Links to a step land on the Steps tab; scroll once its card is there.
   useEffect(() => {
@@ -92,12 +95,8 @@ function PlanView({ plan }: { plan: Plan }) {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: project.data?.name ?? "…", to: process.data ? `/projects/${process.data.project_id}` : undefined },
-          { label: processName, to: `/processes/${plan.process_id}` },
-          { label: t.plans.crumb(plan.version) },
-        ]}
+        back={{ label: processName, to: `/processes/${plan.process_id}` }}
+        context={project.data?.name}
         title={t.plans.title(plan.version)}
         actions={
           <>
@@ -106,7 +105,7 @@ function PlanView({ plan }: { plan: Plan }) {
                 aria-label={t.plans.version}
                 value={plan.id}
                 onChange={(event) => navigate(`/plans/${event.target.value}${location.search}`)}
-                className="w-72"
+                className="w-full sm:w-72"
               >
                 {items.map((v) => (
                   <option key={v.id} value={v.id}>
@@ -128,26 +127,34 @@ function PlanView({ plan }: { plan: Plan }) {
         }
       />
 
-      <div className="mb-5 flex flex-wrap items-center gap-x-6 gap-y-2">
-        <Status tone={plan.status === "complete" ? "success" : "warning"}>{t.plans.status[plan.status]}</Status>
-        <span className="text-small text-ink">{t.plans.counts(plan.steps.length, plan.changes.length)}</span>
-        <span className="text-small text-ink-2">{t.plans.coverageCounts(done, na, missing)}</span>
-        <span className="text-small text-ink-3">{formatDateTime(plan.created_at)}</span>
-        {process.data && (
-          <span className="flex items-center gap-2 text-small text-ink">
-            {process.data.level !== null && (
-              <Tag tone="info">{t.levels.badge(process.data.level, t.levels.name[process.data.level] ?? "")}</Tag>
-            )}
-            {processName}
-          </span>
-        )}
-        {plan.parent_version && (
-          <span className="text-small text-ink-2">
-            {t.plans.revisedFrom(plan.parent_version)}
-            {plan.revision && <q className="ml-1 text-ink">{plan.revision.constraint}</q>}
-          </span>
-        )}
-      </div>
+      <PlanFacts
+        facts={[
+          { label: t.plans.facts.status, value: <Status tone={plan.status === "complete" ? "success" : "warning"}>{t.plans.status[plan.status] ?? plan.status}</Status> },
+          { label: t.plans.facts.steps, value: t.plans.counts(plan.steps.length, plan.changes.length) },
+          { label: t.plans.facts.checklist, value: t.plans.coverageCounts(done, na, missing) },
+          { label: t.plans.facts.made, value: formatDateTime(plan.created_at) },
+          process.data && {
+            label: t.plans.facts.process,
+            value: (
+              <span className="flex flex-wrap items-center gap-2">
+                {process.data.level !== null && (
+                  <Tag tone="info">{t.levels.badge(process.data.level, t.levels.name[process.data.level] ?? "")}</Tag>
+                )}
+                {processName}
+              </span>
+            ),
+          },
+          plan.parent_version && {
+            label: t.plans.facts.revised,
+            value: (
+              <>
+                {t.plans.revisedFrom(plan.parent_version)}
+                {plan.revision && <q className="ml-1">{plan.revision.constraint}</q>}
+              </>
+            ),
+          },
+        ]}
+      />
       {plan.status === "partial" && <Alert tone="warning" title={t.plans.partialNote} className="mb-5" />}
       <div className="mb-5 empty:hidden">
         <PlanEvaluation projectId={process.data?.project_id} planId={plan.id} processId={plan.process_id} version={plan.version} />
@@ -157,20 +164,22 @@ function PlanView({ plan }: { plan: Plan }) {
       </div>
       {exportError && <Alert tone="error" title={exportError} className="mb-5" />}
 
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <div className="min-w-0">
-          {/* The tabs do not fit a phone; the row scrolls instead of widening the page. */}
-          <div className="-mx-1 overflow-x-auto px-1 pb-1">
-            <SegmentedTabs
-              tabs={tabs.map((value) => ({ value, label: value === "tau" ? `${t.plans.tabs.tau} · ${tauChanges}` : t.plans.tabs[value] }))}
-              value={tab}
-              onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
-              label={t.plans.tabsLabel}
-              idPrefix="plan"
-            />
-          </div>
+      {/* The tabs do not fit a phone; the row scrolls instead of widening the page. */}
+      <div className="overflow-x-auto">
+        <Tabs
+          tabs={tabs.map((value) => ({ value, label: t.plans.tabs[value], count: value === "tau" ? tauChanges : undefined }))}
+          value={tab}
+          onChange={(next) => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}
+          label={t.plans.tabsLabel}
+          idPrefix="plan"
+        />
+      </div>
 
-          <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`} className="mt-5">
+      {/* The diagram needs the width more than the thread needs to sit beside it; there the thread
+          moves under the tab. */}
+      <div className={cn("mt-6 grid items-start gap-6", !wide && "lg:grid-cols-[minmax(0,1fr)_360px]")}>
+        <div className="min-w-0">
+          <div role="tabpanel" id={`plan-panel-${tab}`} aria-labelledby={`plan-tab-${tab}`}>
             {tab === "overview" && <PlanOverview plan={plan} />}
             {tab === "diagram" && <PlanDiagramTab plan={plan} />}
             {tab === "tau" && <TauTrace plan={plan} projectId={process.data?.project_id} />}
@@ -189,11 +198,34 @@ function PlanView({ plan }: { plan: Plan }) {
             )}
           </div>
         </div>
-        <aside className="lg:sticky lg:top-20">
+        <aside className={cn(!wide && "lg:sticky lg:top-20", wide && "max-w-[720px]")}>
           <RevisionPanel plan={plan} />
         </aside>
       </div>
     </>
+  );
+}
+
+interface Fact {
+  label: string;
+  value: ReactNode;
+}
+
+/** The plan's facts as labelled cells on one rule-separated strip, instead of loose fragments. */
+function PlanFacts({ facts }: { facts: (Fact | null | undefined | false | 0)[] }) {
+  const shown = facts.filter((fact): fact is Fact => Boolean(fact));
+  return (
+    <dl
+      aria-label={t.plans.facts.label}
+      className="mb-6 grid grid-cols-2 gap-y-4 border-y border-line py-4 sm:flex sm:flex-wrap sm:gap-y-3 sm:divide-x sm:divide-line"
+    >
+      {shown.map((fact) => (
+        <div key={fact.label} className="min-w-0 pr-6 sm:px-6 sm:first:pl-0">
+          <dt className="text-label font-normal text-ink-3">{fact.label}</dt>
+          <dd className="mt-1 text-small text-ink">{fact.value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -203,6 +235,7 @@ function Steps({ plan }: { plan: Plan }) {
   if (groups.length === 0) return <p className="text-body text-ink-2">{t.services.none}</p>;
   return (
     <div className="flex flex-col gap-10">
+      <ChangeMapTable plan={plan} />
       {groups.map((group) => (
         <section key={group.service} id={`service-${group.service}`} aria-labelledby={`service-${group.service}-title`} className="scroll-mt-24">
           <header className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line pb-2">

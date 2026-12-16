@@ -60,11 +60,8 @@ function ProjectPlanView({ plan }: { plan: ProjectPlan }) {
   return (
     <>
       <PageHeader
-        crumbs={[
-          { label: t.projects.title, to: "/" },
-          { label: projectName, to: `/projects/${plan.project_id}` },
-          { label: t.projectPlans.version(plan.version) },
-        ]}
+        back={{ label: projectName, to: `/projects/${plan.project_id}` }}
+        context={t.nav.projectPlans}
         title={t.projectPlans.pageTitle(plan.version)}
         actions={
           <>

@@ -1,5 +1,6 @@
 import { useRef, type KeyboardEvent } from "react";
 import { cn } from "@/lib/cn";
+import { nextTabIndex } from "./tabKeys";
 
 interface Tab<T extends string> {
   value: T;
@@ -20,17 +21,10 @@ export function SegmentedTabs<T extends string>({ tabs, value, onChange, label, 
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
 
   function onKeyDown(event: KeyboardEvent, index: number) {
-    const last = tabs.length - 1;
-    const next =
-      event.key === "ArrowRight" ? (index === last ? 0 : index + 1)
-      : event.key === "ArrowLeft" ? (index === 0 ? last : index - 1)
-      : event.key === "Home" ? 0
-      : event.key === "End" ? last
-      : null;
-    if (next === null) return;
+    const next = nextTabIndex(event.key, index, tabs.length);
+    const tab = next === null ? undefined : tabs[next];
+    if (next === null || !tab) return;
     event.preventDefault();
-    const tab = tabs[next];
-    if (!tab) return;
     onChange(tab.value);
     buttons.current[next]?.focus();
   }

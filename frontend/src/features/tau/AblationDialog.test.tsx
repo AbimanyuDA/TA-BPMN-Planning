@@ -50,6 +50,8 @@ describe("AblationDialog", () => {
     expect(screen.getByText("Status complete only when every branch is done")).toBeInTheDocument();
     expect(screen.getByText("summary of STACK_FORMED:tau")).toBeInTheDocument();
     expect(screen.getByText(/Both report the other 1 change the same way/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Without τ handling (generic mode)" })).toBeInTheDocument();
+    expect(screen.queryByText(/ablation/i)).not.toBeInTheDocument();
     expect(sent).toMatchObject({ to_xml: "<xml/>", stack_handling: "generic" });
   });
 });

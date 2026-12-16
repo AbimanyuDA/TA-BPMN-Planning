@@ -47,6 +47,11 @@ export const router = createBrowserRouter([
         path: "projects/:projectId/eval-stack",
         lazy: async () => ({ Component: (await import("@/features/evaluation/stack/StackEvalPage")).StackEvalPage }),
       },
+      {
+        // With the activity graph against without it, on the same case study (M23).
+        path: "projects/:projectId/eval-graph",
+        lazy: async () => ({ Component: (await import("@/features/evaluation/graph/GraphComparePage")).GraphComparePage }),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

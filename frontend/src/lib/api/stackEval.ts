@@ -1,7 +1,10 @@
 import { request } from "./client";
 
 export type StackMode = "full" | "generic";
-export type StackIteration = "v2" | "v1";
+export type StackIteration = "v5" | "v4" | "v3" | "v2" | "v1";
+/** held_out: scenarios locked before the iteration was frozen and never used to revise it.
+ * extra: a later test of the frozen iteration on new activities, reported on its own. */
+export type IterationPart = "all" | "held_out" | "extra" | "development";
 
 /** True positives, false positives and false negatives; a rate with nothing to measure is null. */
 export interface Prf {
@@ -112,6 +115,7 @@ export interface ScenarioQuality {
 
 export interface IterationQuality {
   id: StackIteration;
+  part: IterationPart;
   judge: string;
   plans_per_mode: Partial<Record<StackMode, number>>;
   metrics: MetricCompare[];

@@ -11,6 +11,7 @@ import type { Project } from "@/lib/api/types";
 import { formatDateTime } from "@/lib/format";
 import { CodeIndexCard } from "@/features/codeIndex/CodeIndexCard";
 import { EvaluationsCard } from "@/features/evaluation/EvaluationsCard";
+import { GraphCompareCard } from "@/features/evaluation/graph/GraphCompareCard";
 import { StackEvalCard } from "@/features/evaluation/stack/StackEvalCard";
 import { CodeSearch } from "@/features/codeIndex/CodeSearch";
 import { ProcessesCard } from "@/features/processes/ProcessesCard";
@@ -51,7 +52,8 @@ export function ProjectPage() {
   return (
     <>
       <PageHeader
-        crumbs={[{ label: t.projects.title, to: "/" }, { label: data.name }]}
+        back={{ label: t.nav.allProjects, to: "/" }}
+        context={t.nav.project}
         title={data.name}
         actions={
           <>
@@ -69,6 +71,7 @@ export function ProjectPage() {
         <ProcessesCard projectId={data.id} />
         <ProjectPlansCard projectId={data.id} />
         <StackEvalCard projectId={data.id} />
+        <GraphCompareCard projectId={data.id} />
         <EvaluationsCard projectId={data.id} rootPath={data.root_path} />
         <CodeIndexCard projectId={data.id} />
         <CodeSearch projectId={data.id} />

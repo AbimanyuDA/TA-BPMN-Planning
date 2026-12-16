@@ -95,7 +95,7 @@ describe("EvaluationPage", () => {
     expect(screen.getByText("37,5%")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "A · L3 Tetapkan jatah tahunan" })).toHaveAttribute("href", "#skenario-A");
     expect(screen.getByRole("link", { name: /buka plan v3/i })).toHaveAttribute("href", "/plans/plan-a");
-    expect(await screen.findByRole("link", { name: "Simple Cuti" })).toHaveAttribute("href", "/projects/p1");
+    expect(await screen.findByRole("link", { name: "Back to Simple Cuti" })).toHaveAttribute("href", "/projects/p1");
     expect(screen.getByText(/eval\/ground_truth\/simple-cuti\/e3-referensi-llm\/kelola-jatah-cuti/)).toBeInTheDocument();
   });
 

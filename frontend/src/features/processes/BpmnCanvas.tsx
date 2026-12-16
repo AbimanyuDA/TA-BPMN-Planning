@@ -9,7 +9,15 @@ export type MarkerKind = "added" | "changed" | "removed" | "review" | "mapped" |
 
 export interface BpmnCanvasHandle {
   focus: (elementId: string) => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  /** Fits the diagram again, as on load; also after the canvas itself changed size. */
+  fit: () => void;
 }
+
+/** How a diagram is placed after import: "readable" keeps labels legible and lets wide processes
+ * scroll (the editor); "whole" shows the full process, for a viewer with zoom buttons. */
+export type CanvasFit = "readable" | "whole";
 
 interface BpmnCanvasProps {
   xml: string;
@@ -23,6 +31,9 @@ interface BpmnCanvasProps {
   onError?: (message: string | null) => void;
   /** View mode: called with the BPMN id of a clicked shape. */
   onElementClick?: (elementId: string) => void;
+  fit?: CanvasFit;
+  /** Called with the zoom level (1 = 100 %) whenever the view moves or zooms. */
+  onZoom?: (scale: number) => void;
   label: string;
   className?: string;
 }
@@ -44,6 +55,7 @@ interface Canvas {
   addMarker: (element: unknown, marker: string) => void;
   removeMarker: (element: unknown, marker: string) => void;
   scrollToElement: (element: unknown) => void;
+  resized: () => void;
 }
 interface ElementRegistry {
   get: (id: string) => unknown;
@@ -85,6 +97,36 @@ function fitReadable(canvas: Canvas, editing: boolean) {
   });
 }
 
+// Margin around the whole diagram, in screen pixels.
+const WHOLE_PADDING = 32;
+const ZOOM_STEP = 1.2;
+const ZOOM_LIMITS = { min: 0.2, max: 4 };
+
+function fitWhole(canvas: Canvas) {
+  canvas.resized();
+  const { inner, outer } = canvas.viewbox();
+  if (inner.width === 0 || inner.height === 0 || outer.width === 0) return;
+  // outer is the container in screen pixels, inner the diagram in diagram units.
+  const scale = Math.min(
+    (outer.width - 2 * WHOLE_PADDING) / inner.width,
+    (outer.height - 2 * WHOLE_PADDING) / inner.height,
+    1,
+  );
+  const width = outer.width / scale;
+  const height = outer.height / scale;
+  canvas.viewbox({
+    x: inner.x - (width - inner.width) / 2,
+    y: inner.y - (height - inner.height) / 2,
+    width,
+    height,
+  });
+}
+
+function zoomBy(canvas: Canvas, factor: number) {
+  const level = canvas.zoom() * factor;
+  canvas.zoom(Math.min(Math.max(level, ZOOM_LIMITS.min), ZOOM_LIMITS.max));
+}
+
 const MARKER_CLASS: Record<MarkerKind, string> = {
   added: "cp-added",
   changed: "cp-changed",
@@ -102,7 +144,7 @@ const MARKER_CLASS: Record<MarkerKind, string> = {
  * out through `onChange` with the exported XML.
  */
 export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function BpmnCanvas(
-  { xml, mode, markers = {}, badges = NO_BADGES, onChange, onReady, onError, onElementClick, label, className },
+  { xml, mode, markers = {}, badges = NO_BADGES, onChange, onReady, onError, onElementClick, fit = "readable", onZoom, label, className },
   ref,
 ) {
   const container = useRef<HTMLDivElement>(null);
@@ -113,7 +155,9 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
   const onErrorRef = useRef(onError);
   const onReadyRef = useRef(onReady);
   const onClickRef = useRef(onElementClick);
+  const onZoomRef = useRef(onZoom);
   useEffect(() => {
+    onZoomRef.current = onZoom;
     onChangeRef.current = onChange;
     onErrorRef.current = onError;
     onReadyRef.current = onReady;
@@ -132,10 +176,13 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
       if (cancelled || !container.current) return;
       viewer = new Viewer({ container: container.current });
       instance.current = viewer;
+      viewer.on("canvas.viewbox.changed", (event: { viewbox: Viewbox }) => onZoomRef.current?.(event.viewbox.scale));
       try {
         await viewer.importXML(xml);
         if (cancelled) return;
-        fitReadable(viewer.get<Canvas>("canvas"), mode === "edit");
+        const canvas = viewer.get<Canvas>("canvas");
+        if (fit === "whole") fitWhole(canvas);
+        else fitReadable(canvas, mode === "edit");
         applied.current = {};
         setReady((n) => n + 1);
         onErrorRef.current?.(null);
@@ -168,6 +215,8 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
       viewer?.destroy();
       instance.current = null;
     };
+    // The fit only applies to the first placement; changing it later must not re-import.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [xml, mode]);
 
   useEffect(() => {
@@ -198,7 +247,7 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
     overlays.remove({ type: BADGE_OVERLAY });
     for (const [id, text] of Object.entries(badges)) {
       const element = registry.get(id);
-      if (element) overlays.add(element, BADGE_OVERLAY, { position: { top: -22, left: 4 }, html: badgeElement(text), scale: { min: 1 } });
+      if (element) overlays.add(element, BADGE_OVERLAY, { position: { top: -22, left: 4 }, html: badgeElement(text), scale: { min: 0.8 } });
     }
   }, [badges, ready]);
 
@@ -211,6 +260,21 @@ export const BpmnCanvas = forwardRef<BpmnCanvasHandle, BpmnCanvasProps>(function
       canvas.scrollToElement(element);
       canvas.addMarker(element, "cp-focus");
       window.setTimeout(() => canvas.removeMarker(element, "cp-focus"), 1600);
+    },
+    zoomIn() {
+      const viewer = instance.current;
+      if (viewer) zoomBy(viewer.get<Canvas>("canvas"), ZOOM_STEP);
+    },
+    zoomOut() {
+      const viewer = instance.current;
+      if (viewer) zoomBy(viewer.get<Canvas>("canvas"), 1 / ZOOM_STEP);
+    },
+    fit() {
+      const viewer = instance.current;
+      if (!viewer) return;
+      const canvas = viewer.get<Canvas>("canvas");
+      if (fit === "whole") fitWhole(canvas);
+      else fitReadable(canvas, mode === "edit");
     },
   }));
 

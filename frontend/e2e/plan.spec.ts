@@ -54,7 +54,7 @@ test("generate a plan for a saved draft and read it", async ({ page }) => {
     await expect(page.getByRole("heading", { name: "Checklist coverage" })).toBeVisible();
 
     await expect(page.getByRole("heading", { name: "What changes where" })).toBeVisible();
-    await page.getByRole("tab", { name: "Steps by service" }).click();
+    await page.getByRole("tab", { name: "Steps by layer" }).click();
     await expect(page).toHaveURL(/tab=steps/);
     // Steps are grouped by the part of the system they change; the handler is backend code.
     const backend = page.getByRole("region", { name: "Backend" });
