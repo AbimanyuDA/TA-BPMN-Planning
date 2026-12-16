@@ -1,0 +1,447 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_handover_preparation.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema tabel persiapan serah terima cuti",
+   "description": "Menambahkan kolom atau tabel baru untuk menyimpan data persiapan sebelum cuti 5 hari atau lebih (LV-027 dan LV-028). Sesuai BPMN, karyawan yang cuti >= 5 hari wajib memilih minimal satu persiapan: pengembalian barang inventaris (teks maksimal 200 karakter) dan/atau pengalihan surel kantor (ke karyawan lain selain pemohon). Menambahkan kolom `returned_items` (TEXT CHECK (char_length(returned_items) <= 200)) dan `forward_email_to` (TEXT REFERENCES employees(id)) ke tabel `leave_requests`, serta batasan bahwa `forward_email_to` tidak boleh sama dengan `employee_id`.",
+   "rationale": "BPMN menambahkan gateway cuti >= 5 hari dan dua tugas persiapan: LV-027 (pengembalian barang, maks 200 karakter) dan LV-028 (pengalihan surel ke karyawan lain). Data ini harus dipersistensikan di basis data.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN returned_items TEXT CHECK (returned_items IS NULL OR char_length(returned_items) <= 200),\n    ADD COLUMN forward_email_to TEXT REFERENCES employees (id),\n    ADD CONSTRAINT check_forward_not_self CHECK (forward_email_to IS NULL OR forward_email_to <> employee_id);",
+   "acceptance_criteria": [
+    "Migrasi 000003_handover_preparation.up.sql berhasil dieksekusi pada database PostgreSQL.",
+    "Kolom returned_items menolak string dengan panjang lebih dari 200 karakter.",
+    "Constraint check_forward_not_self menolak nilai forward_email_to yang bernilai sama dengan employee_id."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_handover_preparation.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat rollback migrasi untuk kolom persiapan serah terima",
+   "description": "Menghapus kolom `returned_items` dan `forward_email_to` serta batasan `check_forward_not_self` dari tabel `leave_requests` pada skrip migrasi down.",
+   "rationale": "Sesuai konvensi migrasi proyek (misalnya 000001_leave_requests.down.sql dan 000002_demo_employees.down.sql), setiap file .up.sql harus memiliki pasangan .down.sql untuk melakukan rollback skema.",
+   "evidence": [
+    "E38",
+    "E39"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_forward_not_self,\n    DROP COLUMN IF EXISTS forward_email_to,\n    DROP COLUMN IF EXISTS returned_items;",
+   "acceptance_criteria": [
+    "Migrasi 000003_handover_preparation.down.sql dapat dieksekusi tanpa eror setelah up diterapkan.",
+    "Kolom returned_items dan forward_email_to terhapus dari tabel leave_requests."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store.Create"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri insert dan select pada adapter Store PostgreSQL",
+   "description": "Perbarui `selectRequest` dan fungsi `Create` pada `Store` PostgreSQL untuk membaca dan menyimpan kolom `returned_items` dan `forward_email_to` (menggunakan NULL / string kosong sesuai representasi domain LeaveRequest).",
+   "rationale": "Adaptasi penyimpanan basis data agar field persiapan cuti (LV-027 dan LV-028) tersimpan ke database saat Create dan terbaca saat kueri detail atau list pengajuan cuti.",
+   "evidence": [
+    "E7",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       COALESCE(r.returned_items, ''), COALESCE(r.forward_email_to, '')\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\n// Pada Store.Create:\nINSERT INTO leave_requests (employee_id, start_date, end_date, days, reason, status, created_at, returned_items, forward_email_to)\nVALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), NULLIF($9, ''))\nRETURNING id::text",
+   "acceptance_criteria": [
+    "Query Create menyimpan returned_items dan forward_email_to ke PostgreSQL.",
+    "Kueri selectRequest mengembalikan data returned_items dan forward_email_to dengan aman tanpa error parsing NULL."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui entitas LeaveRequest dan validasi persiapan serah terima pada NewRequest",
+   "description": "Tambahkan konstanta TraceReturnItems = \"LV-027\" dan TraceForwardEmail = \"LV-028\" serta error domain baru: ErrHandoverRequired (jika cuti >= 5 hari tapi tidak ada persiapan), ErrReturnedItemsTooLong (jika inventaris > 200 karakter), dan ErrForwardToSelf (jika surel dialihkan ke diri sendiri). Tambahkan field `ReturnedItems string` dan `ForwardEmailTo string` pada struct `LeaveRequest`. Perbarui fungsi `NewRequest` untuk menerima parameter persiapan `returnedItems string, forwardEmailTo string` atau tambahkan validasi: jika `days >= 5`, minimal salah satu dari `returnedItems` (setelah di-trim tidak kosong) atau `forwardEmailTo` (tidak kosong) harus diisi. Validasi pula bahwa `len([]rune(returnedItems)) <= 200` dan jika `forwardEmailTo != \"\"`, `forwardEmailTo != employee.ID`. Jika `days < 5`, pastikan field persiapan di-reset atau validasi agar tidak melanggar aturan.",
+   "rationale": "Sesuai gateway GW-LV-BERANGKAT dan inclusive gateway GW-LV-PERSIAPAN-SPLIT/JOIN serta task LV-027 dan LV-028: cuti 5 hari atau lebih wajib memilih minimal satu persiapan (pengembalian barang inventaris maks 200 karakter atau pengalihan surel ke karyawan lain).",
+   "evidence": [
+    "E6",
+    "E28",
+    "E29"
+   ],
+   "code_language": "go",
+   "code_sketch": "var (\n\tErrHandoverRequired    = errors.New(\"persiapan serah terima wajib diisi untuk cuti 5 hari atau lebih\")\n\tErrReturnedItemsTooLong = errors.New(\"barang inventaris melebihi 200 karakter\")\n\tErrForwardToSelf        = errors.New(\"pengalihan surel tidak boleh ke diri sendiri\")\n)\n\nconst (\n\tTraceReturnItems = \"LV-027\"\n\tTraceForwardEmail = \"LV-028\"\n)\n\n// Pada struct LeaveRequest tambahkan field ReturnedItems dan ForwardEmailTo\ntype LeaveRequest struct {\n\t// ... existing fields ...\n\tReturnedItems  string\n\tForwardEmailTo string\n}\n\n// Pada NewRequest:\nfunc NewRequest(employee Employee, start, end time.Time, reason string, returnedItems, forwardEmailTo string, now time.Time) (LeaveRequest, error) {\n\t// ... existing validation ...\n\treturnedItems = strings.TrimSpace(returnedItems)\n\tforwardEmailTo = strings.TrimSpace(forwardEmailTo)\n\tif days >= 5 {\n\t\tif returnedItems == \"\" && forwardEmailTo == \"\" {\n\t\t\treturn LeaveRequest{}, ErrHandoverRequired\n\t\t}\n\t}\n\tif len([]rune(returnedItems)) > 200 {\n\t\treturn LeaveRequest{}, ErrReturnedItemsTooLong\n\t}\n\tif forwardEmailTo != \"\" && forwardEmailTo == employee.ID {\n\t\treturn LeaveRequest{}, ErrForwardToSelf\n\t}\n\t// return LeaveRequest dengan ReturnedItems dan ForwardEmailTo\n}",
+   "acceptance_criteria": [
+    "Pengajuan cuti dengan durasi >= 5 hari tanpa returnedItems dan tanpa forwardEmailTo mengembalikan ErrHandoverRequired",
+    "Pengajuan cuti dengan returnedItems > 200 karakter mengembalikan ErrReturnedItemsTooLong",
+    "Pengajuan cuti dengan forwardEmailTo yang sama dengan ID pemohon mengembalikan ErrForwardToSelf",
+    "Pengajuan cuti < 5 hari tanpa persiapan berhasil dibuat",
+    "Pengajuan cuti >= 5 hari dengan salah satu atau kedua persiapan berhasil dibuat"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Submit"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui SubmitInput dan implementasi Service.Submit untuk persiapan serah terima",
+   "description": "Perbarui struct `SubmitInput` dengan menambahkan field `ReturnedItems string `json:\"returned_items\"`` dan `ForwardEmailTo string `json:\"forward_email_to\"``. Pada fungsi `Service.Submit`, operkan kedua field tersebut saat memanggil `domain.NewRequest`. Jika pengalihan surel diisi (`in.ForwardEmailTo != \"\"`), lakukan verifikasi bahwa karyawan target pengalihan surel terdaftar di sistem dengan memanggil `s.Store.Employee(ctx, in.ForwardEmailTo)` atau pengecekan yang setara sebelum menyimpan pengajuan.",
+   "rationale": "Application layer menjembatani DTO masukan dengan domain model `NewRequest`, memastikan input persiapan diteruskan dan divalidasi.",
+   "evidence": [
+    "E5",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type SubmitInput struct {\n\tStartDate      string `json:\"start_date\"`\n\tEndDate        string `json:\"end_date\"`\n\tReason         string `json:\"reason\"`\n\tReturnedItems  string `json:\"returned_items,omitempty\"`\n\tForwardEmailTo string `json:\"forward_email_to,omitempty\"`\n}\n\nfunc (s Service) Submit(ctx context.Context, actorID string, in SubmitInput) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tstart, err1 := time.Parse(time.DateOnly, in.StartDate)\n\tend, err2 := time.Parse(time.DateOnly, in.EndDate)\n\tif err1 != nil || err2 != nil {\n\t\treturn domain.LeaveRequest{}, ErrBadDate\n\t}\n\treq, err := domain.NewRequest(actor, start, end, in.Reason, in.ReturnedItems, in.ForwardEmailTo, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn s.Store.Create(ctx, req, domain.TraceSubmit)\n}",
+   "acceptance_criteria": [
+    "`SubmitInput` memiliki field `ReturnedItems` dan `ForwardEmailTo`",
+    "`Service.Submit` berhasil memproses pengajuan cuti berdurasi >= 5 hari bila data serah terima valid",
+    "`Service.Submit` mengembalikan error dari domain jika validasi serah terima gagal"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "fail"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui pemetaan error HTTP handler untuk error validasi serah terima",
+   "description": "Perbarui fungsi helper `fail` pada adapter HTTP untuk memetakan error domain baru (`domain.ErrHandoverRequired`, `domain.ErrReturnedItemsTooLong`, `domain.ErrForwardToSelf`) ke status `http.StatusBadRequest` (400) dengan kode problem yang sesuai, misalnya `HANDOVER_REQUIRED`, `RETURNED_ITEMS_TOO_LONG`, dan `FORWARD_TO_SELF`.",
+   "rationale": "Handler perlu mengembalikan respon error JSON yang informatif sesuai konvensi problem response proyek jika masukan persiapan serah terima melanggar aturan.",
+   "evidence": [
+    "E4",
+    "E25",
+    "E27"
+   ],
+   "code_language": "go",
+   "code_sketch": "// Pada fungsi fail(w, r, err):\nswitch {\ncase errors.Is(err, domain.ErrHandoverRequired):\n\trespond(w, http.StatusBadRequest, problem{\"HANDOVER_REQUIRED\", \"Persiapan serah terima wajib dipilih untuk cuti 5 hari atau lebih.\"})\ncase errors.Is(err, domain.ErrReturnedItemsTooLong):\n\trespond(w, http.StatusBadRequest, problem{\"RETURNED_ITEMS_TOO_LONG\", \"Barang inventaris tidak boleh melebihi 200 karakter.\"})\ncase errors.Is(err, domain.ErrForwardToSelf):\n\trespond(w, http.StatusBadRequest, problem{\"FORWARD_TO_SELF\", \"Pengalihan surel tidak boleh ke pemohon sendiri.\"})\ndefault:\n\t// existing error handling...\n}",
+   "acceptance_criteria": [
+    "Endpoint POST /api/v1/leave-requests merespon HTTP 400 dengan code HANDOVER_REQUIRED saat cuti >= 5 hari tanpa persiapan",
+    "Endpoint merespon HTTP 400 dengan code RETURNED_ITEMS_TOO_LONG saat returned_items > 200 karakter",
+    "Endpoint merespon HTTP 400 dengan code FORWARD_TO_SELF saat forward_email_to sama dengan pemohon"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "LeaveRequestInput"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui tipe LeaveRequestInput dan tipe LeaveRequest pada klien API frontend",
+   "description": "Tambahkan properti opsional `returned_items?: string` dan `forward_email_to?: string` pada antarmuka tipe TypeScript `LeaveRequestInput` dan `LeaveRequest` di `frontend/lib/api.ts` agar pemanggil `submitLeaveRequest` dan pembaca respons API dapat mengirim serta menerima data persiapan serah terima inventaris dan pengalihan surel.",
+   "rationale": "Klien API frontend perlu mendukung pengiriman dan penerimaan field persiapan serah terima baru yang diperkenalkan oleh perubahan BPMN.",
+   "evidence": [
+    "E26"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface LeaveRequestInput {\n  start_date: string;\n  end_date: string;\n  reason: string;\n  returned_items?: string;\n  forward_email_to?: string;\n}\n\nexport interface LeaveRequest {\n  id: string;\n  employee_id: string;\n  employee_name: string;\n  start_date: string;\n  end_date: string;\n  days: number;\n  reason: string;\n  status: string;\n  returned_items?: string;\n  forward_email_to?: string;\n  // ... other existing fields ...\n}",
+   "acceptance_criteria": [
+    "`LeaveRequestInput` menyertakan `returned_items` dan `forward_email_to` sebagai string opsional",
+    "`LeaveRequest` menyertakan field `returned_items` dan `forward_email_to`",
+    "TypeScript build dan lint pada frontend berhasil tanpa error kompilasi tipe"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Kirimkan daftar karyawan ke komponen form dan review panel",
+   "description": "Perbarui pemanggilan komponen LeaveRequestForm dan LeaveReviewPanel di dalam LeaveWorkspace dengan mengoperkan prop employees (daftar karyawan yang sudah dimuat). Hal ini diperlukan agar form pengajuan dapat menampilkan daftar rekan kerja untuk pengalihan surel (LV-028) dan menyaring pemohon sendiri.",
+   "rationale": "Sesuai tugas LV-028 (Alihkan surel kantor), karyawan pengaju harus dapat memilih satu karyawan lain sebagai tujuan pengalihan surel. Komponen form memerlukan daftar karyawan yang sudah diambil di LeaveWorkspace.",
+   "evidence": [
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// Di dalam LeaveWorkspace:\n<div className=\"leave-grid\">\n  <div>\n    <LeaveRequestForm\n      actorId={actorId}\n      employees={employees}\n      onSubmitted={reload}\n    />\n  </div>\n  <div>\n    {manager && (\n      <LeaveReviewPanel\n        actorId={actorId}\n        requests={requests}\n        employees={employees}\n        onDecided={reload}\n      />\n    )}\n    <LeaveList\n      title=\"Semua permintaan\"\n      requests={requests}\n      showEmployee={manager}\n    />\n  </div>\n</div>",
+   "acceptance_criteria": [
+    "Komponen LeaveRequestForm menerima prop employees dari LeaveWorkspace",
+    "Komponen LeaveReviewPanel menerima prop employees untuk resolusi nama pengalihan surel jika diperlukan"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan input persiapan serah terima inventaris dan pengalihan surel untuk cuti 5 hari atau lebih",
+   "description": "Hitung jumlah hari cuti secara inklusif di kedua ujung tanggal (GW-LV-BERANGKAT). Jika hari cuti >= 5 hari, tampilkan bagian formulir persiapan cuti (GW-LV-PERSIAPAN-SPLIT): input teks barang inventaris yang dikembalikan (LV-027, maksimal 200 karakter) dan dropdown pengalihan surel kantor (LV-028, pilihan karyawan selain actorId). Lakukan validasi sebelum submit: jika cuti >= 5 hari, pemohon wajib mengisi minimal salah satu dari kedua persiapan tersebut. Kirimkan returned_items dan forward_email_to saat memanggil submitLeaveRequest.",
+   "rationale": "BPMN menambahkan gateway eksklusif GW-LV-BERANGKAT (cuti >= 5 hari dihitung kedua ujung) serta inclusive gateway GW-LV-PERSIAPAN-SPLIT/JOIN yang mewajibkan memilih minimal satu dari LV-027 (pengembalian inventaris <= 200 karakter) dan/atau LV-028 (pengalihan surel kantor ke karyawan lain).",
+   "evidence": [
+    "E1",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveRequestFormProps {\n  actorId: string;\n  employees?: Employee[];\n  onSubmitted: (req: LeaveRequest) => void;\n}\n\n// Hitung hari inklusif\nconst start = new Date(startDate);\nconst end = new Date(endDate);\nconst days = !isNaN(start.getTime()) && !isNaN(end.getTime()) && end >= start\n  ? Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1\n  : 0;\nconst isLongLeave = days >= 5;\n\n// Pada validasi submit:\nif (isLongLeave && !returnedItems.trim() && !forwardEmailTo) {\n  setError(\"Cuti 5 hari atau lebih wajib memilih minimal satu persiapan (inventaris atau pengalihan surel).\");\n  return;\n}\nconst payload: LeaveRequestInput = {\n  start_date: startDate,\n  end_date: endDate,\n  reason,\n  ...(isLongLeave && returnedItems.trim() ? { returned_items: returnedItems.trim() } : {}),\n  ...(isLongLeave && forwardEmailTo ? { forward_email_to: forwardEmailTo } : {}),\n};",
+   "acceptance_criteria": [
+    "Bagian persiapan serah terima hanya tampil atau aktif jika durasi cuti terhitung >= 5 hari",
+    "Form menolak pengajuan jika cuti >= 5 hari tetapi barang inventaris dan pengalihan surel sama-sama kosong",
+    "Input teks barang inventaris memiliki atribut maxLength 200 karakter",
+    "Daftar dropdown karyawan untuk pengalihan surel tidak memuat pemohon (actorId) sendiri",
+    "Field returned_items dan forward_email_to dikirimkan ke fungsi submitLeaveRequest"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi serah terima inventaris dan pengalihan surel pada kartu review manajer",
+   "description": "Perbarui tampilan rincian pengajuan pada ReviewItem di leave-review-panel.tsx. Jika request memiliki returned_items atau forward_email_to, tampilkan blok informasi serah terima (barang yang dikembalikan dan/atau tujuan pengalihan surel kantor).",
+   "rationale": "Manajer yang meninjau pengajuan cuti perlu melihat serah terima dan pengalihan surel yang dilakukan karyawan sesuai LV-027 dan LV-028 sebelum menyetujui atau menolak.",
+   "evidence": [
+    "E17",
+    "E18"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// Pada tampilan ReviewItem setelah deskripsi rincian cuti:\n{(request.returned_items || request.forward_email_to) && (\n  <div className=\"leave-review__handover\">\n    {request.returned_items && (\n      <p className=\"leave-muted\">\n        <strong>Inventaris:</strong> {request.returned_items}\n      </p>\n    )}\n    {request.forward_email_to && (\n      <p className=\"leave-muted\">\n        <strong>Alihkan surel ke:</strong> {request.forward_email_to}\n      </p>\n    )}\n  </div>\n)}",
+   "acceptance_criteria": [
+    "Rincian barang inventaris ditampilkan jika request.returned_items terisi",
+    "Rincian pengalihan surel ditampilkan jika request.forward_email_to terisi",
+    "Blok serah terima tidak dirender jika kedua field kosong"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi serah terima pada daftar riwayat pengajuan cuti",
+   "description": "Perbarui komponen LeaveList agar kolom tabel atau baris deskripsi menampilkan informasi inventaris yang dikembalikan dan/atau pengalihan surel kantor jika pengajuan memiliki data persiapan serah terima.",
+   "rationale": "Karyawan dan manajer yang melihat tabel permintaan cuti perlu mengetahui status persiapan serah terima untuk cuti panjang (>= 5 hari).",
+   "evidence": [
+    "E31"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// Pada rendering baris tabel LeaveList di bawah keterangan atau catatan:\n<td className=\"leave-muted\">\n  <div>{r.reviewNote || \"—\"}</div>\n  {(r.returned_items || r.forward_email_to) && (\n    <small className=\"leave-handover-meta\">\n      {r.returned_items ? `Inventaris: ${r.returned_items}` : \"\"}\n      {r.returned_items && r.forward_email_to ? \" · \" : \"\"}\n      {r.forward_email_to ? `Surel: ${r.forward_email_to}` : \"\"}\n    </small>\n  )}\n</td>",
+   "acceptance_criteria": [
+    "Kolom tabel menampilkan ringkasan persiapan inventaris/surel jika data tersedia pada objek permintaan cuti",
+    "Tampilan tabel tetap rapi jika pengajuan tidak memiliki data serah terima"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya visual untuk formulir persiapan serah terima dan info meta serah terima",
+   "description": "Tambahkan aturan CSS baru di frontend/features/leave/leave.css untuk styling container persiapan serah terima (`.leave-form__handover`), helper teks counter karakter 200 batas inventaris, dan metadata serah terima (`.leave-review__handover`, `.leave-handover-meta`).",
+   "rationale": "Komponen formulir dan panel review memerlukan penataan visual yang teratur untuk elemen persiapan serah terima baru sesuai arsitektur antarmuka yang ada.",
+   "evidence": [
+    "E3",
+    "E34",
+    "E35"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-form__handover {\n  display: grid;\n  gap: 12px;\n  padding: 12px;\n  border: 1px dashed var(--color-line);\n  border-radius: var(--radius);\n  background: rgba(0, 0, 0, 0.015);\n}\n\n.leave-form__char-count {\n  font-size: 0.75rem;\n  color: var(--color-ink-muted);\n  text-align: right;\n}\n\n.leave-review__handover {\n  margin-top: 8px;\n  padding-top: 8px;\n  border-top: 1px solid var(--color-line);\n  font-size: 0.875rem;\n}\n\n.leave-handover-meta {\n  display: block;\n  font-size: 0.75rem;\n  color: var(--color-ink-muted);\n  margin-top: 2px;\n}",
+   "acceptance_criteria": [
+    "Class .leave-form__handover memberikan batas visual yang jelas untuk bagian persiapan serah terima",
+    "Class .leave-review__handover dan .leave-handover-meta terdefinisi dan tidak menimbulkan benturan style"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestNewRequestRejectsBadInput"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test domain NewRequest untuk validasi persiapan serah terima inventaris dan email",
+   "description": "Perbarui pemanggilan `domain.NewRequest` di `TestNewRequestCountsDaysInclusive`, `TestNewRequestRejectsBadInput`, dan `TestOnlyEmployeesSubmit` agar menyertakan argumen baru `returnedItems` dan `forwardEmailTo`. Tambahkan test case spesifik pada tabel `TestNewRequestRejectsBadInput` untuk: (1) cuti >= 5 hari tanpa serah terima mengembalikan `ErrHandoverRequired`, (2) barang inventaris melebihi 200 karakter mengembalikan `ErrReturnedItemsTooLong`, (3) pengalihan surel ke diri sendiri mengembalikan `ErrForwardToSelf`, dan (4) cuti >= 5 hari dengan minimal satu persiapan (hanya inventaris, hanya forward email, atau keduanya) berhasil dibuat.",
+   "rationale": "Perubahan BPMN menambahkan gateway GW-LV-BERANGKAT, GW-LV-PERSIAPAN-SPLIT, task LV-027, dan task LV-028. Layer domain telah mengubah tanda tangan `NewRequest` dengan menambahkan parameter `returnedItems` dan `forwardEmailTo` serta validasi batas 200 karakter dan larangan alih surel ke diri sendiri.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestHandoverValidation(t *testing.T) {\n\tlongStart, longEnd := day(17), day(21) // 5 hari inklusif\n\tcases := []struct {\n\t\tname       string\n\t\titems, fwd string\n\t\twant       error\n\t}{\n\t\t{\"missing both when >= 5 days\", \"\", \"\", ErrHandoverRequired},\n\t\t{\"returned items too long\", strings.Repeat(\"a\", 201), \"\", ErrReturnedItemsTooLong},\n\t\t{\"forward email to self\", \"\", rina.ID, ErrForwardToSelf},\n\t\t{\"valid with items only\", \"Laptop\", \"\", nil},\n\t\t{\"valid with forward only\", \"\", \"e-dimas\", nil},\n\t\t{\"valid with both\", \"Laptop\", \"e-dimas\", nil},\n\t}\n\tfor _, c := range cases {\n\t\tt.Run(c.name, func(t *testing.T) {\n\t\t\t_, err := NewRequest(rina, longStart, longEnd, \"Cuti panjang\", c.items, c.fwd, now)\n\t\t\tif !errors.Is(err, c.want) {\n\t\t\t\tt.Fatalf(\"want %v, got %v\", c.want, err)\n\t\t\t}\n\t\t})\n\t}\n}",
+   "acceptance_criteria": [
+    "Semua pemanggilan NewRequest pada leave_request_test.go terkompilasi dengan benar dengan argumen tambahan.",
+    "Pengujian memastikan cuti >= 5 hari tanpa serah terima mengembalikan ErrHandoverRequired.",
+    "Pengujian memastikan inventaris > 200 karakter menghasilkan ErrReturnedItemsTooLong.",
+    "Pengujian memastikan forward_email_to == employee.ID menghasilkan ErrForwardToSelf.",
+    "`go test ./backend/internal/leave/domain/...` lulus tanpa error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitStoresTheRequestWithItsTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test Service.Submit untuk verifikasi penyimpanan persiapan serah terima",
+   "description": "Perbarui pemanggilan `service.Submit` pada `service_test.go` untuk memverifikasi bahwa `ReturnedItems` dan `ForwardEmailTo` diteruskan dengan benar ke domain dan tersimpan dalam entity hasil. Tambahkan test case yang menguji pengajuan cuti >= 5 hari dengan data serah terima tersimpan sukses, serta pengujian bahwa error domain serah terima (seperti `domain.ErrHandoverRequired` atau `domain.ErrForwardToSelf`) diteruskan oleh `Service.Submit`.",
+   "rationale": "Layer usecase menambahkan field `ReturnedItems` dan `ForwardEmailTo` pada `SubmitInput` dan meneruskannya ke `domain.NewRequest`. Pengujian application service harus memvalidasi alur data dan propagasi error ini.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E37"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitWithHandoverPreparation(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tin := SubmitInput{\n\t\tStartDate:      \"2026-11-17\",\n\t\tEndDate:        \"2026-11-21\", // 5 hari\n\t\tReason:         \"Liburan\",\n\t\tReturnedItems:  \"Laptop kantor\",\n\t\tForwardEmailTo: \"e-dimas\",\n\t}\n\tgot, err := service(store).Submit(context.Background(), \"e-rina\", in)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.ReturnedItems != \"Laptop kantor\" || got.ForwardEmailTo != \"e-dimas\" {\n\t\tt.Fatalf(\"unexpected handover data: %+v\", got)\n\t}\n}",
+   "acceptance_criteria": [
+    "TestSubmitStoresTheRequestWithItsTrace tetap berjalan sukses.",
+    "TestSubmitWithHandoverPreparation memverifikasi field ReturnedItems dan ForwardEmailTo tersimpan dengan tepat pada LeaveRequest.",
+    "`go test ./backend/internal/leave/application/...` lulus pengujian."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian HTTP handler untuk validasi dan pengiriman serah terima",
+   "description": "Perbarui `handler_test.go` untuk menguji pengiriman data `returned_items` dan `forward_email_to` pada endpoint `POST /api/v1/leave-requests`. Tambahkan pengujian yang memverifikasi mapping status HTTP 400 Bad Request ketika `domain.ErrHandoverRequired`, `domain.ErrReturnedItemsTooLong`, atau `domain.ErrForwardToSelf` terjadi.",
+   "rationale": "Layer API HTTP handler telah diperbarui untuk memetakan error domain serah terima baru ke HTTP 400 Bad Request dengan kode problem 'HANDOVER_REQUIRED', 'RETURNED_ITEMS_TOO_LONG', dan 'FORWARD_TO_SELF'. Pengujian handler harus memastikan respons HTTP dan kode problem tersebut sesuai.",
+   "evidence": [
+    "E10",
+    "E36"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitHandoverValidationHTTP(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\t// Cuti 5 hari tanpa handover\n\tbodyLong := `{\"startDate\":\"2026-11-17\",\"endDate\":\"2026-11-21\",\"reason\":\"Cuti panjang\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", bodyLong)\n\tif code != http.StatusBadRequest || body[\"code\"] != \"HANDOVER_REQUIRED\" {\n\t\tt.Fatalf(\"want 400 HANDOVER_REQUIRED, got %d %v\", code, body)\n\t}\n\n\t// Cuti 5 hari dengan handover valid\n\tbodyValid := `{\"startDate\":\"2026-11-17\",\"endDate\":\"2026-11-21\",\"reason\":\"Cuti panjang\",\"returned_items\":\"Laptop\",\"forward_email_to\":\"e-dimas\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", bodyValid)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"want 201 Created, got %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "Pengujian handler menghasilkan HTTP 400 dengan code 'HANDOVER_REQUIRED' jika cuti >= 5 hari tanpa serah terima.",
+    "Pengujian pengajuan valid dengan serah terima menghasilkan HTTP 201 Created.",
+    "`go test ./backend/internal/leave/adapter/http/...` lulus pengujian."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store_test.go",
+    "symbol": "TestCreateDecideAndTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test integrasi Store Postgres untuk persistensi kolom serah terima",
+   "description": "Perbarui pemanggilan `domain.NewRequest` di `TestCreateDecideAndTrace` agar menyertakan parameter `returnedItems` dan `forwardEmailTo`. Tambahkan asersi bahwa saat pengajuan cuti disimpan dan dimuat ulang (`store.Request`), nilai `ReturnedItems` dan `ForwardEmailTo` tersimpan dan terbaca sesuai data yang dimasukkan.",
+   "rationale": "Migrasi database dan Store PostgreSQL telah dimodifikasi untuk menyimpan dan membaca kolom `returned_items` dan `forward_email_to`. Pengujian integrasi store harus memverifikasi bahwa query SQL insert dan select menangani kedua kolom tersebut dengan tepat.",
+   "evidence": [
+    "E47"
+   ],
+   "code_language": "go",
+   "code_sketch": "req, _ := domain.NewRequest(rina, time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC), \"Acara keluarga\", \"Kunci loker & monitor\", \"e-dimas\", now)\ncreated, err := store.Create(ctx, req, domain.TraceSubmit)\nif err != nil || created.ID == \"\" {\n\tt.Fatalf(\"create: %v %+v\", err, created)\n}\n\nloaded, err := store.Request(ctx, created.ID)\nif err != nil || loaded.ReturnedItems != \"Kunci loker & monitor\" || loaded.ForwardEmailTo != \"e-dimas\" {\n\tt.Fatalf(\"load handover mismatch: %v %+v\", err, loaded)\n}",
+   "acceptance_criteria": [
+    "Penyimpanan dan pembacaan LeaveRequest dengan data serah terima mengembalikan nilai `ReturnedItems` dan `ForwardEmailTo` yang persis sama.",
+    "`go test ./backend/internal/leave/adapter/postgres/...` lulus pengujian integrasi database."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.test.tsx",
+    "symbol": "fill"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui pengujian frontend LeaveRequestForm untuk input persiapan cuti 5 hari atau lebih",
+   "description": "Perbarui suite pengujian `LeaveRequestForm` di `leave-request-form.test.tsx`: (1) Berikan prop mock `employees` ke komponen `LeaveRequestForm`. (2) Uji bahwa untuk rentang tanggal >= 5 hari (misal 17 s.d. 21 Nov = 5 hari), input pengembalian inventaris (LV-027) dan pilihan pengalihan surel (LV-028) muncul di layar. (3) Uji validasi form bahwa submit ditolak tanpa memanggil API jika cuti >= 5 hari tetapi kedua persiapan kosong. (4) Uji submit berhasil dengan memanggil `submitLeaveRequest` beserta `returned_items` dan `forward_email_to` saat diisi.",
+   "rationale": "Komponen `LeaveRequestForm` telah diubah untuk menampilkan form persiapan serah terima secara kondisional saat durasi cuti >= 5 hari dan mewajibkan minimal salah satu dipilih sebelum submit.",
+   "evidence": [
+    "E16"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"requires handover preparation when leave is 5 days or more\", async () => {\n  const submit = vi.spyOn(api, \"submitLeaveRequest\");\n  const mockEmployees = [{ id: \"e-rina\", name: \"Rina\", role: \"EMPLOYEE\" }, { id: \"e-dimas\", name: \"Dimas\", role: \"EMPLOYEE\" }];\n  render(<LeaveRequestForm actorId=\"e-rina\" employees={mockEmployees} onSubmitted={vi.fn()} />);\n\n  const user = userEvent.setup();\n  await user.type(screen.getByLabelText(\"Mulai\"), \"2026-11-17\");\n  await user.type(screen.getByLabelText(\"Selesai\"), \"2026-11-21\");\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Cuti panjang\");\n\n  expect(screen.getByLabelText(/inventaris/i)).toBeInTheDocument();\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n  expect(screen.getByRole(\"alert\")).toHaveTextContent(/minimal satu persiapan/i);\n  expect(submit).not.toHaveBeenCalled();\n\n  await user.type(screen.getByLabelText(/inventaris/i), \"Laptop kantor\");\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n  expect(submit).toHaveBeenCalledWith(\"e-rina\", expect.objectContaining({ returned_items: \"Laptop kantor\" }));\n});",
+   "acceptance_criteria": [
+    "Test memverifikasi kontrol inventaris dan pengalihan surel muncul saat rentang tanggal >= 5 hari.",
+    "Test memvalidasi munculnya pesan alert dan tidak ada panggilan API jika kedua persiapan kosong pada cuti panjang.",
+    "Test memverifikasi submitLeaveRequest menerima payload `returned_items` atau `forward_email_to` saat diisi.",
+    "Semua pengujian `leave-request-form.test.tsx` lulus pada Vitest."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S18",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": "LeaveReviewPanel"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test LeaveReviewPanel untuk memverifikasi tampilan data serah terima",
+   "description": "Tambahkan pengujian pada `leave-review-panel.test.tsx` untuk memastikan rincian pengembalian barang inventaris (`returned_items`) dan tujuan pengalihan surel (`forward_email_to`) ditampilkan pada kartu review manajer jika data tersebut ada pada request cuti.",
+   "rationale": "Komponen `LeaveReviewPanel` telah dimodifikasi untuk menampilkan blok data persiapan serah terima inventaris dan email pemohon cuti sebelum manajer memutuskan approval.",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"displays handover preparation details if present\", () => {\n  const reqWithHandover: api.LeaveRequest = {\n    ...base,\n    days: 5,\n    returned_items: \"Laptop & token\",\n    forward_email_to: \"e-dimas\",\n  };\n  render(<LeaveReviewPanel actorId=\"e-budi\" requests={[reqWithHandover]} onDecided={vi.fn()} />);\n\n  expect(screen.getByText(/Laptop & token/)).toBeInTheDocument();\n  expect(screen.getByText(/e-dimas/)).toBeInTheDocument();\n});",
+   "acceptance_criteria": [
+    "Komponen merender teks 'Laptop & token' dan 'e-dimas' saat properti returned_items dan forward_email_to terisi.",
+    "Pengujian Vitest pada `leave-review-panel.test.tsx` berhasil dieksekusi tanpa error."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "Apakah persiapan cuti (LV-027 dan LV-028) diisi pada saat pengajuan awal (Create) atau merupakan tahap/status tersendiri setelah pengajuan sebelum disetujui? Implementasi saat ini mengasumsikan kolom tersimpan pada leave_requests.",
+  "Apakah persiapan pengembalian inventaris dan pengalihan surel diperlakukan sebagai langkah terpisah pasca-pengajuan atau dilakukan bersamaan saat form pengajuan awal disubmit oleh karyawan.",
+  "Apakah verifikasi pengembalian inventaris fisik memerlukan konfirmasi penerimaan oleh bagian logistik/inventaris di kemudian hari (belum dimodelkan di BPMN).",
+  "Apakah perhitungan durasi cuti 5 hari atau lebih memperhitungkan hari libur/akhir pekan atau murni selisih kalender inklusif kedua ujung tanggal? UI saat ini menghitung murni kalender kedua ujung tanggal sesuai catatan BPMN.",
+  "Apakah durasi cuti 5 hari memperhitungkan hari libur / hari kerja (working days) atau kalender murni? BPMN hanya menyebut 'dihitung dengan kedua ujung, sama seperti pengajuan', sehingga pengujian mengasumsikan perhitungan hari inklusif kalender murni.",
+  "Apakah pengalihan surel (LV-028) harus diverifikasi bahwa email tujuan aktif atau memiliki role tertentu selain bukan pemohon sendiri? Saat ini validasi hanya memastikan karyawan target terdaftar dan bukan diri sendiri."
+ ],
+ "failed_groups": [],
+ "tokens": 38436,
+ "seconds": 79.4
+}

@@ -1,0 +1,302 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_long_leave_coordination.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi untuk mendukung peran HRD dan penunjukan pengganti tugas",
+   "description": "Menambahkan peran 'hrd' ke dalam constraint check tabel employees, serta menambahkan kolom replacement_id untuk menampung penunjukan pengganti tugas (LV-016) dan kolom verifikasi HRD pada leave_requests.",
+   "rationale": "Perubahan BPMN menambahkan task LV-015 yang dilakukan oleh pengguna berperan HRD dan task LV-016 untuk menunjuk pengganti tugas (karyawan lain, bukan pemohon). Database memerlukan dukungan peran 'hrd' pada employees dan kolom pengganti pada leave_requests.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE employees DROP CONSTRAINT employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager', 'hrd'));\n\nALTER TABLE leave_requests\n    ADD COLUMN replacement_id TEXT REFERENCES employees (id),\n    ADD COLUMN hrd_verified_at TIMESTAMPTZ,\n    ADD CONSTRAINT check_replacement_not_self CHECK (replacement_id IS NULL OR replacement_id <> employee_id);",
+   "acceptance_criteria": [
+    "Migrasi 000003_long_leave_coordination.up.sql berhasil dieksekusi tanpa error.",
+    "Karyawan dengan role 'hrd' dapat disimpan ke dalam tabel employees.",
+    "Constraint check_replacement_not_self memastikan replacement_id tidak boleh sama dengan employee_id jika diisi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_long_leave_coordination.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat rollback script untuk migrasi penanganan cuti panjang",
+   "description": "Menghapus kolom replacement_id dan hrd_verified_at dari leave_requests, serta mengembalikan constraint role employees ke nilai semula.",
+   "rationale": "Setiap file migrasi PostgreSQL up harus memiliki down script yang bersesuaian sesuai konvensi repositori.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_replacement_not_self,\n    DROP COLUMN IF EXISTS hrd_verified_at,\n    DROP COLUMN IF EXISTS replacement_id;\n\nALTER TABLE employees DROP CONSTRAINT employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager'));",
+   "acceptance_criteria": [
+    "Migrasi down berhasil dieksekusi dan mengembalikan skema database seperti sebelumnya."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui select query dan mapping query pada Store Postgres",
+   "description": "Perbarui konstanta selectRequest di Store untuk membaca kolom baru replacement_id dan hrd_verified_at.",
+   "rationale": "Dengan adanya penambahan kolom replacement_id dan verifikasi HRD pada skema leave_requests, query baca data pada postgres Store perlu disesuaikan agar konsisten dengan struktur data domain.",
+   "evidence": [
+    "E7",
+    "E24"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       COALESCE(r.replacement_id, ''), r.hrd_verified_at\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`",
+   "acceptance_criteria": [
+    "Query selectRequest berhasil memuat replacement_id dan hrd_verified_at tanpa error saat scanning data leave request."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "domain"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan peran, trace task baru, dan validasi penunjukan pengganti tugas",
+   "description": "Perbarui konstanta Role dengan menambahkan RoleHRD, tambahkan trace BPMN untuk LV-015, LV-016, LV-017, dan LV-018, serta buat fungsi validasi AssignDelegate sesuai aturan LV-016 (pengganti adalah karyawan lain, bukan pemohon).",
+   "rationale": "BPMN menambahkan lane/peran HRD (LV-015), task penunjukan pengganti tugas oleh Atasan (LV-016), dan task karyawan (LV-017, LV-018). Penunjukan pengganti mewajibkan pengganti bukan pemohon.",
+   "evidence": [
+    "E28",
+    "E29",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tRoleEmployee Role = \"employee\"\n\tRoleManager  Role = \"manager\"\n\tRoleHRD      Role = \"hrd\"\n)\n\nconst (\n\tTraceHRDVerify     = \"LV-015\"\n\tTraceAssignDelegate = \"LV-016\"\n\tTraceNotifyTeam    = \"LV-017\"\n\tTraceHandoverWork  = \"LV-018\"\n)\n\nvar ErrInvalidDelegate = errors.New(\"delegate must be another employee\")\n\nfunc ValidateDelegate(requesterID, delegateID string) error {\n\tif delegateID == \"\" || requesterID == delegateID {\n\t\treturn ErrInvalidDelegate\n\t}\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "RoleHRD terdefinisi pada tipe Role.",
+    "Konstanta trace LV-015 sampai LV-018 tersedia.",
+    "ValidateDelegate mengembalikan ErrInvalidDelegate jika ID pengganti kosong atau sama dengan ID pemohon."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan method use case untuk verifikasi HRD dan penunjukan pengganti",
+   "description": "Tambahkan method VerifyHRD (LV-015) yang memastikan aktor memiliki peran HRD dan AssignDelegate (LV-016) yang memastikan aktor adalah atasan/manager dan memvalidasi delegateID.",
+   "rationale": "Node LV-015 dilakukan oleh HRD dan LV-016 dilakukan oleh Atasan untuk pengajuan cuti lebih dari 5 hari (alur percabangan GW-LV-LAMA).",
+   "evidence": [
+    "E5",
+    "E28",
+    "E29"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Service) VerifyHRD(ctx context.Context, actorID, requestID string) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif actor.Role != domain.RoleHRD {\n\t\treturn domain.ErrForbidden\n\t}\n\treturn s.Store.RecordEvent(ctx, requestID, domain.TraceHRDVerify, actor.ID)\n}\n\nfunc (s Service) AssignDelegate(ctx context.Context, actorID, requestID, delegateID string) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif actor.Role != domain.RoleManager {\n\t\treturn domain.ErrForbidden\n\t}\n\treq, err := s.Store.Get(ctx, requestID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif err := domain.ValidateDelegate(req.EmployeeID, delegateID); err != nil {\n\t\treturn err\n\t}\n\treturn s.Store.RecordDelegate(ctx, requestID, delegateID, domain.TraceAssignDelegate)\n}",
+   "acceptance_criteria": [
+    "VerifyHRD menolak aktor yang bukan HRD dengan domain.ErrForbidden.",
+    "AssignDelegate menolak aktor yang bukan Manager/Atasan dengan domain.ErrForbidden.",
+    "AssignDelegate gagal jika delegateID sama dengan req.EmployeeID."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan rute endpoint HTTP untuk verifikasi HRD dan penunjukan pengganti",
+   "description": "Daftarkan rute POST /api/v1/leave-requests/{id}/verify-hrd dan POST /api/v1/leave-requests/{id}/assign-delegate pada Handler.Register beserta implementasi handler fungsinya.",
+   "rationale": "Mengekspos task BPMN LV-015 (Verifikasi oleh HRD) dan LV-016 (Tunjuk pengganti tugas) ke antarmuka HTTP.",
+   "evidence": [
+    "E4",
+    "E21",
+    "E25",
+    "E26",
+    "E27"
+   ],
+   "code_language": "go",
+   "code_sketch": "mux.HandleFunc(\"POST /api/v1/leave-requests/{id}/verify-hrd\", h.verifyHRD)       // LV-015\nmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/assign-delegate\", h.assignDelegate) // LV-016\n\nfunc (h Handler) verifyHRD(w http.ResponseWriter, r *http.Request) {\n\tid := r.PathValue(\"id\")\n\tif err := h.Service.VerifyHRD(r.Context(), actor(r), id); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"status\": \"verified\"})\n}\n\ntype assignDelegateInput struct {\n\tDelegateID string `json:\"delegate_id\"`\n}\n\nfunc (h Handler) assignDelegate(w http.ResponseWriter, r *http.Request) {\n\tid := r.PathValue(\"id\")\n\tvar in assignDelegateInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tif err := h.Service.AssignDelegate(r.Context(), actor(r), id, in.DelegateID); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"status\": \"assigned\"})\n}",
+   "acceptance_criteria": [
+    "Request POST ke /api/v1/leave-requests/{id}/verify-hrd memanggil Service.VerifyHRD dan mengembalikan 200 OK saat berhasil.",
+    "Request POST ke /api/v1/leave-requests/{id}/assign-delegate menerima delegate_id dan mengembalikan 200 OK saat berhasil."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "LeaveReviewPanel"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Dukung verifikasi HRD dan penunjukan pengganti tugas pada panel review",
+   "description": "Sesuaikan LeaveReviewPanel agar menampilkan daftar tugas review berdasarkan peran aktor (HRD untuk tugas LV-015 'Verifikasi oleh HRD', dan Atasan untuk tugas LV-016 'Tunjuk pengganti tugas'). Pada opsi penunjukan pengganti tugas, sediakan input pemilihan karyawan pengganti yang bukan pemohon cuti.",
+   "rationale": "Sesuai perubahan BPMN, cuti lebih dari 5 hari memerlukan tugas paralel LV-015 (Verifikasi oleh HRD) dan LV-016 (Tunjuk pengganti tugas oleh Atasan). Peninjauan tidak lagi sekadar persetujuan tunggal.",
+   "evidence": [
+    "E17",
+    "E18"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "export function LeaveReviewPanel({ actorId, actorRole, requests, employees, onDecided }: LeaveReviewPanelProps) {\n  const [substituteId, setSubstituteId] = useState<Record<string, string>>({});\n  const waiting = requests.filter((r) => {\n    if (r.employeeId === actorId) return false;\n    if (actorRole === 'hrd') return r.status === 'PENDING_HRD';\n    if (actorRole === 'manager') return r.status === 'SUBMITTED' || r.status === 'PENDING_SUBSTITUTE';\n    return false;\n  });\n  // ... render item dengan opsi assign pengganti jika actorRole === 'manager' && r.days > 5\n}",
+   "acceptance_criteria": [
+    "Pengguna dengan peran HRD dapat melihat dan memverifikasi permintaan cuti yang berstatus verifikasi HRD (LV-015).",
+    "Pengguna dengan peran Atasan/Manager dapat memilih rekan kerja selain pemohon sebagai pengganti tugas untuk cuti > 5 hari (LV-016).",
+    "Pemohon sendiri tidak muncul dalam pilihan daftar pengganti tugas."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan panel tugas karyawan untuk cuti singkat dan teruskan peran ke panel review",
+   "description": "Perbarui LeaveWorkspace untuk meneruskan data karyawan dan peran pengguna aktif (`actor?.role`) ke LeaveReviewPanel, serta tampilkan seksi tugas karyawan untuk permintaan cuti <= 5 hari (LV-017 'Kabari rekan satu tim' dan LV-018 'Titipkan pekerjaan ke rekan').",
+   "rationale": "BPMN memperkenalkan gateway percabangan durasi cuti: untuk durasi singkat (<= 5 hari), terdapat user task LV-017 dan LV-018 di lane Karyawan; sedangkan durasi panjang melibatkan lane HRD dan Atasan.",
+   "evidence": [
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const isHrd = actor?.role === 'hrd';\nconst isManager = actor?.role === 'manager';\n\nreturn (\n  <main className=\"leave-page\">\n    {/* header & actor select */}\n    <div className=\"leave-grid\">\n      <LeaveRequestForm actorId={actorId} onSubmitted={reload} />\n      <div>\n        {(isManager || isHrd) && (\n          <LeaveReviewPanel\n            actorId={actorId}\n            actorRole={actor?.role}\n            requests={requests}\n            employees={employees}\n            onDecided={reload}\n          />\n        )}\n        <EmployeeTaskPanel actorId={actorId} requests={requests} onUpdated={reload} />\n        <LeaveList title=\"Daftar Pengajuan Cuti\" requests={requests} showEmployee={isManager || isHrd} />\n      </div>\n    </div>\n  </main>\n);",
+   "acceptance_criteria": [
+    "Aktor dengan peran HRD dapat melihat kontrol verifikasi di workspace.",
+    "Aktor karyawan dapat melihat checklist/tindakan untuk mengabari rekan dan menitipkan pekerjaan jika cuti <= 5 hari.",
+    "Data permintaan cuti diperbarui secara reaktif setelah tindakan diselesaikan."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".leave-review__item"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya tampilan form pemilihan pengganti dan tugas penyelarasan tim",
+   "description": "Tambahkan class CSS untuk elemen select pengganti tugas (`.leave-substitute-select`) dan daftar tugas tindak lanjut rekan kerja (`.leave-tasks-list`, `.leave-task-checkbox`).",
+   "rationale": "Elemen UI baru untuk pemilihan pengganti dan checklist tugas karyawan membutuhkan penataan layout dan spasi agar konsisten dengan desain sistem cuti saat ini.",
+   "evidence": [
+    "E3",
+    "E33",
+    "E34"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-substitute {\n  display: grid;\n  gap: 6px;\n  margin-top: 8px;\n}\n\n.leave-substitute select {\n  padding: 8px 10px;\n  border: 1px solid var(--color-line);\n  border-radius: 4px;\n  font-size: 0.875rem;\n}\n\n.leave-tasks-list {\n  display: grid;\n  gap: 8px;\n  padding: 12px 0;\n}\n\n.leave-task-item {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  font-size: 0.875rem;\n}",
+   "acceptance_criteria": [
+    "Elemen input pengganti tertata rapi di dalam kartu peninjauan tanpa merusak grid form review.",
+    "Checklist tugas karyawan memiliki jarak dan alignment yang selaras dengan komponen leave-review lainnya."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestLongLeaveWorkflowVerificationAndSubstitute"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test domain untuk alur cuti panjang (>5 hari) dan cuti singkat",
+   "description": "Menambahkan pengujian domain untuk percabangan cuti lebih dari 5 hari (GW-LV-LAMA) yang membutuhkan verifikasi HRD (LV-015) dan penunjukan pengganti tugas oleh Atasan (LV-016), serta memastikan validasi bahwa pengganti tidak boleh sama dengan pemohon.",
+   "rationale": "Perubahan BPMN menambahkan gateway GW-LV-LAMA, verifikasi HRD (LV-015), dan penunjukan pengganti tugas (LV-016) dengan aturan bahwa pengganti tugas adalah karyawan lain dan bukan pemohon.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15",
+    "E35"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestAssignSubstituteRejectsSameEmployee(t *testing.T) {\n\treq, _ := NewRequest(rina, day(1), day(8), \"Libur panjang\", now)\n\tif _, err := AssignSubstitute(req, budi, rina.ID); !errors.Is(err, ErrSubstituteCannotBeRequester) {\n\t\tt.Fatalf(\"want ErrSubstituteCannotBeRequester, got %v\", err)\n\t}\n\tgot, err := AssignSubstitute(req, budi, \"e-siti\")\n\tif err != nil || got.SubstituteID != \"e-siti\" {\n\t\tt.Fatalf(\"unexpected assign substitute result: %+v, %v\", got, err)\n\t}\n}",
+   "acceptance_criteria": [
+    "Test gagal jika penunjukan pengganti tugas mengizinkan ID pemohon (rina.ID).",
+    "Test berhasil saat pengganti tugas karyawan lain diassign oleh atasan (budi)."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitLongLeaveTriggersHRAndSubstituteTasks"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji service pengajuan cuti dan transisi verifikasi HRD serta delegasi tugas",
+   "description": "Menambahkan test case pada service_test.go untuk memverifikasi pencatatan event dan status alur baru ketika cuti > 5 hari (LV-015 dan LV-016) serta alur cuti singkat <= 5 hari (LV-017 dan LV-018).",
+   "rationale": "Sesuai BPMN, setelah pengajuan terdapat gateway eksklusif GW-LV-LAMA. Service harus mendukung pencatatan status dan log audit untuk task-task baru tersebut.",
+   "evidence": [
+    "E11",
+    "E12"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitLongLeaveCreatesHRVerificationAndSubstituteStep(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\tlongInput := SubmitInput{StartDate: \"2026-11-01\", EndDate: \"2026-11-08\", Reason: \"Cuti panjang\"}\n\tgot, err := svc.Submit(context.Background(), \"e-rina\", longInput)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.Days <= 5 {\n\t\tt.Fatalf(\"expected > 5 days, got %d\", got.Days)\n\t}\n\t// Verifikasi log trace atau status cuti panjang\n\tif len(store.Log) == 0 || store.Log[0].Trace != domain.TraceSubmit {\n\t\tt.Fatalf(\"want submit event, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "Test memvalidasi penanganan pengajuan dengan durasi > 5 hari pada layer service.",
+    "Event log tercatat di store pengujian tanpa error."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestLongLeaveEndpointFlow"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji endpoint HTTP untuk verifikasi HRD dan penunjukan pengganti tugas",
+   "description": "Menambahkan endpoint HTTP test untuk handler yang menangani verifikasi HRD (LV-015) dan penunjukan pengganti tugas (LV-016).",
+   "rationale": "Menguji API response code dan status perubahan ketika role HRD melakukan verifikasi dan atasan menunjuk pengganti tugas.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestLongLeaveVerifyHRAndAssignSubstitute(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\tlongReq := `{\"startDate\":\"2026-11-01\",\"endDate\":\"2026-11-08\",\"reason\":\"Cuti panjang\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", longReq)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit long leave: %d %v\", code, body)\n\t}\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\t// Verifikasi oleh HRD (LV-015)\n\tcode, _ = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/verify-hr\", \"e-hrd\", `{}`)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"verify hr: got code %d\", code)\n\t}\n}",
+   "acceptance_criteria": [
+    "Request POST /api/v1/leave-requests/:id/verify-hr menghasilkan HTTP 200 OK jika dipanggil oleh HRD.",
+    "Request POST /api/v1/leave-requests/:id/assign-substitute berhasil mengaitkan karyawan pengganti."
+   ],
+   "confidence": 0.9
+  }
+ ],
+ "risks": [
+  "BPMN tidak menjelaskan status eksplisit untuk permohonan selama proses percabangan paralel/inklusif (LV-015, LV-016, LV-017, LV-018) sebelum disetujui.",
+  "Apakah verifikasi HRD dan penunjukan rekan tim memblokir persetujuan akhir atasan, atau berjalan bersamaan/setelah pengajuan?",
+  "Apakah task LV-017 ('Kabari rekan satu tim') dan LV-018 ('Titipkan pekerjaan ke rekan') memerlukan endpoint sistem tersendiri atau hanya instruksi manual/notifikasi otomatis yang dipicu gateway?",
+  "Bagaimana urutan atau kondisi penutupan parallel gateway GW-LV-PANJANG-JOIN sebelum permohonan dapat disetujui akhir oleh atasan?",
+  "BPMN tidak menjelaskan apakah tugas LV-017 ('Kabari rekan satu tim') dan LV-018 ('Titipkan pekerjaan ke rekan') bersifat wajib/memblokir sebelum cuti disetujui atau hanya checklist informatif mandiri oleh karyawan.",
+  "Kriteria evaluasi inclusive gateway GW-LV-SINGKAT-SPLIT (LV-017 'Kabari rekan satu tim' dan LV-018 'Titipkan pekerjaan ke rekan') belum didefinisikan secara eksplisit di BPMN apakah keduanya opsional, salah satu wajib, atau selalu dua-duanya.",
+  "Role/otorisasi spesifik untuk aktor pengguna yang menjalankan LV-017 dan LV-018 (apakah hanya pemohon atau anggota tim lain) belum dispesifikasi detail selain berada di lane Karyawan."
+ ],
+ "failed_groups": [],
+ "tokens": 19251,
+ "seconds": 14.6
+}

@@ -1,0 +1,441 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_handover_preparation.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema untuk persiapan keberangkatan cuti panjang",
+   "description": "Menambahkan kolom inventaris dan pengalihan surel pada tabel leave_requests untuk mendukung user task LV-027 ('Kembalikan barang inventaris') dan LV-028 ('Alihkan surel kantor'). Menambahkan batasan CHECK panjang returned_inventory maksimal 200 karakter, foreign key delegate_email_to ke tabel employees, serta memastikan karyawan tidak mengalihkan surel ke diri sendiri jika diisi.",
+   "rationale": "Sesuai dengan penambahan gateway GW-LV-BERANGKAT, GW-LV-PERSIAPAN-SPLIT, task LV-027, dan LV-028 pada BPMN beserta anotasi NOTE-LV-027 (maksimal 200 karakter) dan NOTE-LV-028 (surel dialihkan ke satu karyawan lain, bukan pemohon).",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN returned_inventory TEXT NOT NULL DEFAULT '',\n    ADD COLUMN delegate_id TEXT REFERENCES employees (id),\n    ADD CONSTRAINT check_returned_inventory_len CHECK (char_length(returned_inventory) <= 200),\n    ADD CONSTRAINT check_delegate_not_self CHECK (delegate_id IS NULL OR delegate_id <> employee_id);",
+   "acceptance_criteria": [
+    "Kolom returned_inventory dan delegate_id berhasil ditambahkan ke tabel leave_requests.",
+    "Kolom returned_inventory menolak string dengan panjang lebih dari 200 karakter.",
+    "Kolom delegate_id menolak nilai yang sama dengan employee_id pemohon."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_handover_preparation.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback skema persiapan cuti",
+   "description": "Menghapus kolom returned_inventory dan delegate_id dari tabel leave_requests saat migrasi di-rollback.",
+   "rationale": "Setiap file migrasi PostgreSQL up wajib memiliki file rollback (.down.sql) yang sesuai dengan konvensi proyek.",
+   "evidence": [
+    "E38",
+    "E39"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_delegate_not_self,\n    DROP CONSTRAINT IF EXISTS check_returned_inventory_len,\n    DROP COLUMN IF EXISTS delegate_id,\n    DROP COLUMN IF EXISTS returned_inventory;",
+   "acceptance_criteria": [
+    "Rollback migrasi 000003 berhasil menghapus constraint dan kolom yang telah ditambahkan tanpa error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri dan pemindaian data leave_requests di PostgreSQL store",
+   "description": "Perbarui konstanta selectRequest dan fungsi Create/Scan pada store.go untuk membaca dan menyimpan kolom returned_inventory dan delegate_id (menggunakan COALESCE untuk delegate_id jika null).",
+   "rationale": "Data persiapan keberangkatan cuti (LV-027 dan LV-028) harus dapat disimpan dan dibaca kembali saat pemohon melihat rincian di LV-007 ('Permintaan saya').",
+   "evidence": [
+    "E7",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       r.returned_inventory, COALESCE(r.delegate_id, '')\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\n// Pada store.Create update INSERT query:\n// INSERT INTO leave_requests (..., returned_inventory, delegate_id)\n// VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))",
+   "acceptance_criteria": [
+    "selectRequest mengembalikan field returned_inventory dan delegate_id.",
+    "Method Create menyimpan returned_inventory dan delegate_id dengan benar ke basis data."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui entitas LeaveRequest dan aturan validasi persiapan cuti",
+   "description": "Tambahkan field ReturnedInventory dan DelegateID ke struct LeaveRequest. Buat konstanta MaxInventoryLength = 200, TraceReturnInventory = \"LV-027\", TraceDelegateEmail = \"LV-028\", serta sentinel errors: ErrPreparationRequired, ErrInventoryTooLong, dan ErrDelegateSelf. Perbarui NewRequest untuk menerima parameter persiapan cuti (returnedInventory dan delegateID). Jika cuti >= 5 hari, validasi bahwa minimal salah satu persiapan diisi (paling sedikit satu: ada_inventaris atau perlu_alih_surel). Jika inventaris diisi, panjang karakter maksimal 200. Jika pengalihan surel diisi, delegateID tidak boleh sama dengan employeeID.",
+   "rationale": "Sesuai perubahan BPMN pada gateway GW-LV-BERANGKAT (lama_cuti >= 5), inclusive split GW-LV-PERSIAPAN-SPLIT, user task LV-027, dan LV-028. Catatan BPMN menetapkan: jika >= 5 hari karyawan wajib memilih persiapan minimal satu; inventaris maksimal 200 karakter; surel dialihkan ke karyawan lain bukan pemohon.",
+   "evidence": [
+    "E6",
+    "E28",
+    "E29"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tMaxInventoryLength = 200\n\tTraceReturnInventory = \"LV-027\"\n\tTraceDelegateEmail   = \"LV-028\"\n)\n\nvar (\n\tErrPreparationRequired = errors.New(\"cuti 5 hari atau lebih memerlukan persiapan minimal satu\")\n\tErrInventoryTooLong    = errors.New(\"keterangan inventaris maksimal 200 karakter\")\n\tErrDelegateSelf        = errors.New(\"pengalihan surel tidak boleh ke diri sendiri\")\n)\n\ntype LeaveRequest struct {\n\t// ... existing fields ...\n\tReturnedInventory string    `json:\"returnedInventory,omitempty\"`\n\tDelegateID        string    `json:\"delegateId,omitempty\"`\n}\n\n// Pada NewRequest(employee Employee, start, end time.Time, reason, returnedInventory, delegateID string, now time.Time):\n// days := int(end.Sub(start).Hours()/24) + 1\n// if days >= 5 {\n//     if strings.TrimSpace(returnedInventory) == \"\" && strings.TrimSpace(delegateID) == \"\" {\n//         return LeaveRequest{}, ErrPreparationRequired\n//     }\n// }\n// if len([]rune(returnedInventory)) > MaxInventoryLength { return LeaveRequest{}, ErrInventoryTooLong }\n// if delegateID != \"\" && delegateID == employee.ID { return LeaveRequest{}, ErrDelegateSelf }",
+   "acceptance_criteria": [
+    "Pengajuan cuti < 5 hari tanpa returnedInventory dan delegateID tetap berhasil",
+    "Pengajuan cuti >= 5 hari tanpa returnedInventory dan delegateID mengembalikan ErrPreparationRequired",
+    "Pengajuan cuti dengan returnedInventory lebih dari 200 karakter mengembalikan ErrInventoryTooLong",
+    "Pengajuan cuti dengan delegateID sama dengan ID pemohon mengembalikan ErrDelegateSelf"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Submit"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui SubmitInput dan metode Submit untuk memproses persiapan cuti",
+   "description": "Tambahkan field ReturnedInventory string dan DelegateID string pada struct SubmitInput. Jika DelegateID diisi, validasi bahwa delegateID terdaftar di sistem melalui s.actor(ctx, in.DelegateID). Lewatkan returnedInventory dan delegateID ke domain.NewRequest saat membuat pengajuan.",
+   "rationale": "Menghubungkan input pengajuan cuti yang telah memiliki form inventaris dan pengalihan surel dengan domain model dan penyimpanan PostgreSQL store.",
+   "evidence": [
+    "E5",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type SubmitInput struct {\n\tStartDate         string `json:\"startDate\"`\n\tEndDate           string `json:\"endDate\"`\n\tReason            string `json:\"reason\"`\n\tReturnedInventory string `json:\"returnedInventory\"`\n\tDelegateID        string `json:\"delegateId\"`\n}\n\n// Pada Service.Submit:\n// if in.DelegateID != \"\" {\n//     if _, err := s.actor(ctx, in.DelegateID); err != nil {\n//         return domain.LeaveRequest{}, err\n//     }\n// }\n// req, err := domain.NewRequest(actor, start, end, in.Reason, in.ReturnedInventory, in.DelegateID, s.Now())\n// if err != nil { return domain.LeaveRequest{}, err }",
+   "acceptance_criteria": [
+    "SubmitInput menerima field returnedInventory dan delegateId",
+    "Jika delegateId diisi tetapi karyawan pengganti tidak ditemukan di database, Submit mengembalikan error",
+    "Domain NewRequest dipanggil dengan nilai returnedInventory dan delegateId yang benar"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "fail"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Petakan domain error persiapan cuti ke HTTP status dan problem response",
+   "description": "Perbarui fungsi pemetaan error fail pada HTTP handler agar menangani domain.ErrPreparationRequired, domain.ErrInventoryTooLong, dan domain.ErrDelegateSelf menjadi respons HTTP 400 Bad Request dengan kode error yang jelas (\"PREPARATION_REQUIRED\", \"INVENTORY_TOO_LONG\", \"DELEGATE_SELF\").",
+   "rationale": "Memastikan klien frontend menerima pesan error dan kode validasi yang sesuai saat melanggar aturan persiapan cuti panjang.",
+   "evidence": [
+    "E4",
+    "E25",
+    "E27"
+   ],
+   "code_language": "go",
+   "code_sketch": "switch {\ncase errors.Is(err, domain.ErrPreparationRequired):\n\trespond(w, http.StatusBadRequest, problem{\"PREPARATION_REQUIRED\", \"Cuti 5 hari atau lebih memerlukan persiapan minimal satu.\"})\ncase errors.Is(err, domain.ErrInventoryTooLong):\n\trespond(w, http.StatusBadRequest, problem{\"INVENTORY_TOO_LONG\", \"Keterangan inventaris maksimal 200 karakter.\"})\ncase errors.Is(err, domain.ErrDelegateSelf):\n\trespond(w, http.StatusBadRequest, problem{\"DELEGATE_SELF\", \"Pengalihan surel tidak boleh ke diri sendiri.\"})\n// ... default error handling ...\n}",
+   "acceptance_criteria": [
+    "Request dengan ErrPreparationRequired merespons status 400 dan kode PREPARATION_REQUIRED",
+    "Request dengan ErrInventoryTooLong merespons status 400 dan kode INVENTORY_TOO_LONG",
+    "Request dengan ErrDelegateSelf merespons status 400 dan kode DELEGATE_SELF"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "LeaveRequestInput"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui interface LeaveRequest dan LeaveRequestInput di client frontend API",
+   "description": "Tambahkan field returnedInventory?: string dan delegateId?: string ke antarmuka tipe TypeScript LeaveRequestInput serta field returnedInventory: string dan delegateId?: string ke LeaveRequest pada frontend/lib/api.ts.",
+   "rationale": "Menyesuaikan kontrak pemanggilan HTTP API submitLeaveRequest dari frontend ke backend dengan payload persiapan cuti.",
+   "evidence": [
+    "E26"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface LeaveRequestInput {\n  startDate: string;\n  endDate: string;\n  reason: string;\n  returnedInventory?: string;\n  delegateId?: string;\n}\n\nexport interface LeaveRequest {\n  id: string;\n  employeeId: string;\n  employeeName: string;\n  startDate: string;\n  endDate: string;\n  days: number;\n  reason: string;\n  status: \"SUBMITTED\" | \"APPROVED\" | \"REJECTED\";\n  reviewerId?: string;\n  reviewNote?: string;\n  returnedInventory: string;\n  delegateId?: string;\n  createdAt: string;\n  decidedAt?: string;\n}",
+   "acceptance_criteria": [
+    "Tipe LeaveRequestInput mengizinkan properti opsional returnedInventory dan delegateId",
+    "Fungsi submitLeaveRequest dapat mengirimkan returnedInventory dan delegateId dalam payload JSON"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".leave-preparation"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya visual untuk bagian persiapan cuti panjang",
+   "description": "Menambahkan styling CSS pada leave.css untuk membungkus komponen persiapan cuti panjang (.leave-preparation) termasuk opsi checkbox (.leave-checkbox), input teks inventaris (.leave-inventory-input), dan pilihan delegasi surel (.leave-delegate-select). Mengikuti variabel CSS warna tema dan spacing yang ada.",
+   "rationale": "BPMN menambahkan gateway inklusif GW-LV-PERSIAPAN-SPLIT serta user task LV-027 dan LV-028 jika cuti >= 5 hari. Tampilan form memerlukan gaya antarmuka yang rapi dan konsisten dengan komponen form yang sudah ada.",
+   "evidence": [
+    "E3",
+    "E35"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-preparation {\n  display: grid;\n  gap: 12px;\n  padding: 12px;\n  background: var(--color-page);\n  border-radius: var(--radius);\n  border: 1px solid var(--color-line);\n}\n\n.leave-preparation__title {\n  font-size: 0.875rem;\n  font-weight: 600;\n  color: var(--color-ink);\n  margin: 0;\n}\n\n.leave-checkbox {\n  display: flex !important;\n  flex-direction: row;\n  align-items: center;\n  gap: 8px;\n  cursor: pointer;\n}\n\n.leave-checkbox input[type=\"checkbox\"] {\n  width: auto;\n  cursor: pointer;\n}",
+   "acceptance_criteria": [
+    "Class .leave-preparation dan .leave-checkbox tersedia dan terdefinisi di leave.css",
+    "Layout checklist dan field persiapan cuti panjang tampil serasi dengan form yang ada"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui form pengajuan cuti untuk mendukung input persiapan cuti 5 hari atau lebih",
+   "description": "Perbarui LeaveRequestForm untuk menerima prop employees (daftar karyawan untuk tujuan pengalihan surel). Hitung durasi hari dari rentang startDate dan endDate (inklusif kedua ujung). Jika durasi >= 5 hari, tampilkan opsi persiapan keberangkatan cuti (LV-027 pengembalian inventaris dan LV-028 pengalihan surel). Validasi di sisi klien bahwa jika durasi >= 5 hari, minimal satu persiapan dipilih; inventaris maksimal 200 karakter; dan pengalihan surel tidak boleh ke actorId sendiri. Teruskan returnedInventory dan delegateId ke fungsi submitLeaveRequest.",
+   "rationale": "Sesuai perubahan BPMN pada gateway GW-LV-BERANGKAT (lama_cuti >= 5), GW-LV-PERSIAPAN-SPLIT, user task LV-027, dan user task LV-028 beserta anotasi NOTE-GW-LV-PERSIAPAN-SPLIT, NOTE-LV-027, dan NOTE-LV-028.",
+   "evidence": [
+    "E1",
+    "E2",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveRequestFormProps {\n  actorId: string;\n  employees: Employee[];\n  onSubmitted: (request: LeaveRequest) => void;\n}\n\n// Di dalam LeaveRequestForm:\nconst [hasInventory, setHasInventory] = useState(false);\nconst [inventory, setInventory] = useState(\"\");\nconst [hasDelegate, setHasDelegate] = useState(false);\nconst [delegateId, setDelegateId] = useState(\"\");\n\nconst days = startDate && endDate && endDate >= startDate\n  ? Math.floor((new Date(endDate).getTime() - new Date(startDate).getTime()) / 86400000) + 1\n  : 0;\n\n// Validasi saat submit:\nif (days >= 5) {\n  if (!hasInventory && !hasDelegate) {\n    setError(\"Cuti 5 hari atau lebih memerlukan persiapan minimal satu.\");\n    return;\n  }\n  if (hasInventory && inventory.trim().length > 200) {\n    setError(\"Keterangan inventaris maksimal 200 karakter.\");\n    return;\n  }\n  if (hasDelegate && (!delegateId || delegateId === actorId)) {\n    setError(\"Pilih karyawan lain untuk pengalihan surel.\");\n    return;\n  }\n}\nconst created = await submitLeaveRequest(actorId, {\n  startDate, endDate, reason,\n  returnedInventory: hasInventory ? inventory : \"\",\n  delegateId: hasDelegate ? delegateId : undefined,\n});",
+   "acceptance_criteria": [
+    "Jika durasi cuti >= 5 hari, opsi persiapan keberangkatan (inventaris dan delegasi surel) muncul di form",
+    "Jika durasi cuti >= 5 hari dan tidak ada persiapan yang dipilih, form menampilkan pesan validasi error",
+    "Inventaris dibatasi maksimal 200 karakter",
+    "Daftar delegasi surel tidak memperbolehkan pemohon memilih dirinya sendiri",
+    "Data returnedInventory dan delegateId dikirimkan saat pengajuan cuti dibuat"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Kirimkan daftar karyawan ke form pengajuan cuti",
+   "description": "Perbarui pemanggilan LeaveRequestForm di dalam LeaveWorkspace dengan mengoperasikan prop employees={employees} sehingga form dapat merender pilihan karyawan untuk pengalihan surel.",
+   "rationale": "LeaveRequestForm membutuhkan daftar seluruh karyawan aktif selain pemohon untuk menampilkan dropdown delegasi surel kantor (LV-028).",
+   "evidence": [
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// Pada LeaveWorkspace render section karyawan:\n<LeaveRequestForm\n  actorId={actorId}\n  employees={employees}\n  onSubmitted={() => reload()}\n/>",
+   "acceptance_criteria": [
+    "LeaveWorkspace melewatkan properti employees ke LeaveRequestForm tanpa error tipe TypeScript"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi persiapan cuti panjang pada tabel daftar cuti",
+   "description": "Perbarui tabel LeaveList untuk menambahkan informasi atau kolom persiapan jika pengajuan memiliki returnedInventory atau delegateId, sehingga karyawan dapat melihat rincian inventaris yang dikembalikan atau surel yang dialihkan.",
+   "rationale": "BPMN LV-007 dan NOTE-LV-007 menyatakan 'Daftar Permintaan saya menampilkan status dan catatan atasan'. Memperlihatkan rincian inventaris atau pengalihan delegasi melengkapi pelacakan status pengajuan yang telah diajukan pemohon.",
+   "evidence": [
+    "E31"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<thead>\n  <tr>\n    {showEmployee && <th scope=\"col\">Karyawan</th>}\n    <th scope=\"col\">Tanggal</th>\n    <th scope=\"col\">Hari</th>\n    <th scope=\"col\">Status</th>\n    <th scope=\"col\">Persiapan</th>\n    <th scope=\"col\">Catatan</th>\n  </tr>\n</thead>\n// ... di dalam map tbody:\n<td className=\"leave-muted\">\n  {r.returnedInventory && <div>Inv: {r.returnedInventory}</div>}\n  {r.delegateId && <div>Surel: {r.delegateId}</div>}\n  {!r.returnedInventory && !r.delegateId && \"—\"}\n</td>",
+   "acceptance_criteria": [
+    "Kolom persiapan pada tabel menampilkan keterangan pengembalian inventaris dan/atau id karyawan delegasi jika diisi, atau strip ('—') jika kosong"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan rincian persiapan keberangkatan cuti pada panel tinjauan atasan",
+   "description": "Perbarui ReviewItem di leave-review-panel.tsx agar menampilkan informasi persiapan pengembalian inventaris (returnedInventory) dan pengalihan surel (delegateId) jika tersedia, sehingga atasan (manager) dapat memeriksa persiapan sebelum menyetujui atau menolak permohonan.",
+   "rationale": "Atasan pada LV-002 perlu melihat konteks permohonan secara lengkap sebelum mengambil keputusan persetujuan.",
+   "evidence": [
+    "E18",
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<div className=\"leave-review__details\">\n  <p className=\"leave-review__who\">\n    {request.employeeName} · {request.days} hari\n  </p>\n  <p className=\"leave-muted\">{formatRange(request.startDate, request.endDate)}</p>\n  <p>{request.reason}</p>\n  {(request.returnedInventory || request.delegateId) && (\n    <div className=\"leave-review__prep leave-muted\">\n      {request.returnedInventory && <p>Inventaris: {request.returnedInventory}</p>}\n      {request.delegateId && <p>Alihkan surel ke: {request.delegateId}</p>}\n    </div>\n  )}\n</div>",
+   "acceptance_criteria": [
+    "ReviewItem menampilkan rincian inventaris yang dikembalikan jika request.returnedInventory tidak kosong",
+    "ReviewItem menampilkan karyawan yang didelegasikan jika request.delegateId ada"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestNewRequestRejectsBadInput"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test domain LeaveRequest untuk memvalidasi aturan persiapan cuti",
+   "description": "Perbarui pemanggilan domain.NewRequest pada unit test domain yang ada agar menyertakan parameter returnedInventory dan delegateID. Tambahkan skenario pengujian baru untuk memverifikasi aturan cuti 5 hari atau lebih: validasi kegagalan jika cuti >= 5 hari tanpa persiapan (ErrPreparationRequired), inventaris melebihi 200 karakter (ErrInventoryTooLong), serta pengalihan surel ke diri sendiri (ErrDelegateSelf). Verifikasi pula bahwa cuti >= 5 hari berhasil dibuat bila minimal salah satu persiapan diisi dengan valid.",
+   "rationale": "Langkah domain memperbarui signature NewRequest dengan menambahkan returnedInventory dan delegateID serta aturan gateway GW-LV-BERANGKAT, LV-027, dan LV-028. Unit test domain harus menguji semua skenario validasi baru.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestCountsDaysInclusive(t *testing.T) {\n\tgot, err := NewRequest(rina, day(17), day(19), \"  Acara keluarga \", \"\", \"\", now)\n\tif err != nil || got.Days != 3 {\n\t\tt.Fatalf(\"unexpected: %v %+v\", err, got)\n\t}\n}\n\nfunc TestNewRequestPreparationRules(t *testing.T) {\n\t// Cuti 5 hari tanpa persiapan -> ErrPreparationRequired\n\t_, err := NewRequest(rina, day(1), day(5), \"Libur\", \"\", \"\", now)\n\tif !errors.Is(err, ErrPreparationRequired) {\n\t\tt.Fatalf(\"want ErrPreparationRequired, got %v\", err)\n\t}\n\t// Cuti 5 hari delegasi ke diri sendiri -> ErrDelegateSelf\n\t_, err = NewRequest(rina, day(1), day(5), \"Libur\", \"\", rina.ID, now)\n\tif !errors.Is(err, ErrDelegateSelf) {\n\t\tt.Fatalf(\"want ErrDelegateSelf, got %v\", err)\n\t}\n\t// Cuti 5 hari inventaris > 200 karakter -> ErrInventoryTooLong\n\t_, err = NewRequest(rina, day(1), day(5), \"Libur\", strings.Repeat(\"a\", MaxInventoryLength+1), \"\", now)\n\tif !errors.Is(err, ErrInventoryTooLong) {\n\t\tt.Fatalf(\"want ErrInventoryTooLong, got %v\", err)\n\t}\n\t// Cuti 5 hari dengan inventaris valid -> sukses\n\tgot, err := NewRequest(rina, day(1), day(5), \"Libur\", \"Laptop kantor\", \"\", now)\n\tif err != nil || got.ReturnedInventory != \"Laptop kantor\" {\n\t\tt.Fatalf(\"unexpected success error: %v %+v\", err, got)\n\t}\n}",
+   "acceptance_criteria": [
+    "Tes lama tetap lulus dengan parameter baru returnedInventory dan delegateID",
+    "Tes memverifikasi ErrPreparationRequired muncul ketika lama cuti >= 5 hari dan kedua persiapan kosong",
+    "Tes memverifikasi ErrDelegateSelf muncul ketika delegateID sama dengan employee.ID",
+    "Tes memverifikasi ErrInventoryTooLong muncul jika inventaris lebih dari 200 karakter",
+    "Tes memverifikasi NewRequest berhasil saat persiapan valid diisi pada durasi >= 5 hari"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitStoresTheRequestWithItsTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test application Service untuk persiapan cuti",
+   "description": "Perbarui input pengujian pada service_test.go untuk mencakup pengujian pengajuan cuti dengan persiapan keberangkatan (returnedInventory dan delegateID). Tambahkan test case yang memverifikasi bahwa Service.Submit memvalidasi keberadaan delegateID di store (mengembalikan ErrNotFound jika delegateID tidak ada) dan memastikan data persiapan tersimpan dengan benar pada domain.LeaveRequest.",
+   "rationale": "Langkah application Service menambahkan validasi actor untuk delegateID dan meneruskan returnedInventory serta delegateID ke domain. Pengujian application layer harus memvalidasi perilaku tersebut.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E37"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitWithPreparation(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tin := SubmitInput{\n\t\tStartDate:         \"2026-11-17\",\n\t\tEndDate:           \"2026-11-21\", // 5 hari\n\t\tReason:            \"Liburan panjang\",\n\t\tReturnedInventory: \"Laptop Lenovo\",\n\t\tDelegateID:        \"e-dimas\",\n\t}\n\tgot, err := service(store).Submit(context.Background(), \"e-rina\", in)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.ReturnedInventory != \"Laptop Lenovo\" || got.DelegateID != \"e-dimas\" {\n\t\tt.Fatalf(\"unexpected preparation data: %+v\", got)\n\t}\n\n\t// Test delegate tidak ditemukan\n\tinBadDelegate := in\n\tinBadDelegate.DelegateID = \"e-unknown\"\n\t_, err = service(store).Submit(context.Background(), \"e-rina\", inBadDelegate)\n\tif !errors.Is(err, domain.ErrNotFound) {\n\t\tt.Fatalf(\"want ErrNotFound for unknown delegate, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "Tes berhasil mengajukan cuti 5 hari dengan returnedInventory dan delegateID yang valid",
+    "Tes memverifikasi pengajuan ditolak dengan domain.ErrNotFound jika delegateID tidak terdaftar di sistem",
+    "Tes bawaan TestSubmitStoresTheRequestWithItsTrace dan TestSubmitRejectsBadDates tetap lulus"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian handler HTTP untuk validasi persiapan cuti",
+   "description": "Tambahkan unit test pada HTTP handler untuk memverifikasi penanganan error persiapan cuti. Pastikan handler merespons HTTP 400 Bad Request dengan kode error yang sesuai (\"PREPARATION_REQUIRED\", \"INVENTORY_TOO_LONG\", \"DELEGATE_SELF\") saat input pengajuan cuti melanggar ketentuan persiapan cuti panjang.",
+   "rationale": "Handler HTTP telah diperbarui untuk memetakan ErrPreparationRequired, ErrInventoryTooLong, dan ErrDelegateSelf ke HTTP status 400 dengan payload problem JSON.",
+   "evidence": [
+    "E10",
+    "E36"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitRejectsInvalidPreparation(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\t// Cuti 5 hari tanpa persiapan -> PREPARATION_REQUIRED\n\tlongLeaveNoPrep := `{\"startDate\":\"2026-11-17\",\"endDate\":\"2026-11-21\",\"reason\":\"Libur\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", longLeaveNoPrep)\n\tif code != http.StatusBadRequest || body[\"code\"] != \"PREPARATION_REQUIRED\" {\n\t\tt.Fatalf(\"want 400 PREPARATION_REQUIRED, got %d %v\", code, body)\n\t}\n\n\t// Delegasi ke diri sendiri -> DELEGATE_SELF\n\tselfDelegate := `{\"startDate\":\"2026-11-17\",\"endDate\":\"2026-11-21\",\"reason\":\"Libur\",\"delegateId\":\"e-rina\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", selfDelegate)\n\tif code != http.StatusBadRequest || body[\"code\"] != \"DELEGATE_SELF\" {\n\t\tt.Fatalf(\"want 400 DELEGATE_SELF, got %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "call POST /api/v1/leave-requests dengan durasi >= 5 hari tanpa persiapan menghasilkan HTTP 400 dan kode PREPARATION_REQUIRED",
+    "call POST /api/v1/leave-requests dengan delegateId sama dengan pemohon menghasilkan HTTP 400 dan kode DELEGATE_SELF",
+    "TestSubmitThenApprove yang sudah ada tetap berjalan dengan sukses"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store_test.go",
+    "symbol": "TestCreateDecideAndTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui integration test PostgreSQL store untuk field returned_inventory dan delegate_id",
+   "description": "Perbarui pemanggilan domain.NewRequest di store_test.go untuk menyertakan parameter returned_inventory dan delegate_id. Verifikasi bahwa saat request dibuat dan dimuat kembali dari PostgreSQL, nilai returned_inventory dan delegate_id tersimpan dan terbaca sesuai dengan yang diajukan.",
+   "rationale": "Skema database PostgreSQL menambahkan kolom returned_inventory dan delegate_id pada tabel leave_requests, dan store.go membaca/menulis kolom tersebut.",
+   "evidence": [
+    "E47"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestCreateDecideAndTrace(t *testing.T) {\n\t// ... setup ...\n\treq, err := domain.NewRequest(\n\t\trina,\n\t\ttime.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC),\n\t\ttime.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC), // 5 hari\n\t\t\"Acara keluarga\",\n\t\t\"Laptop ThinkPad\",\n\t\t\"e-dimas\",\n\t\tnow,\n\t)\n\tif err != nil {\n\t\tt.Fatalf(\"new request: %v\", err)\n\t}\n\tcreated, err := store.Create(ctx, req, domain.TraceSubmit)\n\tif err != nil || created.ID == \"\" {\n\t\tt.Fatalf(\"create: %v %+v\", err, created)\n\t}\n\n\tloaded, err := store.Request(ctx, created.ID)\n\tif err != nil || loaded.ReturnedInventory != \"Laptop ThinkPad\" || loaded.DelegateID != \"e-dimas\" {\n\t\tt.Fatalf(\"load preparation: %v %+v\", err, loaded)\n\t}\n\t// ... lanjut pengujian keputusan seperti biasa ...\n}",
+   "acceptance_criteria": [
+    "store.Create menyimpan field returned_inventory dan delegate_id ke database",
+    "store.Request memuat kembali field ReturnedInventory dan DelegateID dengan benar",
+    "Constraint check_returned_inventory_len dan check_delegate_not_self tervalidasi"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.test.tsx",
+    "symbol": "describe(\"LeaveRequestForm\")"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui komponen test LeaveRequestForm untuk opsi persiapan cuti panjang",
+   "description": "Perbarui render LeaveRequestForm dengan menambahkan prop employees yang dibutuhkan. Tambahkan skenario pengujian: (1) untuk cuti < 5 hari opsi persiapan tidak muncul atau tidak wajib; (2) untuk cuti >= 5 hari form mewajibkan minimal satu opsi persiapan dipilih jika disubmit; (3) jika opsi inventaris dipilih dan diisi, data diteruskan ke submitLeaveRequest; (4) jika delegasi surel dipilih ke diri sendiri, form menampilkan pesan error.",
+   "rationale": "LeaveRequestForm telah diubah untuk menampilkan input persiapan cuti jika durasi >= 5 hari serta memvalidasi minimal 1 persiapan, panjang inventaris, dan delegasi surel bukan diri sendiri.",
+   "evidence": [
+    "E16"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const mockEmployees = [\n  { id: \"e-rina\", name: \"Rina\", role: \"EMPLOYEE\" as const },\n  { id: \"e-dimas\", name: \"Dimas\", role: \"EMPLOYEE\" as const },\n];\n\nit(\"requires preparation for leave of 5 days or more\", async () => {\n  const submit = vi.spyOn(api, \"submitLeaveRequest\");\n  render(<LeaveRequestForm actorId=\"e-rina\" employees={mockEmployees} onSubmitted={vi.fn()} />);\n  const user = userEvent.setup();\n\n  await user.type(screen.getByLabelText(\"Mulai\"), \"2026-11-17\");\n  await user.type(screen.getByLabelText(\"Selesai\"), \"2026-11-21\"); // 5 hari\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Libur panjang\");\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n\n  expect(screen.getByRole(\"alert\")).toHaveTextContent(\"Cuti 5 hari atau lebih memerlukan persiapan minimal satu.\");\n  expect(submit).not.toHaveBeenCalled();\n});\n\nit(\"submits preparation details when filled for 5 days leave\", async () => {\n  const submit = vi.spyOn(api, \"submitLeaveRequest\").mockResolvedValue({ id: \"r1\" } as api.LeaveRequest);\n  render(<LeaveRequestForm actorId=\"e-rina\" employees={mockEmployees} onSubmitted={vi.fn()} />);\n  const user = userEvent.setup();\n\n  await user.type(screen.getByLabelText(\"Mulai\"), \"2026-11-17\");\n  await user.type(screen.getByLabelText(\"Selesai\"), \"2026-11-21\");\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Libur panjang\");\n  await user.click(screen.getByLabelText(\"Kembalikan barang inventaris\"));\n  await user.type(screen.getByPlaceholderText(\"Nama barang inventaris\"), \"Laptop kantor\");\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n\n  expect(submit).toHaveBeenCalledWith(\"e-rina\", {\n    startDate: \"2026-11-17\",\n    endDate: \"2026-11-21\",\n    reason: \"Libur panjang\",\n    returnedInventory: \"Laptop kantor\",\n    delegateId: undefined,\n  });\n});",
+   "acceptance_criteria": [
+    "Tes lama yang memanggil LeaveRequestForm diperbarui dengan prop employees",
+    "Tes memverifikasi peringatan muncul jika pengajuan cuti >= 5 hari disubmit tanpa memilih persiapan",
+    "Tes memverifikasi submitLeaveRequest menerima returnedInventory atau delegateId yang dipilih saat form disubmit"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S18",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": "describe(\"LeaveReviewPanel\")"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test LeaveReviewPanel untuk menampilkan rincian persiapan cuti",
+   "description": "Perbarui LeaveReviewPanel test untuk memastikan bahwa jika pengajuan cuti memiliki returnedInventory atau delegateId, teks inventaris yang dikembalikan atau surel yang dialihkan ditampilkan pada panel tinjauan bagi atasan.",
+   "rationale": "LeaveReviewPanel diperbarui untuk menampilkan informasi persiapan keberangkatan cuti sebelum atasan menyetujui atau menolak permohonan.",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"displays preparation details when present\", () => {\n  const reqWithPrep: api.LeaveRequest = {\n    ...base,\n    days: 5,\n    returnedInventory: \"Monitor Dell\",\n    delegateId: \"e-dimas\",\n  };\n  render(<LeaveReviewPanel actorId=\"e-budi\" requests={[reqWithPrep]} onDecided={vi.fn()} />);\n\n  expect(screen.getByText(/Inventaris: Monitor Dell/)).toBeInTheDocument();\n  expect(screen.getByText(/Alihkan surel ke: e-dimas/)).toBeInTheDocument();\n});",
+   "acceptance_criteria": [
+    "Tes memverifikasi teks inventaris ditampilkan pada panel tinjauan jika returnedInventory diisi",
+    "Tes memverifikasi teks pengalihan surel ditampilkan jika delegateId diisi",
+    "Semua pengujian LeaveReviewPanel yang ada tetap lulus"
+   ],
+   "confidence": 1.0
+  }
+ ],
+ "risks": [
+  "BPMN tidak menjelaskan apakah pengisian persiapan inventaris (LV-027) dan pengalihan surel (LV-028) dilakukan saat pengajuan awal atau setelah cuti disetujui (sebelum keberangkatan). Dalam skema ini kolom dibuat fleksibel pada leave_requests dengan nilai default string kosong / NULL.",
+  "Apakah atasan dapat mengubah atau menolak persiapan cuti (LV-027 dan LV-028) secara terpisah, atau persetujuan atasan tetap mencakup seluruh pengajuan sekaligus?",
+  "Apakah karyawan pengganti yang menerima delegasi surel (delegateId) perlu memberikan konfirmasi persetujuan terlebih dahulu dalam proses cuti?",
+  "Apakah nama karyawan delegasi surel perlu di-lookup dari daftar karyawan agar yang tampil adalah nama lengkap dan bukan hanya delegateId?",
+  "Format tampilan nama karyawan pengganti (delegateId) pada panel tinjauan saat ini menggunakan ID karyawan, apakah perlu menampilkan nama lengkap karyawan pengganti?"
+ ],
+ "failed_groups": [],
+ "tokens": 76472,
+ "seconds": 74.4
+}

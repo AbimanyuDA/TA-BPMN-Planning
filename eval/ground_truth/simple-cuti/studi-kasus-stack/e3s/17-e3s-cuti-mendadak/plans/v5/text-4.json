@@ -1,0 +1,439 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_urgent_leave.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema untuk mendukung cuti mendadak",
+   "description": "Menambahkan kolom `urgent_reason` (alasan cuti mendadak, maksimal 300 karakter) dan `backup_employee_id` (rekan cadangan, referensi ke tabel `employees`) ke tabel `leave_requests`. Menambahkan constraint bahwa rekan cadangan tidak boleh sama dengan pemohon cuti (`CHECK (backup_employee_id IS NULL OR backup_employee_id <> employee_id)`).",
+   "rationale": "Sesuai perubahan BPMN, cuti mendadak memerlukan LV-023 (alasan cuti mendadak maksimal 300 karakter) dan LV-024 (menunjuk rekan cadangan yang bukan pemohon). Kolom-kolom ini diperlukan di tabel `leave_requests` untuk menyimpan data tersebut.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN urgent_reason TEXT NOT NULL DEFAULT '' CHECK (char_length(urgent_reason) <= 300),\n    ADD COLUMN backup_employee_id TEXT REFERENCES employees (id),\n    ADD CONSTRAINT check_backup_not_requester CHECK (backup_employee_id IS NULL OR backup_employee_id <> employee_id);",
+   "acceptance_criteria": [
+    "Migrasi 000003_urgent_leave.up.sql berhasil dijalankan pada database postgres.",
+    "Kolom urgent_reason dan backup_employee_id tersedia pada tabel leave_requests.",
+    "Constraint panjang urgent_reason maksimal 300 karakter dan backup_employee_id <> employee_id berhasil ditegakkan."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_urgent_leave.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk perubahan cuti mendadak",
+   "description": "Menghapus kolom `urgent_reason`, `backup_employee_id`, serta constraint `check_backup_not_requester` dari tabel `leave_requests`.",
+   "rationale": "Setiap file migrasi up wajib memiliki migrasi rollback down terkait.",
+   "evidence": [
+    "E24",
+    "E25"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_backup_not_requester,\n    DROP COLUMN IF EXISTS backup_employee_id,\n    DROP COLUMN IF EXISTS urgent_reason;",
+   "acceptance_criteria": [
+    "Migrasi 000003_urgent_leave.down.sql berhasil di-rollback tanpa error."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri dan pemindaian data leave_requests di Postgres store",
+   "description": "Perbarui konstanta `selectRequest` dan fungsi `Create` (serta pemindaian data pada baris kueri terkait di `store.go`) agar menyertakan kolom `urgent_reason` dan `backup_employee_id` (ditambah join atau nama cadangan jika diperlukan).",
+   "rationale": "Kolom baru yang ditambahkan pada skema `leave_requests` harus disimpan saat pengajuan cuti dan dibaca kembali saat data permintaan cuti diambil.",
+   "evidence": [
+    "E7",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       r.urgent_reason, COALESCE(r.backup_employee_id, '')\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\n// Pada Store.Create:\nINSERT INTO leave_requests (employee_id, start_date, end_date, days, reason, status, created_at, urgent_reason, backup_employee_id)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))\nRETURNING id::text",
+   "acceptance_criteria": [
+    "Store.Create menyimpan nilai urgent_reason dan backup_employee_id ke dalam database.",
+    "Store membaca kembali urgent_reason dan backup_employee_id saat mengambil daftar atau detail leave request."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui model domain LeaveRequest dan validasi NewRequest untuk cuti mendadak",
+   "description": "Tambahkan konstanta batas dan pesan error baru terkait cuti mendadak: MaxUrgentReasonLength (300), ErrUrgentReasonRequired, ErrUrgentReasonTooLong, ErrBackupRequired, dan ErrBackupSelf. Tambahkan field UrgentReason dan BackupEmployeeID (serta BackupEmployeeName jika perlu) pada struct LeaveRequest. Perbarui fungsi NewRequest (atau buat helper pendukung validasi cuti mendadak) yang mendeteksi kondisi cuti mendadak: start date < now + 3 hari kalender. Jika mendadak, validasi bahwa urgentReason tidak kosong dan <= 300 karakter (LV-023), serta backupEmployeeID tidak kosong dan bukan ID pemohon (LV-024).",
+   "rationale": "Sesuai BPMN gateway GW-LV-MENDADAK dan text annotation NOTE-GW-LV-MENDADAK, NOTE-LV-023, serta NOTE-LV-024, pengajuan cuti yang tanggal mulainya kurang dari 3 hari dari tanggal pengajuan memerlukan alasan mendadak (max 300 karakter) dan penunjukan rekan cadangan yang bukan pemohon.",
+   "evidence": [
+    "E6",
+    "E30",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "var (\n\tErrUrgentReasonRequired = errors.New(\"alasan cuti mendadak wajib diisi\")\n\tErrUrgentReasonTooLong  = errors.New(\"alasan cuti mendadak maksimal 300 karakter\")\n\tErrBackupRequired       = errors.New(\"rekan cadangan wajib dipilih untuk cuti mendadak\")\n\tErrBackupSelf           = errors.New(\"rekan cadangan tidak boleh diri sendiri\")\n)\n\nconst MaxUrgentReasonLength = 300\n\ntype LeaveRequest struct {\n\t// ... existing fields ...\n\tUrgentReason       string    `json:\"urgentReason\"`\n\tBackupEmployeeID   string    `json:\"backupEmployeeId,omitempty\"`\n\tBackupEmployeeName string    `json:\"backupEmployeeName,omitempty\"`\n}\n\nfunc IsUrgent(start, now time.Time) bool {\n\tstartDate := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())\n\tnowDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())\n\treturn startDate.Sub(nowDate) < 3*24*time.Hour\n}",
+   "acceptance_criteria": [
+    "Fungsi pendeteksi cuti mendadak mengembalikan true jika startDate < submissionDate + 3 hari.",
+    "Error ErrUrgentReasonRequired dikembalikan jika cuti mendadak namun alasan mendadak kosong.",
+    "Error ErrUrgentReasonTooLong dikembalikan jika panjang alasan mendadak melebihi 300 karakter.",
+    "Error ErrBackupRequired dikembalikan jika backup employee kosong pada cuti mendadak.",
+    "Error ErrBackupSelf dikembalikan jika backup employee sama dengan ID pemohon."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "SubmitInput"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui SubmitInput dan Service.Submit untuk memproses data cuti mendadak",
+   "description": "Perbarui struct SubmitInput dengan menambahkan field `UrgentReason string` dan `BackupEmployeeID string`. Pada method `Service.Submit`, operkan field tersebut ke fungsi validasi pembuatan request domain. Lakukan pengecekan keberadaan rekan cadangan jika cuti dinyatakan mendadak melalui repository karyawan/store.",
+   "rationale": "Data tambahan untuk task LV-023 (Tulis alasan cuti mendadak) dan LV-024 (Tunjuk rekan cadangan) dikirimkan dari lapisan presentasi saat pengajuan cuti dan harus divalidasi serta disimpan ke database oleh Service.",
+   "evidence": [
+    "E5",
+    "E29"
+   ],
+   "code_language": "go",
+   "code_sketch": "type SubmitInput struct {\n\tStartDate        string `json:\"startDate\"`\n\tEndDate          string `json:\"endDate\"`\n\tReason           string `json:\"reason\"`\n\tUrgentReason     string `json:\"urgentReason,omitempty\"`\n\tBackupEmployeeID string `json:\"backupEmployeeId,omitempty\"`\n}\n\n// Pada Service.Submit:\n// ... validasi tanggal ...\n// req, err := domain.NewRequestWithUrgent(actor, start, end, in.Reason, in.UrgentReason, in.BackupEmployeeID, s.Now())\n// if err != nil { return domain.LeaveRequest{}, err }",
+   "acceptance_criteria": [
+    "SubmitInput dapat menerima UrgentReason dan BackupEmployeeID.",
+    "Service.Submit memvalidasi cuti mendadak dan menolak dengan error yang sesuai jika input tidak valid.",
+    "Service.Submit memanggil s.Store.Create dengan field cuti mendadak yang terisi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "fail"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Petakan domain error cuti mendadak ke HTTP response pada handler fail",
+   "description": "Perbarui fungsi `fail` pada handler HTTP untuk memetakan domain error baru (`domain.ErrUrgentReasonRequired`, `domain.ErrUrgentReasonTooLong`, `domain.ErrBackupRequired`, `domain.ErrBackupSelf`) ke status `http.StatusBadRequest` (400) atau `http.StatusUnprocessableEntity` (422) dengan kode problem JSON yang sesuai.",
+   "rationale": "Klien frontend membutuhkan respon error yang terstruktur dan pesan yang deskriptif saat input alasan cuti mendadak atau rekan cadangan tidak valid.",
+   "evidence": [
+    "E4",
+    "E26"
+   ],
+   "code_language": "go",
+   "code_sketch": "case errors.Is(err, domain.ErrUrgentReasonRequired),\n     errors.Is(err, domain.ErrUrgentReasonTooLong),\n     errors.Is(err, domain.ErrBackupRequired),\n     errors.Is(err, domain.ErrBackupSelf):\n\trespond(w, http.StatusBadRequest, problem{\"BAD_REQUEST\", err.Error()})",
+   "acceptance_criteria": [
+    "Request submit dengan error cuti mendadak menghasilkan status HTTP 400 Bad Request.",
+    "Body JSON memuat pesan kesalahan yang sesuai dengan domain error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "LeaveRequestInput"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui tipe LeaveRequest dan LeaveRequestInput pada frontend api client",
+   "description": "Perbarui interface `LeaveRequestInput` dan `LeaveRequest` di `frontend/lib/api.ts` agar menyertakan properti opsional `urgentReason?: string` dan `backupEmployeeId?: string` (serta `backupEmployeeName?: string` pada `LeaveRequest`).",
+   "rationale": "Form pengajuan cuti dan tampilan detail/daftar permintaan cuti membutuhkan tipe data TypeScript yang sinkron dengan backend.",
+   "evidence": [
+    "E28"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "export interface LeaveRequestInput {\n  startDate: string;\n  endDate: string;\n  reason: string;\n  urgentReason?: string;\n  backupEmployeeId?: string;\n}\n\nexport interface LeaveRequest {\n  id: string;\n  employeeId: string;\n  employeeName: string;\n  startDate: string;\n  endDate: string;\n  days: number;\n  reason: string;\n  status: LeaveStatus;\n  reviewerId?: string;\n  reviewNote?: string;\n  createdAt: string;\n  decidedAt?: string;\n  urgentReason?: string;\n  backupEmployeeId?: string;\n  backupEmployeeName?: string;\n}",
+   "acceptance_criteria": [
+    "Tipe LeaveRequestInput dan LeaveRequest memiliki properti urgentReason dan backupEmployeeId.",
+    "Fungsi submitLeaveRequest dapat mengirimkan payload berisi urgentReason dan backupEmployeeId tanpa type error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Teruskan daftar karyawan ke LeaveRequestForm",
+   "description": "Perbarui pemanggilan komponen `LeaveRequestForm` di dalam `LeaveWorkspace` agar meneruskan prop `employees={employees}`. Properti ini dibutuhkan formulir pengajuan untuk menampilkan pilihan rekan cadangan (LV-024).",
+   "rationale": "Sesuai BPMN perombakan cuti mendadak (GW-LV-MENDADAK dan LV-024), formulir cuti perlu menyediakan dropdown pemilihan rekan cadangan dari daftar karyawan aktif di sistem selain pemohon.",
+   "evidence": [
+    "E34",
+    "E1"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<LeaveRequestForm actorId={actorId} employees={employees} onSubmitted={(created) => { setRequests((cur) => [created, ...cur]); }} />",
+   "acceptance_criteria": [
+    "LeaveRequestForm menerima prop employees dari LeaveWorkspace tanpa error kompilasi TypeScript."
+   ],
+   "confidence": 0.98
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan deteksi cuti mendadak serta input alasan mendadak dan rekan cadangan",
+   "description": "Perbarui antarmuka `LeaveRequestFormProps` dengan menambahkan `employees: Employee[]`. Tambahkan state lokal `urgentReason` dan `backupEmployeeId`. Buat fungsi helper untuk mendeteksi apakah `startDate` berjarak kurang dari 3 hari dari tanggal hari ini (`isUrgent = diffDays < 3`). Ketika `isUrgent` bernilai `true`, tampilkan blok form cuti mendadak yang memuat input teks/textarea untuk alasan cuti mendadak (LV-023: wajib diisi, maksimal 300 karakter) dan dropdown rekan cadangan (LV-024: wajib dipilih, daftar karyawan tidak menyertakan pemohon `actorId`). Validasi input tersebut sebelum memanggil `submitLeaveRequest` dan sertakan properti `urgentReason` serta `backupEmployeeId` pada payload pengajuan.",
+   "rationale": "Sesuai dengan percabangan BPMN `GW-LV-MENDADAK` (\"Cuti mendadak bila tanggal mulai kurang dari 3 hari setelah tanggal pengajuan\"), serta user task `LV-023` (alasan mendadak maks 300 karakter) dan `LV-024` (rekan cadangan adalah karyawan lain, bukan pemohon).",
+   "evidence": [
+    "E1",
+    "E2",
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveRequestFormProps {\n  actorId: string;\n  employees: Employee[];\n  onSubmitted: (req: LeaveRequest) => void;\n}\n\n// Di dalam LeaveRequestForm:\nconst [urgentReason, setUrgentReason] = useState(\"\");\nconst [backupEmployeeId, setBackupEmployeeId] = useState(\"\");\n\nconst isUrgent = useMemo(() => {\n  if (!startDate) return false;\n  const start = new Date(startDate + \"T00:00:00Z\");\n  const now = new Date();\n  const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));\n  return (start.getTime() - today.getTime()) < 3 * 24 * 60 * 60 * 1000;\n}, [startDate]);\n\n// saat submit:\nif (isUrgent) {\n  if (!urgentReason.trim()) {\n    setError(\"Alasan cuti mendadak wajib diisi.\");\n    return;\n  }\n  if (urgentReason.length > 300) {\n    setError(\"Alasan cuti mendadak maksimal 300 karakter.\");\n    return;\n  }\n  if (!backupEmployeeId) {\n    setError(\"Rekan cadangan wajib dipilih untuk cuti mendadak.\");\n    return;\n  }\n}\nawait submitLeaveRequest(actorId, {\n  startDate, endDate, reason,\n  urgentReason: isUrgent ? urgentReason : undefined,\n  backupEmployeeId: isUrgent ? backupEmployeeId : undefined,\n});",
+   "acceptance_criteria": [
+    "Bidang alasan cuti mendadak dan rekan cadangan muncul secara kondisional bila tanggal mulai cuti kurang dari 3 hari dari hari pengajuan.",
+    "Dropdown rekan cadangan mengecualikan pemohon cuti (actorId).",
+    "Formulir menolak pengiriman cuti mendadak jika alasan mendadak kosong atau lebih dari 300 karakter, atau jika rekan cadangan belum dipilih."
+   ],
+   "confidence": 0.96
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi cuti mendadak dan rekan cadangan pada panel tinjauan atasan",
+   "description": "Perbarui `ReviewItem` pada `leave-review-panel.tsx` untuk menampilkan badge/label cuti mendadak, rincian `urgentReason`, dan informasi rekan cadangan (`backupEmployeeName` atau `backupEmployeeId`) jika data tersebut tersedia pada objek `request` (LV-002).",
+   "rationale": "Atasan yang bertugas meninjau pengajuan cuti (LV-002) harus dapat melihat alasan cuti mendadak (LV-023) dan rekan cadangan yang ditunjuk (LV-024) sebelum memberikan persetujuan atau penolakan.",
+   "evidence": [
+    "E17",
+    "E18"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<p className=\"leave-review__who\">\n  {request.employeeName} · {request.days} hari\n  {request.urgentReason && <span className=\"leave-badge-urgent\">Mendadak</span>}\n</p>\n<p className=\"leave-muted\">{formatRange(request.startDate, request.endDate)}</p>\n<p>{request.reason}</p>\n{request.urgentReason && (\n  <div className=\"leave-urgent-box\">\n    <p><strong>Alasan mendadak:</strong> {request.urgentReason}</p>\n    {request.backupEmployeeName && (\n      <p><strong>Rekan cadangan:</strong> {request.backupEmployeeName}</p>\n    )}\n  </div>\n)}",
+   "acceptance_criteria": [
+    "Item tinjauan menampilkan badge cuti mendadak dan catatan alasan mendadak jika pengajuan merupakan cuti mendadak.",
+    "Nama atau ID rekan cadangan ditampilkan dalam rincian tinjauan atasan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan indikator cuti mendadak dan rekan cadangan pada tabel daftar permintaan cuti",
+   "description": "Perbarui `LeaveList` untuk menampilkan informasi rekan cadangan serta penanda cuti mendadak (LV-007). Tambahkan informasi rekan cadangan atau badge 'Mendadak' pada baris tabel permintaan cuti jika pengajuan memiliki `urgentReason` atau `backupEmployeeName`.",
+   "rationale": "Catatan LV-007 mengamanatkan daftar 'Permintaan saya' menampilkan status dan keterangan cuti yang relevan bagi pemohon dan atasan.",
+   "evidence": [
+    "E33",
+    "E41"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<td>\n  {formatRange(r.startDate, r.endDate)}\n  {r.urgentReason && <span className=\"leave-badge-urgent\">Mendadak</span>}\n  {r.backupEmployeeName && (\n    <div className=\"leave-muted leave-text-xs\">Cadangan: {r.backupEmployeeName}</div>\n  )}\n</td>",
+   "acceptance_criteria": [
+    "Tabel daftar permintaan cuti menampilkan badge 'Mendadak' dan rekan cadangan untuk pengajuan cuti yang relevan."
+   ],
+   "confidence": 0.93
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan style untuk field cuti mendadak, badge, dan box info",
+   "description": "Tambahkan kelas gaya CSS baru: `.leave-urgent-box`, `.leave-badge-urgent`, dan `.leave-text-xs` untuk menata tampilan form input cuti mendadak, badge penanda cuti mendadak, dan informasi rekan cadangan pada panel tinjauan maupun tabel daftar permintaan.",
+   "rationale": "Mendukung penataan UI komponen input cuti mendadak di formulir, indikator visual di panel tinjauan atasan, dan tabel riwayat cuti sesuai palet desain yang ada.",
+   "evidence": [
+    "E3",
+    "E35",
+    "E36",
+    "E45"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-badge-urgent {\n  display: inline-block;\n  margin-left: 8px;\n  padding: 1px 6px;\n  border-radius: 4px;\n  font-size: 0.75rem;\n  font-weight: 600;\n  background: var(--color-rejected-bg);\n  color: var(--color-rejected);\n}\n\n.leave-urgent-box {\n  margin-top: 8px;\n  padding: 8px 12px;\n  border-radius: 6px;\n  background: var(--color-page);\n  border: 1px solid var(--color-line);\n  font-size: 0.875rem;\n}\n\n.leave-text-xs {\n  font-size: 0.75rem;\n}",
+   "acceptance_criteria": [
+    "Badge cuti mendadak (.leave-badge-urgent) memiliki kontras warna jelas dengan latar belakang.",
+    "Kotak info cuti mendadak (.leave-urgent-box) tersusun rapi dengan border dan padding yang konsisten."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestNewRequestRejectsBadInput"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test validasi domain cuti mendadak dan batas karakternya",
+   "description": "Perbarui berkas pengujian domain untuk mencakup skenario aturan cuti mendadak (GW-LV-MENDADAK, LV-023, LV-024). Uji bahwa jika tanggal mulai pengajuan kurang dari 3 hari dari tanggal 'now' (cuti mendadak), alasan mendadak tidak boleh kosong (ErrUrgentReasonRequired), panjang alasan mendadak tidak boleh melebihi 300 karakter (ErrUrgentReasonTooLong), rekan cadangan wajib diisi (ErrBackupRequired), dan rekan cadangan tidak boleh merupakan pemohon itu sendiri (ErrBackupSelf). Pastikan juga skenario cuti normal (>= 3 hari) tetap berhasil tanpa alasan mendadak maupun rekan cadangan.",
+   "rationale": "Sesuai BPMN, gateway GW-LV-MENDADAK memisahkan alur mendadak (< 3 hari). Task LV-023 mewajibkan alasan mendadak maksimal 300 karakter dan LV-024 mewajibkan rekan cadangan karyawan lain. Unit test pada layer domain memastikan aturan bisnis ini terisolasi dan tervalidasi dengan benar.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestUrgentValidation(t *testing.T) {\n\tnear := now.Add(24 * time.Hour) // < 3 hari -> cuti mendadak\n\tcases := []struct {\n\t\tname   string\n\t\turgent string\n\t\tbackup string\n\t\twant   error\n\t}{\n\t\t{\"blank urgent reason\", \"   \", \"e-dimas\", ErrUrgentReasonRequired},\n\t\t{\"urgent reason too long\", string(make([]byte, MaxUrgentReasonLength+1)), \"e-dimas\", ErrUrgentReasonTooLong},\n\t\t{\"backup empty\", \"Mendadak\", \"\", ErrBackupRequired},\n\t\t{\"backup self\", \"Mendadak\", rina.ID, ErrBackupSelf},\n\t}\n\tfor _, c := range cases {\n\t\tt.Run(c.name, func(t *testing.T) {\n\t\t\t_, err := NewRequestWithUrgent(rina, near, near, \"Alasan\", c.urgent, c.backup, now)\n\t\t\tif !errors.Is(err, c.want) {\n\t\t\t\tt.Fatalf(\"want %v, got %v\", c.want, err)\n\t\t\t}\n\t\t})\n\t}\n}",
+   "acceptance_criteria": [
+    "Semua pengujian unit test di backend/internal/leave/domain/leave_request_test.go lulus saat dijalankan dengan `go test ./...`.",
+    "Error ErrUrgentReasonRequired, ErrUrgentReasonTooLong, ErrBackupRequired, dan ErrBackupSelf dipastikan muncul sesuai kondisi kegagalan validasi cuti mendadak."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitStoresTheRequestWithItsTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test service submit untuk pemrosesan cuti mendadak",
+   "description": "Perbarui `service_test.go` dengan menambahkan pengujian untuk `Service.Submit` saat menerima pengajuan cuti mendadak. Verifikasi bahwa saat input pengajuan adalah cuti mendadak (< 3 hari), field `UrgentReason` dan `BackupEmployeeID` tersimpan dengan benar pada domain model dan log trace 'LV-001' tercatat.",
+   "rationale": "Use case layer mengoordinasikan eksekusi validasi domain dan penyimpanan melalui Store. Unit test pada application service memverifikasi bahwa parameter `UrgentReason` dan `BackupEmployeeID` dari `SubmitInput` diproses dan diteruskan ke Store tanpa menghilangkan event trace.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E47"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitUrgentLeaveSuccess(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\turgentInput := SubmitInput{\n\t\tStartDate:        \"2026-11-11\",\n\t\tEndDate:          \"2026-11-12\",\n\t\tReason:           \"Keluarga darurat\",\n\t\tUrgentReason:     \"Harus pulang kampung segera\",\n\t\tBackupEmployeeID: \"e-dimas\",\n\t}\n\tgot, err := svc.Submit(context.Background(), \"e-rina\", urgentInput)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.UrgentReason != urgentInput.UrgentReason || got.BackupEmployeeID != urgentInput.BackupEmployeeID {\n\t\tt.Fatalf(\"unexpected urgent fields in request: %+v\", got)\n\t}\n\tif len(store.Log) != 1 || store.Log[0].Trace != domain.TraceSubmit {\n\t\tt.Fatalf(\"want trace LV-001, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "Pengujian Service.Submit berhasil mengecek pembuatan cuti mendadak beserta kelengkapan properti `urgentReason` dan `backupEmployeeId`.",
+    "Test lulus saat dijalankan dengan `go test ./backend/internal/leave/application/...`."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji endpoint HTTP POST /api/v1/leave-requests untuk validasi input cuti mendadak",
+   "description": "Perbarui `handler_test.go` untuk memverifikasi respons HTTP saat mengajukan cuti mendadak. Uji skenario berhasil (status 201 Created dengan payload `urgentReason` dan `backupEmployeeId`) serta skenario gagal ketika cuti mendadak tidak menyertakan alasan mendadak atau rekan cadangan yang mengembalikan status HTTP 400 Bad Request.",
+   "rationale": "Handler bertugas memetakan domain error cuti mendadak ke HTTP error code (400 Bad Request). Pengujian ini memverifikasi integrasi HTTP controller terhadap aturan validasi cuti mendadak yang baru.",
+   "evidence": [
+    "E10",
+    "E47"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitUrgentLeaveHTTP(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\t// Kasus gagal: cuti mendadak tanpa alasan mendadak\n\tbadPayload := `{\"startDate\":\"2026-11-11\",\"endDate\":\"2026-11-12\",\"reason\":\"Darurat\",\"urgentReason\":\"\"}`\n\tcode, _ := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", badPayload)\n\tif code != http.StatusBadRequest {\n\t\tt.Fatalf(\"want 400, got %d\", code)\n\t}\n\n\t// Kasus berhasil: cuti mendadak lengkap\n\tokPayload := `{\"startDate\":\"2026-11-11\",\"endDate\":\"2026-11-12\",\"reason\":\"Darurat\",\"urgentReason\":\"Alasan mendadak\",\"backupEmployeeId\":\"e-dimas\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", okPayload)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"want 201, got %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "Permintaan HTTP cuti mendadak yang tidak valid mengembalikan status 400 Bad Request.",
+    "Permintaan HTTP cuti mendadak yang valid mengembalikan status 201 Created dengan properti id terisi.",
+    "Semua test pada handler_test.go lulus."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store_test.go",
+    "symbol": "TestCreateDecideAndTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji persistensi kolom urgent_reason dan backup_employee_id pada Postgres store",
+   "description": "Perbarui `TestCreateDecideAndTrace` di `backend/internal/leave/adapter/postgres/store_test.go` untuk membuat pengajuan cuti yang memiliki nilai `UrgentReason` dan `BackupEmployeeID`, lalu pastikan bahwa pemanggilan `store.Request` atau `store.Requests` mengembalikan nilai yang persis sama dari database Postgres.",
+   "rationale": "Memastikan migrasi skema tabel 000003_urgent_leave.up.sql dan modifikasi kueri di `store.go` berfungsi dengan baik pada database PostgreSQL riil.",
+   "evidence": [
+    "E46"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestCreateUrgentLeavePostgres(t *testing.T) {\n\tpool := connect(t)\n\tctx := context.Background()\n\tstore := Store{Pool: pool}\n\tnow := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)\n\trina, _ := store.Employee(ctx, \"e-rina\")\n\tdimas, _ := store.Employee(ctx, \"e-dimas\")\n\n\treq, err := domain.NewRequestWithUrgent(rina, time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC), \"Alasan cuti\", \"Alasan mendadak valid\", dimas.ID, now)\n\tif err != nil {\n\t\tt.Fatalf(\"new request: %v\", err)\n\t}\n\tcreated, err := store.Create(ctx, req, domain.TraceSubmit)\n\tif err != nil {\n\t\tt.Fatalf(\"store create: %v\", err)\n\t}\n\n\tloaded, err := store.Request(ctx, created.ID)\n\tif err != nil || loaded.UrgentReason != \"Alasan mendadak valid\" || loaded.BackupEmployeeID != dimas.ID {\n\t\tt.Fatalf(\"loaded urgent fields mismatch: %+v, err: %v\", loaded, err)\n\t}\n}",
+   "acceptance_criteria": [
+    "Penyimpanan dan pembacaan kembali cuti mendadak di database PostgreSQL mempertahankan data `UrgentReason` dan `BackupEmployeeID`.",
+    "Test `store_test.go` lulus saat dijalankan dengan database uji."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.test.tsx",
+    "symbol": "describe(\"LeaveRequestForm\")"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test LeaveRequestForm untuk field cuti mendadak dan rekan cadangan",
+   "description": "Perbarui pengujian pada `leave-request-form.test.tsx`. Sediakan prop `employees` ke komponen `LeaveRequestForm`. Tambahkan skenario pengetesan kondisi cuti mendadak: jika tanggal mulai berjarak kurang dari 3 hari dari hari ini, form menampilkan input alasan mendadak dan dropdown rekan cadangan. Uji validasi di mana pengajuan dicegah dengan pesan error jika alasan mendadak atau rekan cadangan belum diisi. Pastikan pemanggilan `submitLeaveRequest` menyertakan `urgentReason` dan `backupEmployeeId` saat valid.",
+   "rationale": "Komponen formulir kini menerima prop `employees` dan menampilkan field dinamis saat cuti mendadak (GW-LV-MENDADAK, LV-023, LV-024). Pengujian front-end perlu memverifikasi interaksi pengguna, penampilan elemen input baru, serta payload yang dikirim ke API client.",
+   "evidence": [
+    "E16",
+    "E37"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const employees: api.Employee[] = [\n  { id: \"e-rina\", name: \"Rina\", role: \"EMPLOYEE\" },\n  { id: \"e-dimas\", name: \"Dimas\", role: \"EMPLOYEE\" },\n];\n\nit(\"requires urgent reason and backup when leave starts within 3 days\", async () => {\n  const submit = vi.spyOn(api, \"submitLeaveRequest\");\n  render(<LeaveRequestForm actorId=\"e-rina\" employees={employees} onSubmitted={vi.fn()} />);\n  const user = userEvent.setup();\n\n  // Asumsikan tanggal mulai adalah besok (mendadak)\n  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);\n  await user.type(screen.getByLabelText(\"Mulai\"), tomorrow);\n  await user.type(screen.getByLabelText(\"Selesai\"), tomorrow);\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Keperluan darurat\");\n\n  // Input alasan mendadak muncul dan dicek\n  expect(screen.getByLabelText(/Alasan mendadak/i)).toBeInTheDocument();\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n  expect(screen.getByRole(\"alert\")).toHaveTextContent(\"Alasan cuti mendadak wajib diisi.\");\n  expect(submit).not.toHaveBeenCalled();\n});",
+   "acceptance_criteria": [
+    "Field cuti mendadak dan rekan cadangan muncul saat tanggal mulai kurang dari 3 hari.",
+    "Error validasi tampil di form jika input alasan mendadak kosong atau rekan cadangan belum dipilih.",
+    "API `submitLeaveRequest` dipanggil dengan parameter `urgentReason` dan `backupEmployeeId` ketika form cuti mendadak valid.",
+    "Semua pengujian Vitest di `leave-request-form.test.tsx` lulus."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S18",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": "describe(\"LeaveReviewPanel\")"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test tampilan rincian cuti mendadak pada LeaveReviewPanel",
+   "description": "Perbarui `leave-review-panel.test.tsx` untuk memverifikasi bahwa pengajuan cuti yang memiliki atribut `urgentReason` dan `backupEmployeeName` menampilkan badge/label 'Mendadak', teks alasan mendadak, serta nama rekan cadangan pada panel tinjauan atasan.",
+   "rationale": "Sesuai BPMN task LV-002, atasan meninjau permintaan cuti termasuk rincian cuti mendadak dan rekan cadangan yang ditunjuk.",
+   "evidence": [
+    "E48"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"displays urgent leave badge, reason, and backup employee name\", () => {\n  const urgentReq: api.LeaveRequest = {\n    ...base,\n    urgentReason: \"Keluarga sakit mendadak\",\n    backupEmployeeId: \"e-dimas\",\n    backupEmployeeName: \"Dimas\",\n  };\n  render(<LeaveReviewPanel actorId=\"e-budi\" requests={[urgentReq]} onDecided={vi.fn()} />);\n\n  expect(screen.getByText(\"Mendadak\")).toBeInTheDocument();\n  expect(screen.getByText(/Keluarga sakit mendadak/)).toBeInTheDocument();\n  expect(screen.getByText(/Dimas/)).toBeInTheDocument();\n});",
+   "acceptance_criteria": [
+    "Komponen LeaveReviewPanel berhasil menampilkan teks badge 'Mendadak', alasan mendadak, dan nama rekan cadangan bila data tersedia.",
+    "Semua pengujian di `leave-review-panel.test.tsx` lulus."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "BPMN memodelkan LV-023 dan LV-024 sebagai dua user task terpisah secara paralel, namun apakah data ini diisi dalam satu form pengajuan saat submit atau disimpan dalam status sementara (draft) tidak dirinci dalam BPMN.",
+  "Perhitungan selisih 'kurang dari 3 hari kalender' perlu dipastikan apakah berbasis kalender tanggal (date-only) atau durasi waktu presisi jam (72 jam) dari saat pengajuan dibuat.",
+  "Perlu dipastikan apakah rekan cadangan (backup employee) memerlukan konfirmasi/persetujuan tersendiri atau hanya sekadar penunjukan informatif pada sistem.",
+  "Perhitungan selisih hari mendadak (< 3 hari) pada unit test front-end harus memperhitungkan zona waktu lokal vs UTC agar tanggal pengujian tidak fluktuatif (flaky) tergantung waktu pengujian dijalankan.",
+  "Perlu memastikan mock data pegawai pada pengujian front-end tidak menyertakan pemohon sendiri dalam opsi rekan cadangan jika diuji hingga ke level dropdown."
+ ],
+ "failed_groups": [],
+ "tokens": 74034,
+ "seconds": 83.4
+}

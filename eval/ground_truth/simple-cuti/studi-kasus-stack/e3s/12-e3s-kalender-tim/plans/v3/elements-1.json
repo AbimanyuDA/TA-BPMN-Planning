@@ -1,0 +1,244 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_team_calendar_index.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat indeks kalender tim untuk pencarian cuti disetujui",
+   "description": "Menambahkan indeks komposit pada tabel leave_requests untuk mempercepat query kalender tim berdasarkan status APPROVED dan rentang tanggal (start_date, end_date).",
+   "rationale": "Task LV-019 ('Tandai di kalender tim') memerlukan kalender tim yang menampilkan cuti yang sudah disetujui per tanggal untuk semua karyawan. Indeks pada status dan rentang tanggal memastikan performa query efisien.",
+   "evidence": [
+    "E9"
+   ],
+   "code_language": "sql",
+   "code_sketch": "CREATE INDEX idx_leave_requests_calendar ON leave_requests (status, start_date, end_date) WHERE status = 'APPROVED';",
+   "acceptance_criteria": [
+    "Migrasi 000003_team_calendar_index.up.sql berhasil dieksekusi tanpa error",
+    "Indeks idx_leave_requests_calendar terdaftar di tabel leave_requests"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_team_calendar_index.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Hapus indeks kalender tim",
+   "description": "Menghapus indeks idx_leave_requests_calendar saat rollback migrasi.",
+   "rationale": "Sesuai konvensi migrasi proyek, file down harus disediakan untuk membalikkan perubahan skema.",
+   "evidence": [
+    "E24",
+    "E25"
+   ],
+   "code_language": "sql",
+   "code_sketch": "DROP INDEX IF EXISTS idx_leave_requests_calendar;",
+   "acceptance_criteria": [
+    "Migrasi 000003_team_calendar_index.down.sql berhasil dijalankan dan menghapus indeks"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store.ListApprovedByDateRange"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Tambahkan metode query cuti yang disetujui per rentang tanggal",
+   "description": "Implementasikan fungsi ListApprovedByDateRange pada Store untuk mengambil daftar permohonan cuti berstatus APPROVED yang beririsan dengan rentang tanggal kalender tertentu.",
+   "rationale": "Mendukung implementasi service task LV-019 yang menampilkan cuti disetujui pada kalender tim untuk semua karyawan.",
+   "evidence": [
+    "E7",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Store) ListApprovedByDateRange(ctx context.Context, from, to time.Time) ([]domain.LeaveRequest, error) {\n\tquery := selectRequest + ` WHERE r.status = 'APPROVED' AND r.start_date <= $2 AND r.end_date >= $1 ORDER BY r.start_date ASC`\n\trows, err := s.Pool.Query(ctx, query, from, to)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"list approved leave requests: %w\", err)\n\t}\n\tdefer rows.Close()\n\tvar res []domain.LeaveRequest\n\tfor rows.Next() {\n\t\tvar req domain.LeaveRequest\n\t\tif err := rows.Scan(&req.ID, &req.EmployeeID, &req.EmployeeName, &req.StartDate, &req.EndDate, &req.Days, &req.Reason, &req.Status, &req.ReviewerID, &req.ReviewNote, &req.CreatedAt, &req.DecidedAt); err != nil {\n\t\t\treturn nil, fmt.Errorf(\"scan leave request: %w\", err)\n\t\t}\n\t\tres = append(res, req)\n\t}\n\treturn res, rows.Err()\n}",
+   "acceptance_criteria": [
+    "Metode ListApprovedByDateRange mengembalikan daftar cuti dengan status APPROVED dalam rentang tanggal yang diminta",
+    "Mengembalikan error yang sesuai jika eksekusi query PostgreSQL gagal"
+   ],
+   "confidence": 0.85
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Review"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui alur persetujuan cuti untuk mendukung penandaan kalender tim",
+   "description": "Perbarui fungsi Review pada Service sehingga ketika keputusan adalah persetujuan (domain.DecisionApprove), proses paralel atau pencatatan kalender tim (LV-019: 'Tandai di kalender tim') dijalankan bersamaan/setelah status keputusan disimpan.",
+   "rationale": "BPMN menambahkan gateway paralel GW-LV-SETUJU-SPLIT, serviceTask LV-019 ('Tandai di kalender tim'), dan GW-LV-SETUJU-JOIN saat persetujuan cuti. Alur usecase persetujuan di Review perlu mengeksekusi penandaan ke kalender tim saat keputusan adalah Approve.",
+   "evidence": [
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "\tif err := s.Store.SaveDecision(ctx, decided, decision.Trace()); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif decision == domain.DecisionApprove {\n\t\tif err := s.Store.MarkTeamCalendar(ctx, decided); err != nil {\n\t\t\treturn domain.LeaveRequest{}, err\n\t\t}\n\t}\n\treturn decided, nil",
+   "acceptance_criteria": [
+    "Ketika permintaan cuti disetujui (DecisionApprove), pemanggilan penandaan kalender tim LV-019 berhasil dijalankan.",
+    "Ketika keputusan adalah penolakan (DecisionReject), penandaan kalender tim tidak dijalankan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/calendar_handler.go",
+    "symbol": "teamCalendar"
+   },
+   "layer": "api",
+   "action": "CREATE",
+   "title": "Buat endpoint API untuk membaca data kalender tim cuti karyawan",
+   "description": "Menambahkan HTTP handler baru untuk mengembalikan data cuti yang telah disetujui per tanggal bagi seluruh karyawan sesuai kebutuhan task LV-019 (Kalender tim menampilkan cuti yang sudah disetujui per tanggal, untuk semua karyawan).",
+   "rationale": "Catatan LV-019 pada BPMN menyatakan bahwa kalender tim menampilkan cuti yang sudah disetujui per tanggal untuk semua karyawan, sehingga diperlukan endpoint HTTP untuk mengambil data tersebut.",
+   "evidence": [
+    "E4",
+    "E21",
+    "E26"
+   ],
+   "code_language": "go",
+   "code_sketch": "package http\n\nimport (\n\t\"net/http\"\n)\n\nfunc (h Handler) teamCalendar(w http.ResponseWriter, r *http.Request) {\n\tevents, err := h.Service.TeamCalendar(r.Context(), actor(r))\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": events})\n}",
+   "acceptance_criteria": [
+    "Endpoint GET untuk kalender tim merespons status 200 OK dengan daftar cuti yang disetujui.",
+    "Mengembalikan error yang sesuai jika aktor tidak memiliki izin atau terjadi kesalahan internal."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "getTeamCalendar"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan fungsi client API frontend untuk kalender tim",
+   "description": "Tambahkan fungsi getTeamCalendar pada lib/api.ts untuk memanggil endpoint kalender tim.",
+   "rationale": "Frontend membutuhkan method client untuk mengakses data kalender tim yang dihasilkan oleh service task LV-019.",
+   "evidence": [
+    "E27"
+   ],
+   "code_language": "typescript",
+   "code_sketch": "/** LV-019 Tandai di kalender tim - Ambil jadwal cuti tim yang disetujui */\nexport function getTeamCalendar(actorId: string): Promise<LeaveRequest[]> {\n  return api<LeaveRequest[]>(\"/team-calendar\", actorId, { method: \"GET\" });\n}",
+   "acceptance_criteria": [
+    "Fungsi getTeamCalendar mengirimkan request GET ke endpoint '/team-calendar' dengan header actorId yang sesuai.",
+    "Mengembalikan daftar LeaveRequest yang telah disetujui."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/features/leave/team-calendar.tsx",
+    "symbol": "TeamCalendar"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Tampilkan kalender cuti tim untuk permintaan yang sudah disetujui",
+   "description": "Buat komponen TeamCalendar yang menerima daftar cuti (requests), menyaring permintaan yang berstatus APPROVED, dan menampilkannya terurut berdasarkan tanggal mulai untuk semua karyawan sesuai catatan LV-019.",
+   "rationale": "Perubahan BPMN menambahkan serviceTask LV-019 'Tandai di kalender tim' dengan catatan bahwa kalender tim menampilkan cuti yang sudah disetujui per tanggal untuk semua karyawan.",
+   "evidence": [
+    "E32",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import type { LeaveRequest } from \"@/lib/api\";\nimport { formatRange } from \"./status\";\n\ninterface TeamCalendarProps {\n  requests: LeaveRequest[];\n}\n\nexport function TeamCalendar({ requests }: TeamCalendarProps) {\n  const approved = requests\n    .filter((r) => r.status === \"APPROVED\")\n    .sort((a, b) => a.startDate.localeCompare(b.startDate));\n\n  return (\n    <section className=\"leave-card\" aria-labelledby=\"team-calendar-title\">\n      <h2 id=\"team-calendar-title\">Kalender Cuti Tim</h2>\n      {approved.length === 0 ? (\n        <p className=\"leave-muted\">Belum ada cuti yang disetujui.</p>\n      ) : (\n        <ul className=\"team-calendar__list\">\n          {approved.map((r) => (\n            <li key={r.id} className=\"team-calendar__item\">\n              <div className=\"team-calendar__date\">{formatRange(r.startDate, r.endDate)}</div>\n              <div className=\"team-calendar__person\">{r.employeeName} ({r.days} hari)</div>\n            </li>\n          ))}\n        </ul>\n      )}\n    </section>\n  );\n}",
+   "acceptance_criteria": [
+    "Hanya permintaan cuti dengan status APPROVED yang muncul di dalam kalender tim.",
+    "Menampilkan nama karyawan, rentang tanggal, dan jumlah hari untuk setiap entri cuti yang disetujui.",
+    "Menampilkan pesan kosong jika tidak ada cuti yang disetujui."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".team-calendar__list"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya CSS untuk tampilan kalender tim",
+   "description": "Tambahkan kelas gaya .team-calendar__list, .team-calendar__item, .team-calendar__date, dan .team-calendar__person di leave.css untuk mendukung rendering komponen kalender tim.",
+   "rationale": "Komponen baru TeamCalendar memerlukan aturan gaya CSS yang konsisten dengan desain sistem di leave.css.",
+   "evidence": [
+    "E3",
+    "E35",
+    "E37"
+   ],
+   "code_language": "css",
+   "code_sketch": ".team-calendar__list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  display: grid;\n  gap: 12px;\n}\n\n.team-calendar__item {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  padding: 8px 0;\n  border-bottom: 1px solid var(--color-line);\n}\n\n.team-calendar__item:last-child {\n  border-bottom: 0;\n}\n\n.team-calendar__date {\n  font-weight: 600;\n  color: var(--color-ink);\n}\n\n.team-calendar__person {\n  color: var(--color-ink-muted);\n}",
+   "acceptance_criteria": [
+    "Elemen kalender tim tertata rapi sesuai layout token variabel CSS yang sudah ada.",
+    "Item kalender terakhir tidak memiliki garis bawah pemisah (border-bottom: 0)."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestApproveMarksCalendarAndRecordsTrace"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test untuk verifikasi penandaan kalender saat persetujuan cuti",
+   "description": "Tambahkan skenario pengujian pada Service.Approve untuk memastikan bahwa ketika permintaan cuti disetujui, event atau trace terkait penandaan di kalender tim (LV-019) tercatat ke dalam log/store sesuai alur percabangan paralel sistem.",
+   "rationale": "BPMN menambahkan serviceTask LV-019 ('Tandai di kalender tim') pasca GW-LV-SETUJU-SPLIT setelah persetujuan cuti, sehingga verifikasi pada application layer diperlukan untuk memastikan eksekusi trace tersebut.",
+   "evidence": [
+    "E12",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestApproveMarksCalendarAndRecordsTrace(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\tgot, err := svc.Submit(context.Background(), \"e-rina\", input)\n\tif err != nil {\n\t\tt.Fatalf(\"submit failed: %v\", err)\n\t}\n\n\tapproved, err := svc.Approve(context.Background(), \"e-budi\", got.ID)\n\tif err != nil {\n\t\tt.Fatalf(\"approve failed: %v\", err)\n\t}\n\tif approved.Status != domain.StatusApproved {\n\t\tt.Fatalf(\"want status APPROVED, got %v\", approved.Status)\n\t}\n\n\thasCalendarTrace := false\n\tfor _, entry := range store.Log {\n\t\tif entry.Trace == \"LV-019\" {\n\t\t\thasCalendarTrace = true\n\t\t\tbreak\n\t\t}\n\t}\n\tif !hasCalendarTrace {\n\t\tt.Fatalf(\"want LV-019 in store.Log, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "TestApproveMarksCalendarAndRecordsTrace lulus saat dijalankan dengan `go test ./backend/internal/leave/application/...`",
+    "store.Log memuat entri dengan Trace bernilai 'LV-019' setelah eksekusi Approve"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui assertion TestSubmitThenApprove untuk mencakup trace kalender",
+   "description": "Sesuaikan pengujian TestSubmitThenApprove di handler_test.go agar memeriksa bertambahnya log trace dari task LV-019 ('Tandai di kalender tim') selain LV-003 saat endpoint approve dipanggil.",
+   "rationale": "Karena penambahan task LV-019 menghasilkan log trace baru saat proses approval cuti berhasil dilakukan melalui API handler, assertion jumlah dan isi `store.Log` di TestSubmitThenApprove perlu disesuaikan.",
+   "evidence": [
+    "E10",
+    "E39"
+   ],
+   "code_language": "go",
+   "code_sketch": "\t// ... pemanggilan call approve tetap sama ...\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"APPROVED\" {\n\t\tt.Fatalf(\"approve: %d %v\", code, body)\n\t}\n\t// Memastikan log mencakup LV-003 dan LV-019\n\ttraces := make(map[string]bool)\n\tfor _, l := range store.Log {\n\t\ttraces[l.Trace] = true\n\t}\n\tif !traces[\"LV-003\"] || !traces[\"LV-019\"] {\n\t\tt.Fatalf(\"missing expected traces LV-003 or LV-019: %+v\", store.Log)\n\t}",
+   "acceptance_criteria": [
+    "TestSubmitThenApprove berhasil lolos tanpa kegagalan assertion `unexpected events`",
+    "Trace 'LV-019' terverifikasi ada di dalam store.Log pada endpoint POST /api/v1/leave-requests/{id}/approve"
+   ],
+   "confidence": 0.9
+  }
+ ],
+ "risks": [
+  "BPMN tidak menspesifikasikan apakah 'Tandai di kalender tim' memerlukan tabel eksternal kalender khusus (misal integrasi Google/Outlook Calendar atau tabel terpisah team_calendar_entries) atau hanya berupa query view/read-model terhadap cuti berstatus APPROVED.",
+  "BPMN tidak menjelaskan apakah penandaan kalender tim (LV-019) mengintegrasikan layanan pihak ketiga (seperti Google Calendar/Outlook) atau hanya menyimpan entri kalender internal di database Simple Cuti.",
+  "BPMN tidak mendefinisikan penanganan kegagalan jika penandaan kalender tim gagal ketika status cuti sudah disimpan.",
+  "Apakah kalender tim memerlukan integrasi API khusus/eksternal kalender (misal Google Calendar/iCal) atau cukup agregasi UI dari data permintaan cuti yang berstatus disetujui?",
+  "Apakah tugas penandaan kalender tim (LV-019) dieksekusi secara sinkron atau asinkron di dalam sistem belum dispesifikasikan secara detail pada model proses BPMN."
+ ],
+ "failed_groups": [],
+ "tokens": 17164,
+ "seconds": 11.2
+}

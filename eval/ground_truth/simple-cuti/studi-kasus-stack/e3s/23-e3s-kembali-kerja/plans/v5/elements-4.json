@@ -1,0 +1,453 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_return_workflow.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema untuk alur konfirmasi kepulangan kerja dan penambahan peran HRD",
+   "description": "Perbarui constraint role pada tabel employees untuk menyertakan 'hrd'. Perbarui constraint status pada tabel leave_requests untuk mencakup status baru terkait alur kepulangan kerja ('COMPLETED', serta status jika ada seperti 'AWAITING_RETURN'). Tambahkan kolom-kolom baru pada leave_requests: return_report TEXT CHECK (char_length(return_report) <= 500), return_report_at TIMESTAMPTZ, return_recorded_date DATE, return_recorded_at TIMESTAMPTZ, return_recorded_by TEXT REFERENCES employees(id), return_confirm_employee_required BOOLEAN NOT NULL DEFAULT FALSE, return_confirm_manager_required BOOLEAN NOT NULL DEFAULT FALSE, employee_confirmed_at TIMESTAMPTZ, manager_confirmed_at TIMESTAMPTZ, manager_confirmed_by TEXT REFERENCES employees(id), completed_at TIMESTAMPTZ. Tambahkan check constraint bahwa jika cuti <= 5 hari dan disetujui, konfirmasi harus dipilih minimal satu (return_confirm_employee_required OR return_confirm_manager_required).",
+   "rationale": "Sesuai perubahan BPMN, cuti yang disetujui baru selesai setelah kepulangan tercatat. Untuk > 5 hari, wajib serahkan laporan kembali (max 500 karakter) dan HRD mencatat kehadiran kembali (memerlukan role 'hrd'). Untuk <= 5 hari, atasan memilih siapa yang mengonfirmasi kepulangan: karyawan, atasan, atau keduanya (minimal satu).",
+   "evidence": [
+    "E8",
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE employees DROP CONSTRAINT employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager', 'hrd'));\n\nALTER TABLE leave_requests DROP CONSTRAINT leave_requests_status_check;\nALTER TABLE leave_requests ADD CONSTRAINT leave_requests_status_check CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED', 'COMPLETED'));\n\nALTER TABLE leave_requests\n  ADD COLUMN return_report TEXT CHECK (char_length(return_report) <= 500),\n  ADD COLUMN return_report_at TIMESTAMPTZ,\n  ADD COLUMN return_recorded_date DATE,\n  ADD COLUMN return_recorded_at TIMESTAMPTZ,\n  ADD COLUMN return_recorded_by TEXT REFERENCES employees(id),\n  ADD COLUMN return_confirm_employee_required BOOLEAN NOT NULL DEFAULT FALSE,\n  ADD COLUMN return_confirm_manager_required BOOLEAN NOT NULL DEFAULT FALSE,\n  ADD COLUMN employee_confirmed_at TIMESTAMPTZ,\n  ADD COLUMN manager_confirmed_at TIMESTAMPTZ,\n  ADD COLUMN manager_confirmed_by TEXT REFERENCES employees(id),\n  ADD COLUMN completed_at TIMESTAMPTZ;\n",
+   "acceptance_criteria": [
+    "Migrasi 000003_return_workflow.up.sql berhasil dijalankan tanpa error di postgres.",
+    "Role 'hrd' diizinkan di tabel employees.",
+    "Kolom return_report tidak mengizinkan teks lebih dari 500 karakter.",
+    "Status 'COMPLETED' diizinkan di tabel leave_requests."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_return_workflow.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk alur konfirmasi kepulangan kerja",
+   "description": "Mengembalikan perubahan skema: menghapus kolom-kolom baru pada tabel leave_requests, mengembalikan CHECK constraint status leave_requests ke ('SUBMITTED', 'APPROVED', 'REJECTED'), dan mengembalikan CHECK constraint role employees ke ('employee', 'manager').",
+   "rationale": "Menjaga konsistensi migrasi database up dan down sesuai kaidah project.",
+   "evidence": [
+    "E9",
+    "E22",
+    "E39"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n  DROP COLUMN IF EXISTS completed_at,\n  DROP COLUMN IF EXISTS manager_confirmed_by,\n  DROP COLUMN IF EXISTS manager_confirmed_at,\n  DROP COLUMN IF EXISTS employee_confirmed_at,\n  DROP COLUMN IF EXISTS return_confirm_manager_required,\n  DROP COLUMN IF EXISTS return_confirm_employee_required,\n  DROP COLUMN IF EXISTS return_recorded_by,\n  DROP COLUMN IF EXISTS return_recorded_at,\n  DROP COLUMN IF EXISTS return_recorded_date,\n  DROP COLUMN IF EXISTS return_report_at,\n  DROP COLUMN IF EXISTS return_report;\n\nALTER TABLE leave_requests DROP CONSTRAINT leave_requests_status_check;\nALTER TABLE leave_requests ADD CONSTRAINT leave_requests_status_check CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED'));\n\nALTER TABLE employees DROP CONSTRAINT employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager'));\n",
+   "acceptance_criteria": [
+    "Migrasi down berhasil dijalankan dan skema kembali ke kondisi sebelum migrasi 000003."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri selectRequest dan mapper database Store untuk memuat field kepulangan",
+   "description": "Perbarui konstanta selectRequest di Store untuk menyertakan seluruh kolom baru yang berkaitan dengan kepulangan kerja (return_report, return_report_at, return_recorded_date, return_recorded_at, return_recorded_by, return_confirm_employee_required, return_confirm_manager_required, employee_confirmed_at, manager_confirmed_at, manager_confirmed_by, completed_at). Perbarui fungsi pemindaian baris (scan) di Store agar menyalin nilai kolom tersebut ke domain LeaveRequest.",
+   "rationale": "Data kepulangan yang disimpan di database harus dapat dibaca kembali oleh layer usecase dan domain.",
+   "evidence": [
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       COALESCE(r.return_report, ''), r.return_report_at, r.return_recorded_date, r.return_recorded_at,\n       COALESCE(r.return_recorded_by, ''), r.return_confirm_employee_required, r.return_confirm_manager_required,\n       r.employee_confirmed_at, r.manager_confirmed_at, COALESCE(r.manager_confirmed_by, ''), r.completed_at\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n",
+   "acceptance_criteria": [
+    "Kueri selectRequest mengambil seluruh field kepulangan kerja dan membaca nilainya tanpa error scanning pgx."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Tambahkan method persistensi untuk update kepulangan cuti pada Store",
+   "description": "Tambahkan method pada Store (misal UpdateReturnReport, RecordReturnPresence, ConfirmReturnEmployee, ConfirmReturnManager, CompleteLeave) yang mengeksekusi update baris leave_requests serta mencatat event terkait ke leave_events dalam satu transaksi pgx (menggunakan tx.BeginFunc).",
+   "rationale": "Setiap tindakan user (LV-036, LV-037, LV-038, LV-039) dan penyelesaian cuti harus tersimpan persisten ke tabel leave_requests dan leave_events secara atomik.",
+   "evidence": [
+    "E7",
+    "E8",
+    "E9"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Store) Update(ctx context.Context, req domain.LeaveRequest, actorID, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\t_, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET status = $2, return_report = $3, return_report_at = $4, return_recorded_date = $5,\n    return_recorded_at = $6, return_recorded_by = NULLIF($7, ''),\n    return_confirm_employee_required = $8, return_confirm_manager_required = $9,\n    employee_confirmed_at = $10, manager_confirmed_at = $11, manager_confirmed_by = NULLIF($12, ''),\n    completed_at = $13\nWHERE id = $1::uuid`, req.ID, req.Status, req.ReturnReport, req.ReturnReportAt, req.ReturnRecordedDate,\n\t\t\treq.ReturnRecordedAt, req.ReturnRecordedBy, req.ReturnConfirmEmployeeRequired,\n\t\t\treq.ReturnConfirmManagerRequired, req.EmployeeConfirmedAt, req.ManagerConfirmedAt,\n\t\t\treq.ManagerConfirmedBy, req.CompletedAt)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn event(ctx, tx, req.ID, actorID, trace, req.Status, req)\n\t})\n}\n",
+   "acceptance_criteria": [
+    "Data status dan field kepulangan berhasil diperbarui pada leave_requests.",
+    "Record baru berhasil dituliskan ke tabel leave_events dalam satu transaksi."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui domain LeaveRequest, konstanta role, status, dan method alur kepulangan",
+   "description": "Tambahkan RoleHRD = \"hrd\", StatusCompleted = \"COMPLETED\", serta TraceReturnReport, TraceReturnPresence, TraceConfirmEmployee, TraceConfirmManager ke domain constants. Tambahkan kolom kepulangan ke struct LeaveRequest (ReturnReport, ReturnReportAt, ReturnRecordedDate, ReturnRecordedAt, ReturnRecordedBy, ReturnConfirmEmployeeRequired, ReturnConfirmManagerRequired, EmployeeConfirmedAt, ManagerConfirmedAt, ManagerConfirmedBy, CompletedAt). Modifikasi Decide atau fungsi persetujuan untuk menerima opsi konfirmasi bagi cuti <= 5 hari (harus memilih minimal satu konfirmasi). Tambahkan fungsi/metode domain: SubmitReturnReport (LV-036: hanya RoleEmployee, hanya bisa dikirim mulai hari setelah end_date, max 500 karakter, memeriksa kelengkapan untuk transisi ke StatusCompleted jika > 5 hari dan kehadiran sudah dicatat), RecordReturnPresence (LV-037: hanya RoleHRD, mencatat tanggal kehadiran kembali, memeriksa kelengkapan untuk transisi ke StatusCompleted jika > 5 hari dan laporan sudah diserahkan), ConfirmReturnEmployee (LV-038: hanya RoleEmployee pemilik cuti, jika cuti <= 5 hari dan required, periksa penyelesaian), ConfirmReturnManager (LV-039: hanya RoleManager, jika cuti <= 5 hari dan required, periksa penyelesaian).",
+   "rationale": "Sesuai BPMN perpanjangan alur cuti (GW-LV-KEMBALI, LV-036, LV-037, GW-LV-KONFIRMASI-SPLIT, LV-038, LV-039) dan skema database migrasi 000003.",
+   "evidence": [
+    "E6",
+    "E29",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tRoleHRD = \"hrd\"\n\tStatusCompleted = \"COMPLETED\"\n\tTraceReturnReport = \"return_report\"\n\tTraceReturnPresence = \"return_presence\"\n\tTraceConfirmEmployee = \"confirm_employee\"\n\tTraceConfirmManager = \"confirm_manager\"\n)\n\nfunc (r LeaveRequest) SubmitReturnReport(actor Employee, report string, now time.Time) (LeaveRequest, error) {\n\tif actor.Role != RoleEmployee || actor.ID != r.EmployeeID {\n\t\treturn LeaveRequest{}, ErrForbidden\n\t}\n\tif r.Status != StatusApproved {\n\t\treturn LeaveRequest{}, ErrInvalidStatus\n\t}\n\tif now.Before(r.EndDate.AddDate(0, 0, 1)) {\n\t\treturn LeaveRequest{}, ErrReportTooEarly\n\t}\n\treport = strings.TrimSpace(report)\n\tif len([]rune(report)) == 0 || len([]rune(report)) > 500 {\n\t\treturn LeaveRequest{}, ErrInvalidReportLength\n\t}\n\tr.ReturnReport = report\n\tr.ReturnReportAt = &now\n\tif r.Days > 5 && r.ReturnRecordedDate != nil {\n\t\tr.Status = StatusCompleted\n\t\tr.CompletedAt = &now\n\t}\n\treturn r, nil\n}",
+   "acceptance_criteria": [
+    "LeaveRequest memiliki field pelaporan dan konfirmasi kepulangan sesuai skema migrasi.",
+    "RoleHRD dan StatusCompleted didefinisikan.",
+    "SubmitReturnReport menolak jika dikirim sebelum hari setelah tanggal selesai cuti atau karakter > 500.",
+    "Status berubah menjadi COMPLETED saat seluruh prasyarat gateway terpenuhi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui Service dengan usecase kepulangan LV-036, LV-037, LV-038, LV-039 dan persetujuan opsi kepulangan",
+   "description": "Perbarui interface Store pada Service untuk menyediakan method Update(ctx, req, actorID, trace). Perbarui method Review untuk menerima opsi konfirmasi jika menyetujui cuti <= 5 hari (memvalidasi minimal satu opsi dipilih antara konfirmasi karyawan dan/atau konfirmasi atasan). Tambahkan method usecase baru pada Service: SubmitReturnReport (LV-036), RecordReturnPresence (LV-037), ConfirmReturnEmployee (LV-038), dan ConfirmReturnManager (LV-039) yang mengambil request dari Store, memanggil validasi domain, dan menyimpannya melalui Store.Update.",
+   "rationale": "Service bertindak sebagai orkestrator usecase bisnis yang menghubungkan handler HTTP dengan aturan domain dan persistensi postgres.",
+   "evidence": [
+    "E28",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Service) SubmitReturnReport(ctx context.Context, actorID, requestID, report string) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tupdated, err := req.SubmitReturnReport(actor, report, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.Update(ctx, updated, actor.ID, domain.TraceReturnReport); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn updated, nil\n}\n\nfunc (s Service) RecordReturnPresence(ctx context.Context, actorID, requestID string, returnDate string) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\td, err := time.Parse(time.DateOnly, returnDate)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, ErrBadDate\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tupdated, err := req.RecordReturnPresence(actor, d, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.Update(ctx, updated, actor.ID, domain.TraceReturnPresence); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn updated, nil\n}",
+   "acceptance_criteria": [
+    "Service memiliki method SubmitReturnReport, RecordReturnPresence, ConfirmReturnEmployee, dan ConfirmReturnManager.",
+    "Method Review mendukung penentuan return_confirm_employee_required dan return_confirm_manager_required saat status APPROVED.",
+    "Store.Update dipanggil dengan trace yang sesuai untuk audit trail di leave_events."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan endpoint HTTP baru untuk alur kepulangan kerja",
+   "description": "Daftarkan rute baru di Handler.Register(): POST /api/v1/leave-requests/{id}/return-report (LV-036), POST /api/v1/leave-requests/{id}/record-presence (LV-037), POST /api/v1/leave-requests/{id}/confirm-return/employee (LV-038), dan POST /api/v1/leave-requests/{id}/confirm-return/manager (LV-039). Perbarui handler approve untuk membaca payload konfirmasi kepulangan bagi cuti <= 5 hari. Buat method handler masing-masing rute untuk membaca context actor, mendecode body request, memanggil service usecase, dan mengembalikan respon JSON.",
+   "rationale": "Mengekspos fungsionalitas BPMN LV-036, LV-037, LV-038, LV-039 ke REST API.",
+   "evidence": [
+    "E4",
+    "E21",
+    "E25",
+    "E26"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (h Handler) Register(mux *http.ServeMux) {\n\tmux.HandleFunc(\"GET /api/v1/employees\", h.employees)\n\tmux.HandleFunc(\"GET /api/v1/leave-requests\", h.list)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests\", h.submit)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/approve\", h.approve)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/reject\", h.reject)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/return-report\", h.returnReport)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/record-presence\", h.recordPresence)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/confirm-return/employee\", h.confirmEmployee)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/confirm-return/manager\", h.confirmManager)\n}\n\ntype returnReportInput struct { Report string `json:\"report\"` }\n\nfunc (h Handler) returnReport(w http.ResponseWriter, r *http.Request) {\n\tid := r.PathValue(\"id\")\n\tvar in returnReportInput\n\tif !decode(w, r, &in) { return }\n\tres, err := h.Service.SubmitReturnReport(r.Context(), actor(r), id, in.Report)\n\tif err != nil { fail(w, r, err); return }\n\trespond(w, http.StatusOK, map[string]any{\"data\": res})\n}",
+   "acceptance_criteria": [
+    "Endpoint POST /api/v1/leave-requests/{id}/return-report mengembalikan 200 OK dengan data permintaan cuti yang diperbarui.",
+    "Endpoint POST /api/v1/leave-requests/{id}/record-presence mengembalikan 200 OK dan menolak input non-HRD.",
+    "Endpoint konfirmasi LV-038 dan LV-039 dapat dipanggil oleh karyawan dan atasan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "api"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan method klien API frontend untuk alur kepulangan",
+   "description": "Perbarui tipe LeaveRequest dan tambahkan tipe ReturnReportInput, RecordPresenceInput, serta ApproveInput (jika menyertakan flag konfirmasi). Tambahkan fungsi klien: submitReturnReport(actorId, requestId, report), recordReturnPresence(actorId, requestId, returnDate), confirmReturnEmployee(actorId, requestId), dan confirmReturnManager(actorId, requestId).",
+   "rationale": "Klien frontend membutuhkan pemanggilan endpoint API baru untuk interaksi UI karyawan, atasan, dan HRD.",
+   "evidence": [
+    "E27"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export function submitReturnReport(actorId: string, id: string, report: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/return-report`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify({ report }),\n  });\n}\n\nexport function recordReturnPresence(actorId: string, id: string, returnDate: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/record-presence`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify({ return_date: returnDate }),\n  });\n}\n\nexport function confirmReturnEmployee(actorId: string, id: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/confirm-return/employee`, actorId, { method: \"POST\" });\n}\n\nexport function confirmReturnManager(actorId: string, id: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/confirm-return/manager`, actorId, { method: \"POST\" });\n}",
+   "acceptance_criteria": [
+    "Fungsi submitReturnReport, recordReturnPresence, confirmReturnEmployee, dan confirmReturnManager tersedia di api.ts.",
+    "Tipe LeaveRequest mencakup status COMPLETED dan kolom data kepulangan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/status.ts",
+    "symbol": "STATUS_LABEL"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui pemetaan label status dengan status COMPLETED",
+   "description": "Tambahkan entri untuk status COMPLETED pada STATUS_LABEL menjadi 'Selesai'. Ini memastikan status permintaan cuti yang sudah menyelesaikan seluruh alur kepulangan kerja ditampilkan dengan label yang tepat.",
+   "rationale": "Sesuai perubahan BPMN dan migrasi database yang menambahkan status COMPLETED saat cuti dan proses kepulangan telah diselesaikan.",
+   "evidence": [
+    "E43"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export const STATUS_LABEL: Record<LeaveStatus, string> = {\n  SUBMITTED: \"Menunggu\",\n  APPROVED: \"Disetujui\",\n  REJECTED: \"Ditolak\",\n  COMPLETED: \"Selesai\",\n};",
+   "acceptance_criteria": [
+    "STATUS_LABEL['COMPLETED'] bernilai 'Selesai'",
+    "Komponen UI yang memformat status dapat menampilkan status COMPLETED tanpa error tipe TypeScript"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".leave-status--completed"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan class CSS status completed dan elemen alur kepulangan",
+   "description": "Tambahkan styling untuk .leave-status--completed dengan warna aksen selesai (misalnya biru atau abu tua kontras). Tambahkan juga styling untuk checkbox pilihan konfirmasi (.leave-confirm-options, .leave-checkbox), aksi kepulangan (.leave-return-actions), serta form kehadiran HRD.",
+   "rationale": "Status COMPLETED dan form/interaksi baru (opsi konfirmasi kepulangan, laporan kembali kerja, formulir HRD) membutuhkan penataan gaya agar konsisten dengan tema kartu Simple Cuti.",
+   "evidence": [
+    "E3",
+    "E34",
+    "E35",
+    "E36"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-status--completed {\n  color: #1a4f7a;\n  background: #e2f0fb;\n}\n\n.leave-confirm-options {\n  display: grid;\n  gap: 8px;\n  margin-top: 6px;\n}\n\n.leave-checkbox {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  font-size: 0.875rem;\n}\n\n.leave-checkbox input[type=\"checkbox\"] {\n  width: auto;\n}\n\n.leave-return-section {\n  display: grid;\n  gap: 16px;\n  margin-top: 24px;\n}",
+   "acceptance_criteria": [
+    "Elemen dengan class .leave-status--completed memiliki tampilan visual yang sesuai dan terbaca jelas",
+    "Elemen .leave-checkbox mensejajarkan checkbox dan teks label secara rapi"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan pilihan konfirmasi kepulangan pada persetujuan atasan untuk cuti <= 5 hari",
+   "description": "Pada ReviewItem, periksa apakah cuti memiliki r.days <= 5. Jika ya, tampilkan checkbox untuk memilih apakah kepulangan dikonfirmasi oleh Karyawan (returnConfirmEmployee), Atasan (returnConfirmManager), atau keduanya (inclusive gateway GW-LV-KONFIRMASI-SPLIT). Berikan validasi bahwa minimal satu opsi harus dipilih saat atasan menekan Approve. Teruskan opsi ini ke pemanggilan approveLeaveRequest.",
+   "rationale": "Sesuai BPMN pada gateway GW-LV-KONFIRMASI-SPLIT: Saat menyetujui cuti 5 hari atau kurang, atasan memilih siapa yang mengonfirmasi kepulangan: karyawan, atasan, atau keduanya. Paling sedikit satu.",
+   "evidence": [
+    "E17",
+    "E18",
+    "E19"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const [reqEmployee, setReqEmployee] = useState(false);\nconst [reqManager, setReqManager] = useState(false);\n\n// saat decide(\"approve\"):\nif (request.days <= 5 && !reqEmployee && !reqManager) {\n  setError(\"Pilih minimal satu pihak untuk mengonfirmasi kepulangan.\");\n  return;\n}\n// panggil approveLeaveRequest(actorId, request.id, { requireEmployee: reqEmployee, requireManager: reqManager })\n\n{request.days <= 5 && (\n  <div className=\"leave-confirm-options\">\n    <p className=\"leave-muted\">Pihak konfirmasi kepulangan (min. 1):</p>\n    <label className=\"leave-checkbox\">\n      <input type=\"checkbox\" checked={reqEmployee} onChange={(e) => setReqEmployee(e.target.checked)} />\n      Karyawan\n    </label>\n    <label className=\"leave-checkbox\">\n      <input type=\"checkbox\" checked={reqManager} onChange={(e) => setReqManager(e.target.checked)} />\n      Atasan\n    </label>\n  </div>\n)}",
+   "acceptance_criteria": [
+    "Untuk pengajuan cuti <= 5 hari, checkbox konfirmasi Karyawan dan Atasan muncul",
+    "Jika atasan menyetujui tanpa mencentang salah satu dari kedua opsi, sistem menampilkan pesan error dan membatalkan pengiriman",
+    "Untuk pengajuan cuti > 5 hari, checkbox opsi konfirmasi kepulangan tidak ditampilkan"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave-return-panel.tsx",
+    "symbol": "LeaveReturnPanel"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Buat komponen panel alur kepulangan kerja untuk karyawan, HRD, dan atasan",
+   "description": "Buat komponen LeaveReturnPanel untuk menangani task kepulangan kerja: LV-036 (karyawan menyerahkan laporan kembali kerja <= 500 karakter mulai hari setelah end_date untuk cuti > 5 hari), LV-037 (HRD mencatat tanggal kehadiran kembali untuk cuti > 5 hari), LV-038 (karyawan mengonfirmasi kembali bekerja untuk cuti <= 5 hari jika diwajibkan), dan LV-039 (atasan mengonfirmasi kehadiran karyawan untuk cuti <= 5 hari jika diwajibkan). Komponen memanggil method submitReturnReport, recordReturnPresence, confirmReturnEmployee, atau confirmReturnManager sesuai role dan status item.",
+   "rationale": "Task LV-036, LV-037, LV-038, dan LV-039 membutuhkan antarmuka pengguna agar masing-masing aktor (Karyawan, HRD, Atasan) dapat menjalankan tugasnya setelah cuti disetujui.",
+   "evidence": [
+    "E1",
+    "E18",
+    "E31",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { useState } from \"react\";\nimport { Employee, LeaveRequest, submitReturnReport, recordReturnPresence, confirmReturnEmployee, confirmReturnManager } from \"@/lib/api\";\n\ninterface LeaveReturnPanelProps {\n  actor: Employee;\n  requests: LeaveRequest[];\n  onUpdated: (req: LeaveRequest) => void;\n}\n\nexport function LeaveReturnPanel({ actor, requests, onUpdated }: LeaveReturnPanelProps) {\n  const pendingReturns = requests.filter((r) => r.status === \"APPROVED\");\n  if (pendingReturns.length === 0) return null;\n\n  return (\n    <section className=\"leave-card leave-return-section\" aria-labelledby=\"return-tasks-title\">\n      <h2 id=\"return-tasks-title\">Tugas Kepulangan Kerja</h2>\n      <ul className=\"leave-review\">\n        {pendingReturns.map((r) => (\n          <ReturnItem key={r.id} actor={actor} request={r} onUpdated={onUpdated} />\n        ))}\n      </ul>\n    </section>\n  );\n}",
+   "acceptance_criteria": [
+    "Karyawan hanya dapat melihat form kirim laporan kembali kerja (LV-036) jika cuti miliknya > 5 hari dan tanggal saat ini sudah melewati end_date cuti",
+    "Form laporan membatasi panjang teks maksimal 500 karakter",
+    "Pengguna HRD dapat memasukkan tanggal kehadiran kembali (LV-037) untuk cuti > 5 hari",
+    "Karyawan dan atasan melihat tombol konfirmasi kembali bekerja sesuai pembagian task LV-038 dan LV-039 jika diwajibkan pada cuti <= 5 hari"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Integrasikan LeaveReturnPanel dan dukungan role HRD pada LeaveWorkspace",
+   "description": "Perbarui LeaveWorkspace untuk menampilkan LeaveReturnPanel di bawah LeaveReviewPanel atau daftar pengajuan. Dukung pemilihan role HRD pada dropdown aktor ('Masuk sebagai'). Saat data diperbarui via onUpdated dari LeaveReturnPanel atau onDecided dari LeaveReviewPanel, panggil reload() atau perbarui state requests sehingga daftar dan status selalu mutakhir.",
+   "rationale": "LeaveWorkspace adalah halaman utama yang menghubungkan seluruh lane aktor (Karyawan, Atasan/Manager, dan HRD) dengan task-task BPMN terkait.",
+   "evidence": [
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const actor = employees.find((e) => e.id === actorId);\nconst manager = actor?.role === \"manager\";\nconst hrd = actor?.role === \"hrd\";\n\n// Pada JSX kembalian:\n{manager && (\n  <LeaveReviewPanel actorId={actorId} requests={requests} onDecided={reload} />\n)}\n{actor && (\n  <LeaveReturnPanel actor={actor} requests={requests} onUpdated={reload} />\n)}",
+   "acceptance_criteria": [
+    "Dropdown pemilih aktor menampilkan opsi karyawan dengan peran 'hrd'",
+    "Komponen LeaveReturnPanel ditampilkan ketika aktor aktif terpilih",
+    "Setelah aksi kepulangan dikirim, daftar pengajuan dimuat ulang dengan status terbaru"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "Update"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan method Update dan user HRD pada leavetest.Store",
+   "description": "Perbarui leavetest.NewStore agar menyertakan karyawan berstatus HRD (misalnya e-maya dengan nama Maya dan Role RoleHRD). Implementasikan method Update(ctx context.Context, r domain.LeaveRequest, actorID, trace string) error pada struct leavetest.Store untuk mengupdate item pada s.Saved dan menambahkan Event{RequestID: r.ID, Trace: trace} ke log, sehingga kompatibel dengan interface Store di application/service.go.",
+   "rationale": "Usecase baru (LV-036, LV-037, LV-038, LV-039) memanggil Store.Update, dan pengujian alur kehadiran memerlukan aktor dengan peran HRD.",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "go",
+   "code_sketch": "func NewStore() *Store {\n\treturn &Store{\n\t\tPeople: map[string]domain.Employee{\n\t\t\t\"e-rina\":  {ID: \"e-rina\", Name: \"Rina\", Role: domain.RoleEmployee},\n\t\t\t\"e-dimas\": {ID: \"e-dimas\", Name: \"Dimas\", Role: domain.RoleEmployee},\n\t\t\t\"e-budi\":  {ID: \"e-budi\", Name: \"Budi\", Role: domain.RoleManager},\n\t\t\t\"e-maya\":  {ID: \"e-maya\", Name: \"Maya\", Role: domain.RoleHRD},\n\t\t},\n\t\tSaved: map[string]domain.LeaveRequest{},\n\t}\n}\n\nfunc (s *Store) Update(_ context.Context, r domain.LeaveRequest, _ string, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\ts.Saved[r.ID] = r\n\ts.Log = append(s.Log, Event{r.ID, trace})\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "Store in-memory menyediakan e-maya dengan domain.RoleHRD",
+    "Store.Update memperbarui instance LeaveRequest pada s.Saved dan merekam Event dengan Trace yang sesuai ke s.Log"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestReturnWorkflow"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji aturan domain alur kepulangan kerja (LV-036, LV-037, LV-038, LV-039)",
+   "description": "Tambahkan unit test untuk method domain baru: SubmitReturnReport (memastikan batas <= 500 karakter, hanya bisa dikirim mulai hari setelah end_date, hanya oleh pemilik pengajuan cuti, dan jika cuti > 5 hari serta kehadiran HRD sudah tercatat, status berubah jadi COMPLETED), RecordReturnPresence (hanya role HRD, transisi ke COMPLETED jika cuti > 5 hari dan laporan kembali sudah ada), serta alur konfirmasi <= 5 hari (memastikan atasan memilih minimal 1 opsi konfirmasi saat menyetujui, konfirmasi karyawan LV-038, konfirmasi atasan LV-039, serta transisi ke COMPLETED saat semua yang diwajibkan telah terkonfirmasi).",
+   "rationale": "Memastikan logika bisnis gateway percabangan > 5 hari vs <= 5 hari serta validasi laporan dan kehadiran sesuai catatan BPMN.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitReturnReportRules(t *testing.T) {\n\tnow := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)\n\treq, _ := NewRequest(rina, day(10), day(18), \"Cuti panjang\", now)\n\treq.Status = StatusApproved\n\n\t// Terlalu awal (sebelum H+1 end date)\n\t_, err := req.SubmitReturnReport(rina, \"Laporan selesai\", time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC))\n\tif !errors.Is(err, ErrReportTooEarly) {\n\t\tt.Fatalf(\"want ErrReportTooEarly, got %v\", err)\n\t}\n\n\t// Lebih dari 500 karakter\n\tlongReport := string(make([]rune, 501))\n\t_, err = req.SubmitReturnReport(rina, longReport, now)\n\tif !errors.Is(err, ErrInvalidReportLength) {\n\t\tt.Fatalf(\"want ErrInvalidReportLength, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "SubmitReturnReport menolak pengiriman sebelum hari setelah end_date dengan ErrReportTooEarly",
+    "SubmitReturnReport menolak teks lebih dari 500 karakter dengan ErrInvalidReportLength",
+    "RecordReturnPresence menolak pemanggilan oleh selain RoleHRD dengan ErrForbidden",
+    "LeaveRequest dengan Days > 5 berubah menjadi StatusCompleted ketika kedua userTask LV-036 dan LV-037 selesai",
+    "LeaveRequest dengan Days <= 5 berubah menjadi StatusCompleted ketika seluruh pihak yang diwajibkan telah mengonfirmasi"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestReturnWorkflowServices"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji service usecase alur kepulangan kerja dan audit trace event",
+   "description": "Tambahkan unit test di application/service_test.go yang memverifikasi method SubmitReturnReport, RecordReturnPresence, ConfirmReturnEmployee, dan ConfirmReturnManager. Pastikan usecase memanggil Store.Update dan menghasilkan log trace domain.TraceReturnReport, domain.TraceReturnPresence, domain.TraceConfirmEmployee, dan domain.TraceConfirmManager ke store.",
+   "rationale": "Memastikan service mengorkestrasi aktor, pemanggilan domain, dan persistensi Store.Update dengan event trace yang sesuai konvensi.",
+   "evidence": [
+    "E11",
+    "E12"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestServiceReturnWorkflow(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\t// Siapkan data pengajuan disetujui 7 hari\n\treq, _ := store.Create(context.Background(), domain.LeaveRequest{\n\t\tEmployeeID: \"e-rina\", Days: 7, Status: domain.StatusApproved,\n\t\tEndDate: time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),\n\t}, domain.TraceApprove)\n\n\t// e-rina submit return report\n\tupdated, err := svc.SubmitReturnReport(context.Background(), \"e-rina\", req.ID, \"Laporan kembali\")\n\tif err != nil || updated.ReturnReport != \"Laporan kembali\" {\n\t\tt.Fatalf(\"submit return report: %v, %+v\", err, updated)\n\t}\n\n\t// e-maya (HRD) record return presence\n\tcompleted, err := svc.RecordReturnPresence(context.Background(), \"e-maya\", req.ID, \"2026-11-16\")\n\tif err != nil || completed.Status != domain.StatusCompleted {\n\t\tt.Fatalf(\"record presence: %v, status=%s\", err, completed.Status)\n\t}\n}",
+   "acceptance_criteria": [
+    "svc.SubmitReturnReport berhasil mengupdate data dan merekam domain.TraceReturnReport di log store",
+    "svc.RecordReturnPresence berhasil dijalankan oleh e-maya dan merekam domain.TraceReturnPresence",
+    "Status cuti > 5 hari berganti ke StatusCompleted setelah laporan dan presensi dicatat"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestReturnWorkflowEndpoints"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji endpoint HTTP untuk alur kepulangan kerja",
+   "description": "Tambahkan test integrasi handler HTTP untuk rute-rute baru: POST /api/v1/leave-requests/{id}/return-report, POST /api/v1/leave-requests/{id}/record-presence, POST /api/v1/leave-requests/{id}/confirm-return/employee, dan POST /api/v1/leave-requests/{id}/confirm-return/manager. Verifikasi respon status HTTP 200 OK serta payload data yang diperbarui.",
+   "rationale": "Memverifikasi handler HTTP mendecode payload request, memeriksa header aktor, memanggil usecase yang sesuai, dan menghasilkan respons 200 dengan struktur JSON yang tepat.",
+   "evidence": [
+    "E10",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestReturnReportEndpoint(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\t// Buat request cuti yang sudah approved\n\treq, _ := store.Create(context.Background(), domain.LeaveRequest{\n\t\tEmployeeID: \"e-rina\", Days: 6, Status: domain.StatusApproved,\n\t\tEndDate: time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC),\n\t}, domain.TraceApprove)\n\n\tbody := `{\"report\":\"Kembali bekerja dalam keadaan sehat\"}`\n\tcode, out := call(t, h, \"POST\", \"/api/v1/leave-requests/\"+req.ID+\"/return-report\", \"e-rina\", body)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"want 200, got %d: %v\", code, out)\n\t}\n\tdata := out[\"data\"].(map[string]any)\n\tif data[\"returnReport\"] != \"Kembali bekerja dalam keadaan sehat\" {\n\t\tt.Fatalf(\"unexpected report response: %v\", data)\n\t}\n}",
+   "acceptance_criteria": [
+    "POST /api/v1/leave-requests/{id}/return-report merespons HTTP 200 dan mengembalikan atribut returnReport",
+    "POST /api/v1/leave-requests/{id}/record-presence dengan aktor HRD merespons HTTP 200",
+    "POST /api/v1/leave-requests/{id}/confirm-return/employee dan /manager merespons HTTP 200"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S18",
+   "target": {
+    "path": "frontend/features/leave/leave-return-panel.test.tsx",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "CREATE",
+   "title": "Buat unit test komponen LeaveReturnPanel",
+   "description": "Tulis rangkaian pengujian komponen untuk LeaveReturnPanel menggunakan React Testing Library dan Vitest. Uji skenario: 1) Form penyerahan laporan kembali kerja (LV-036) hanya muncul untuk karyawan pemilik dan memanggil submitReturnReport; 2) Input pencatatan kehadiran HRD (LV-037) hanya muncul jika aktor berperan HRD dan memanggil recordReturnPresence; 3) Tombol konfirmasi kepulangan (LV-038 & LV-039) muncul jika diwajibkan untuk cuti <= 5 hari sesuai peran karyawan atau atasan.",
+   "rationale": "Memastikan panel alur kepulangan kerja (LeaveReturnPanel) menampilkan kontrol yang tepat sesuai role pengguna dan memanggil fungsi klien API dengan parameter yang benar.",
+   "evidence": [
+    "E16",
+    "E37",
+    "E50"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveReturnPanel } from \"./leave-return-panel\";\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveReturnPanel\", () => {\n  it(\"allows HRD to record return presence for > 5 days leave\", async () => {\n    const recordSpy = vi.spyOn(api, \"recordReturnPresence\").mockResolvedValue({} as any);\n    const onUpdated = vi.fn();\n    const hrdActor: api.Employee = { id: \"e-maya\", name: \"Maya\", role: \"hrd\" };\n    const req: api.LeaveRequest = {\n      id: \"r1\", employeeId: \"e-rina\", employeeName: \"Rina\", days: 6,\n      status: \"APPROVED\", startDate: \"2026-11-10\", endDate: \"2026-11-16\",\n      reason: \"Liburan\", createdAt: \"2026-11-01\",\n    };\n\n    render(<LeaveReturnPanel actor={hrdActor} requests={[req]} onUpdated={onUpdated} />);\n    await userEvent.type(screen.getByLabelText(/Tanggal Kehadiran Kembali/i), \"2026-11-17\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /Catat Kehadiran/i }));\n\n    expect(recordSpy).toHaveBeenCalledWith(\"e-maya\", \"r1\", \"2026-11-17\");\n  });\n});",
+   "acceptance_criteria": [
+    "LeaveReturnPanel memvalidasi role karyawan untuk penyerahan laporan kembali kerja (LV-036)",
+    "LeaveReturnPanel memvalidasi role HRD untuk pencatatan kehadiran (LV-037) dan memanggil recordReturnPresence",
+    "LeaveReturnPanel menampilkan tombol konfirmasi kembali bagi karyawan dan atasan pada cuti <= 5 hari"
+   ],
+   "confidence": 1.0
+  }
+ ],
+ "risks": [
+  "BPMN tidak mendefinisikan secara eksplisit status промежуточный (intermediate status) saat cuti disetujui namun menunggu konfirmasi kepulangan sebelum mencapai status selesai (completed).",
+  "Apakah ada batas waktu maksimal pengumpulan laporan kembali kerja atau pencatatan kehadiran oleh HRD setelah tanggal cuti berakhir?",
+  "Apakah atasan yang mengonfirmasi kehadiran karyawan pada LV-039 harus atasan yang sama yang menyetujui pengajuan cuti, atau manajer mana pun?",
+  "Apakah karyawan dapat mengirim laporan kembali kerja (LV-036) jika kehadiran belum dicatat oleh HRD (LV-037), atau sebaliknya? Dalam implementasi paralel gateway ini, keduanya dapat dikerjakan tanpa ketergantungan urutan.",
+  "BPMN mencatat bahwa cuti yang disetujui baru selesai setelah kepulangan tercatat. Perlu dipastikan apakah pengingat atau batasan waktu keterlambatan konfirmasi kepulangan perlu ditampilkan di antarmuka jika karyawan tidak segera melapor.",
+  "Format tanggal kembalinya karyawan di task LV-037 apakah memerlukan validasi jam kerja atau hanya nilai tanggal (YYYY-MM-DD); saat ini diimplementasikan sebagai format tanggal (DateOnly).",
+  "BPMN tidak mendefinisikan batas waktu toleransi pelaporan kembali kerja bagi karyawan jika melebihi batas waktu tertentu setelah cuti berakhir."
+ ],
+ "failed_groups": [],
+ "tokens": 44192,
+ "seconds": 85.1
+}

@@ -1,0 +1,455 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_leave_types_and_attachments.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema untuk jenis cuti, lampiran dokumen, dan indeks jadwal tim",
+   "description": "Menambahkan kolom `leave_type` pada tabel `leave_requests` dengan nilai default/enum yang mencakup opsi alur (misal 'SICK', 'SPECIAL', 'ANNUAL'), menambahkan kolom atau tabel untuk dokumen lampiran terkait tugas unggah (surat dokter, surat keterangan, undangan acara), serta indeks pada tanggal dan status untuk mempercepat pengecekan jadwal tim (LV-030).",
+   "rationale": "Perubahan BPMN menambahkan gateway jenis cuti (GW-LV-JENIS), tugas unggah dokumen pendukung (LV-011, LV-012, LV-013), dan pengecekan jadwal tim cuti yang disetujui (LV-030). Data ini perlu disimpan dan diindeks di basis data.",
+   "evidence": [
+    "000001_leave_requests.up.sql:9-23"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN leave_type TEXT NOT NULL DEFAULT 'ANNUAL' CHECK (leave_type IN ('ANNUAL', 'SICK', 'SPECIAL')),\n    ADD COLUMN attachments JSONB NOT NULL DEFAULT '[]'::jsonb;\n\nCREATE INDEX idx_leave_requests_approved_dates\n    ON leave_requests (start_date, end_date)\n    WHERE status = 'APPROVED';",
+   "acceptance_criteria": [
+    "Migrasi 000003_leave_types_and_attachments.up.sql dapat dijalankan tanpa error di PostgreSQL.",
+    "Kolom leave_type dan attachments tersedia di tabel leave_requests dengan batasan valid."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_leave_types_and_attachments.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk jenis cuti dan lampiran dokumen",
+   "description": "Menghapus kolom dan indeks yang ditambahkan pada migrasi 000003_leave_types_and_attachments.up.sql.",
+   "rationale": "Setiap file migrasi PostgreSQL up wajib memiliki pasangan down migration untuk pemulihan skema database.",
+   "evidence": [
+    "000001_leave_requests.down.sql:1-3"
+   ],
+   "code_language": "sql",
+   "code_sketch": "DROP INDEX IF EXISTS idx_leave_requests_approved_dates;\nALTER TABLE leave_requests\n    DROP COLUMN IF EXISTS attachments,\n    DROP COLUMN IF EXISTS leave_type;",
+   "acceptance_criteria": [
+    "Migrasi 000003_leave_types_and_attachments.down.sql dapat dieksekusi membatalkan perubahan migrasi up tanpa error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui Store PostgreSQL untuk mendukung tipe cuti, lampiran, dan kueri jadwal tim",
+   "description": "Perbarui `selectRequest` dan fungsi `Create` untuk membaca dan menyimpan `leave_type` dan dokumen lampiran. Tambahkan fungsi `FindApprovedOverlapping(ctx context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error)` untuk mendukung service task LV-030 'Periksa jadwal tim'.",
+   "rationale": "Implementasi service task LV-030 dan task pengunggahan dokumen membutuhkan kemampuan adapter PostgreSQL untuk menyimpan atribut baru serta mencari rekan kerja yang cutinya beririsan pada rentang tanggal tersebut.",
+   "evidence": [
+    "store.go:17-20",
+    "store.go:62-79"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Store) FindApprovedOverlapping(ctx context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error) {\n\trows, err := s.Pool.Query(ctx, selectRequest+`\n\t\tWHERE r.status = 'APPROVED'\n\t\t  AND r.employee_id != $1\n\t\t  AND r.start_date <= $3\n\t\t  AND r.end_date >= $2`,\n\t\texcludeEmployeeID, start, end,\n\t)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"find overlapping approved leaves: %w\", err)\n\t}\n\tdefer rows.Close()\n\treturn scanRequests(rows)\n}",
+   "acceptance_criteria": [
+    "Store.Create dapat menyimpan field leave_type dan attachments baru ke dalam database.",
+    "Store.FindApprovedOverlapping mengembalikan daftar cuti berstatus APPROVED di rentang tanggal yang bersinggungan tanpa menyertakan pegawai pemohon itu sendiri."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui model LeaveRequest dan validasi jenis cuti beserta lampiran di domain",
+   "description": "Menambahkan tipe `LeaveType` dengan konstanta `LeaveTypeAnnual` ('ANNUAL'), `LeaveTypeSick` ('SICK'), dan `LeaveTypeSpecial` ('SPECIAL'), konstanta trace event untuk tugas BPMN baru (`TraceDoctorNote` = 'LV-011', `TraceCertificate` = 'LV-012', `TraceInvitation` = 'LV-013', `TraceCheckSchedule` = 'LV-030'), tipe `Attachment` (berisi field `Type` dan `URL`), memperbarui struct `LeaveRequest` dengan field `LeaveType LeaveType` dan `Attachments []Attachment`, serta memperbarui `NewRequest` (atau fungsi konstruktor pembuat pengajuan) untuk memvalidasi tipe cuti yang valid dan aturan lampiran.",
+   "rationale": "Sesuai perubahan BPMN dengan penambahan gateway GW-LV-JENIS, tugas unggah LV-011, LV-012, LV-013, dan migrasi DB yang menambahkan kolom `leave_type` dan `attachments` pada tabel `leave_requests`.",
+   "evidence": [
+    "backend/internal/leave/domain/leave_request.go:1-40",
+    "backend/internal/leave/domain/leave_request.go:82-112"
+   ],
+   "code_language": "go",
+   "code_sketch": "type LeaveType string\n\nconst (\n\tLeaveTypeAnnual  LeaveType = \"ANNUAL\"\n\tLeaveTypeSick    LeaveType = \"SICK\"\n\tLeaveTypeSpecial LeaveType = \"SPECIAL\"\n)\n\nconst (\n\tTraceDoctorNote    = \"LV-011\"\n\tTraceCertificate   = \"LV-012\"\n\tTraceInvitation    = \"LV-013\"\n\tTraceCheckSchedule = \"LV-030\"\n)\n\ntype Attachment struct {\n\tType string `json:\"type\"`\n\tURL  string `json:\"url\"`\n}\n\nvar ErrInvalidLeaveType = errors.New(\"jenis cuti tidak valid\")",
+   "acceptance_criteria": [
+    "Tipe `LeaveType` didefinisikan dengan nilai 'ANNUAL', 'SICK', dan 'SPECIAL'",
+    "Konstanta trace event 'LV-011', 'LV-012', 'LV-013', dan 'LV-030' terdefinisi",
+    "Struct `LeaveRequest` memiliki field `LeaveType` dan `Attachments`",
+    "Domain mengembalikan `ErrInvalidLeaveType` jika jenis cuti tidak sesuai enum"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service.Submit"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui interface Store, SubmitInput, dan implementasi service task periksa jadwal tim di application layer",
+   "description": "Perbarui struct `SubmitInput` untuk menerima `LeaveType string` dan `Attachments []domain.Attachment`. Perbarui interface `Store` di application layer dengan metode `FindApprovedOverlapping(ctx context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error)`. Pada `Service.Submit`, teruskan jenis cuti dan lampiran ke domain constructor. Tambahkan query/metode pada service atau struct pembantu `TeamScheduleItem` agar hasil pengecekan jadwal tim (LV-030) dapat dikembalikan atau dicek tanpa membatalkan pengajuan sebagaimana mandat BPMN: 'Menampilkan rekan yang cutinya sudah disetujui di tanggal yang sama. Tidak menolak pengajuan'.",
+   "rationale": "Sesuai service task LV-030 ('Periksa jadwal tim') dan pembaruan pada lapisan DB yang menyediakan metode `FindApprovedOverlapping`.",
+   "evidence": [
+    "backend/internal/leave/application/service.go:56-71",
+    "backend/internal/leave/adapter/postgres/store.go"
+   ],
+   "code_language": "go",
+   "code_sketch": "type SubmitInput struct {\n\tStartDate   string              `json:\"start_date\"`\n\tEndDate     string              `json:\"end_date\"`\n\tReason      string              `json:\"reason\"`\n\tLeaveType   string              `json:\"leave_type\"`\n\tAttachments []domain.Attachment `json:\"attachments\"`\n}\n\ntype Store interface {\n\tCreate(ctx context.Context, req domain.LeaveRequest, trace string) (domain.LeaveRequest, error)\n\tFindApprovedOverlapping(ctx context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error)\n\t// ... metode store yang sudah ada\n}",
+   "acceptance_criteria": [
+    "`SubmitInput` mendukung properti `leave_type` dan `attachments`",
+    "Interface `Store` mencakup fungsi `FindApprovedOverlapping`",
+    "`Submit` memvalidasi tanggal dan tipe cuti, membuat entitas domain dengan `leave_type` dan `attachments`, serta memanggil `Store.Create`"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler.submit"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui HTTP handler submit dan daftar kegagalan (failures) error mapping",
+   "description": "Perbarui pemetaan error `domain.ErrInvalidLeaveType` pada slice `failures` di `handler.go` agar mengembalikan kode problem 'INVALID_LEAVE_TYPE' dengan status 400 Bad Request. Pastikan fungsi `Handler.submit` meneruskan data `SubmitInput` baru ke `Service.Submit` dan merespon kembali data yang dibuat beserta info overlapping team schedule jika disertakan dalam response payload.",
+   "rationale": "Memastikan data HTTP request untuk pengajuan cuti beserta jenis cuti dan lampiran diproses secara tepat dan pesan error domain dipetakan ke status HTTP yang sesuai.",
+   "evidence": [
+    "backend/internal/leave/adapter/http/handler.go:48-59",
+    "backend/internal/leave/adapter/http/handler.go:124-133"
+   ],
+   "code_language": "go",
+   "code_sketch": "var failures = []struct {\n\terr     error\n\tstatus  int\n\tproblem problem\n}{\n\t{domain.ErrInvalidLeaveType, http.StatusBadRequest, problem{\"INVALID_LEAVE_TYPE\", \"Jenis cuti tidak valid.\"}},\n\t// ... mapping yang sudah ada\n}",
+   "acceptance_criteria": [
+    "Request POST ke endpoint submit dengan field `leave_type` dan `attachments` berhasil didecode",
+    "Jika `ErrInvalidLeaveType` terjadi, HTTP response bernilai 400 Bad Request dengan code 'INVALID_LEAVE_TYPE'",
+    "HTTP 201 Created mengembalikan payload data permintaan cuti yang tersimpan"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": null
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui kontrak TypeScript API client untuk jenis cuti dan lampiran",
+   "description": "Perbarui tipe data permintaan cuti di frontend API client (`frontend/lib/api.ts`): tambahkan `LeaveType` ('ANNUAL' | 'SICK' | 'SPECIAL'), interface `Attachment` ({ type: string; url: string }), serta perbarui `SubmitLeaveInput` dan response type `LeaveRequest` agar frontend dapat mengirimkan jenis cuti dan lampiran saat mengajukan cuti.",
+   "rationale": "Menjaga sinkronisasi tipe data API antara frontend client dan backend HTTP adapter sesuai skema database dan BPMN.",
+   "evidence": [
+    "backend/internal/leave/adapter/http/handler.go:48-59",
+    "frontend/lib/api.ts"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "export type LeaveType = 'ANNUAL' | 'SICK' | 'SPECIAL';\n\nexport interface Attachment {\n  type: string;\n  url: string;\n}\n\nexport interface SubmitLeaveInput {\n  start_date: string;\n  end_date: string;\n  reason: string;\n  leave_type: LeaveType;\n  attachments?: Attachment[];\n}",
+   "acceptance_criteria": [
+    "Tipe `LeaveType` dan `Attachment` diekspor di `frontend/lib/api.ts`",
+    "Fungsi pemanggilan endpoint submit cuti menerima `SubmitLeaveInput` dengan `leave_type` dan `attachments` opsional/sesuai alur"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/status.ts",
+    "symbol": "LEAVE_TYPE_LABEL"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan label pemetaan jenis cuti untuk tampilan UI",
+   "description": "Menambahkan kamus pemetaan `LEAVE_TYPE_LABEL` untuk jenis cuti ('ANNUAL', 'SICK', 'SPECIAL') ke dalam bahasa Indonesia ('Tahunan', 'Sakit', 'Cuti Khusus') agar dapat digunakan pada form pengajuan, tabel daftar cuti, dan review panel.",
+   "rationale": "BPMN GW-LV-JENIS membagi alur berdasarkan jenis cuti. Diperlukan representasi teks yang konsisten di antarmuka pengguna.",
+   "evidence": [
+    "E33"
+   ],
+   "code_language": "ts",
+   "code_sketch": "import type { LeaveStatus, LeaveType } from \"@/lib/api\";\n\nexport const STATUS_LABEL: Record<LeaveStatus, string> = {\n  SUBMITTED: \"Menunggu\",\n  APPROVED: \"Disetujui\",\n  REJECTED: \"Ditolak\",\n};\n\nexport const LEAVE_TYPE_LABEL: Record<LeaveType, string> = {\n  ANNUAL: \"Tahunan\",\n  SICK: \"Sakit\",\n  SPECIAL: \"Khusus\",\n};",
+   "acceptance_criteria": [
+    "LEAVE_TYPE_LABEL diekspor dari status.ts dan memiliki entri untuk ANNUAL, SICK, dan SPECIAL",
+    "Label yang dikembalikan sesuai dengan istilah bahasa Indonesia"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui formulir pengajuan cuti dengan pilihan jenis cuti dan input lampiran dokumen",
+   "description": "Tambahkan dropdown pilihan jenis cuti (`leaveType`: 'ANNUAL' | 'SICK' | 'SPECIAL'). Berdasarkan pilihan jenis cuti dan gateway BPMN (GW-LV-JENIS, GW-LV-DOK-SPLIT), tampilkan input dokumen lampiran yang sesuai: untuk cuti sakit ('SICK') tampilkan input URL/file surat dokter (LV-011), dan untuk cuti khusus ('SPECIAL') tampilkan input untuk surat keterangan (LV-012) dan undangan acara (LV-013). Kirimkan `leave_type` dan array `attachments` ke `submitLeaveRequest`.",
+   "rationale": "Mengimplementasikan task pengguna LV-011 ('Unggah surat dokter'), LV-012 ('Unggah surat keterangan'), LV-013 ('Unggah undangan acara'), dan gateway GW-LV-JENIS.",
+   "evidence": [
+    "E1",
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const [leaveType, setLeaveType] = useState<LeaveType>(\"ANNUAL\");\nconst [doctorNoteUrl, setDoctorNoteUrl] = useState(\"\");\nconst [certUrl, setCertUrl] = useState(\"\");\nconst [invitationUrl, setInvitationUrl] = useState(\"\");\n\n// saat submit:\nconst attachments: Attachment[] = [];\nif (leaveType === \"SICK\" && doctorNoteUrl) {\n  attachments.push({ type: \"DOCTOR_NOTE\", url: doctorNoteUrl });\n} else if (leaveType === \"SPECIAL\") {\n  if (certUrl) attachments.push({ type: \"CERTIFICATE\", url: certUrl });\n  if (invitationUrl) attachments.push({ type: \"INVITATION\", url: invitationUrl });\n}\n\nawait submitLeaveRequest(actorId, {\n  start_date: startDate,\n  end_date: endDate,\n  reason,\n  leave_type: leaveType,\n  attachments,\n});",
+   "acceptance_criteria": [
+    "Form menampilkan opsi jenis cuti: Tahunan, Sakit, Khusus",
+    "Field input lampiran surat dokter muncul jika memilih cuti Sakit",
+    "Field input surat keterangan dan/atau undangan acara muncul jika memilih cuti Khusus",
+    "Nilai leave_type dan attachments terkirim ke API client"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan jenis cuti, lampiran dokumen, dan info jadwal tim pada kartu tinjauan atasan",
+   "description": "Perbarui komponen `ReviewItem` untuk menampilkan badge jenis cuti (`request.leaveType`), daftar tautan dokumen lampiran jika ada, dan catatan/banner informasi jadwal tim (LV-030) jika rekan satu tim cuti pada tanggal yang sama tanpa menghalangi tombol setuju/tolak.",
+   "rationale": "Sesuai catatan LV-030 'Menampilkan rekan yang cutinya sudah disetujui di tanggal yang sama. Tidak menolak pengajuan' dan menyajikan dokumen lampiran hasil LV-011, LV-012, LV-013 kepada atasan.",
+   "evidence": [
+    "E18",
+    "E34"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<p className=\"leave-review__who\">\n  {request.employeeName} · {request.days} hari · {LEAVE_TYPE_LABEL[request.leaveType || 'ANNUAL']}\n</p>\n{request.attachments && request.attachments.length > 0 && (\n  <ul className=\"leave-review__attachments\">\n    {request.attachments.map((att, idx) => (\n      <li key={idx}>\n        <a href={att.url} target=\"_blank\" rel=\"noreferrer\">{att.type}</a>\n      </li>\n    ))}\n  </ul>\n)}",
+   "acceptance_criteria": [
+    "Jenis cuti ditampilkan pada setiap item peninjauan",
+    "Tautan lampiran dapat diakses jika pengajuan menyertakan dokumen",
+    "Persetujuan atau penolakan tetap dapat dilakukan oleh manajer tanpa diblokir oleh jadwal tim"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan kolom Jenis Cuti pada tabel riwayat cuti",
+   "description": "Perbarui tabel riwayat permintaan cuti untuk menampilkan kolom jenis cuti (`Jenis`), menampilkan label deskriptif menggunakan `LEAVE_TYPE_LABEL`.",
+   "rationale": "Memastikan karyawan dan atasan dapat melihat klasifikasi jenis cuti pada daftar pengajuan yang sudah ada.",
+   "evidence": [
+    "E42"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<table className=\"leave-table\">\n  <thead>\n    <tr>\n      {showEmployee && <th scope=\"col\">Karyawan</th>}\n      <th scope=\"col\">Jenis</th>\n      <th scope=\"col\">Tanggal</th>\n      <th scope=\"col\">Hari</th>\n      <th scope=\"col\">Status</th>\n      <th scope=\"col\">Catatan</th>\n    </tr>\n  </thead>\n  <tbody>\n    {requests.map((r) => (\n      <tr key={r.id}>\n        {showEmployee && <td>{r.employeeName}</td>}\n        <td>{LEAVE_TYPE_LABEL[r.leaveType || 'ANNUAL']}</td>\n        <td>{formatRange(r.startDate, r.endDate)}</td>",
+   "acceptance_criteria": [
+    "Header kolom 'Jenis' muncul di tabel LeaveList",
+    "Setiap baris menampilkan jenis cuti yang sesuai"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".leave-review__attachments"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya tampilan untuk lampiran dokumen dan pesan jadwal tim",
+   "description": "Menambahkan style CSS untuk daftar lampiran dokumen `.leave-review__attachments` dan notifikasi jadwal tim yang tumpang tindih `.leave-schedule-notice` pada tampilan pengajuan dan review.",
+   "rationale": "Memberikan representasi visual yang jelas dan rapi untuk dokumen yang diunggah dan info periksa jadwal tim (LV-030).",
+   "evidence": [
+    "E3",
+    "E35",
+    "E36"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-review__attachments {\n  list-style: none;\n  padding: 0;\n  margin: 8px 0;\n  display: flex;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n.leave-review__attachments a {\n  font-size: 0.8125rem;\n  color: var(--color-accent);\n  text-decoration: underline;\n}\n\n.leave-schedule-notice {\n  padding: 8px 12px;\n  background: var(--color-pending-bg);\n  color: var(--color-pending);\n  border-radius: var(--radius);\n  font-size: 0.875rem;\n  margin-top: 8px;\n}",
+   "acceptance_criteria": [
+    "Kelas .leave-review__attachments dan .leave-schedule-notice terdefinisi di leave.css",
+    "Elemen lampiran dan notifikasi jadwal tampil serasi dengan tema UI"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "FindApprovedOverlapping"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Implementasikan FindApprovedOverlapping pada leavetest.Store",
+   "description": "Tambahkan metode `FindApprovedOverlapping(ctx context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error)` pada struct `Store` di paket `leavetest`. Iterasi seluruh item di `s.Saved` untuk menyaring cuti dengan status `domain.StatusApproved`, `EmployeeID != excludeEmployeeID`, serta memiliki irisan rentang tanggal (`r.StartDate <= end && r.EndDate >= start`). Kembalikan daftar pengajuan yang sesuai.",
+   "rationale": "Interface `Store` di package `application` diperbarui dengan metode `FindApprovedOverlapping` untuk mendukung service task LV-030 (\"Periksa jadwal tim\"). Mock/test store `leavetest.Store` harus mengimplementasikan metode ini agar pengujian unit layer aplikasi dan HTTP handler tetap valid.",
+   "evidence": [
+    "E47"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s *Store) FindApprovedOverlapping(_ context.Context, start, end time.Time, excludeEmployeeID string) ([]domain.LeaveRequest, error) {\n\tout := []domain.LeaveRequest{}\n\tfor _, r := range s.Saved {\n\t\tif r.Status == domain.StatusApproved && r.EmployeeID != excludeEmployeeID && !r.StartDate.After(end) && !r.EndDate.Before(start) {\n\t\tdraft := r\n\t\tout = append(out, draft)\n\t\t}\n\t}\n\treturn out, nil\n}",
+   "acceptance_criteria": [
+    "Metode FindApprovedOverlapping memenuhi interface application.Store",
+    "Mengembalikan hanya permintaan cuti dengan status APPROVED milik karyawan lain yang rentang tanggalnya bertabrakan",
+    "Mengembalikan slice kosong jika tidak ada cuti disetujui yang bertabrakan"
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestNewRequestWithLeaveTypeAndAttachments"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan unit test domain untuk validasi jenis cuti dan lampiran dokumen",
+   "description": "Perbarui pemanggilan `domain.NewRequest` pada pengujian yang ada jika tanda tangannya berubah, serta tambahkan fungsi pengujian baru `TestNewRequestWithLeaveTypeAndAttachments` dan `TestNewRequestRejectsInvalidLeaveType`. Uji pembuatan cuti tipe `LeaveTypeAnnual`, `LeaveTypeSick` dengan lampiran surat dokter, `LeaveTypeSpecial` dengan lampiran surat keterangan dan undangan acara, serta pastikan penolakan error `ErrInvalidLeaveType` untuk jenis cuti yang tidak dikenal.",
+   "rationale": "Gateway BPMN GW-LV-JENIS, GW-LV-DOK-SPLIT, dan tugas LV-011, LV-012, LV-013 menambahkan variasi jenis cuti dan lampiran pada domain model `LeaveRequest`.",
+   "evidence": [
+    "E13",
+    "E14"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestWithLeaveType(t *testing.T) {\n\tatt := []domain.Attachment{{Type: \"DOCTOR_NOTE\", URL: \"https://example.com/doc.pdf\"}}\n\tgot, err := NewRequest(rina, day(17), day(19), \"Sakit flu\", domain.LeaveTypeSick, att, now)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.LeaveType != domain.LeaveTypeSick || len(got.Attachments) != 1 {\n\t\tt.Fatalf(\"unexpected leave type or attachments: %+v\", got)\n\t}\n}\n\nfunc TestNewRequestRejectsInvalidLeaveType(t *testing.T) {\n\t_, err := NewRequest(rina, day(17), day(19), \"Acara\", domain.LeaveType(\"UNKNOWN\"), nil, now)\n\tif !errors.Is(err, ErrInvalidLeaveType) {\n\t\tt.Fatalf(\"want ErrInvalidLeaveType, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "Pengajuan cuti berhasil dibuat dengan jenis ANNUAL, SICK, dan SPECIAL beserta lampirannya",
+    "Pengajuan cuti ditolak dengan ErrInvalidLeaveType bila jenis cuti tidak valid"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitWithLeaveTypeAndScheduleCheck"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji service submit dengan jenis cuti dan pengecekan jadwal tim (LV-030)",
+   "description": "Perbarui pemanggilan `service.Submit` dengan field `LeaveType` dan `Attachments`. Tambahkan pengujian baru `TestSubmitChecksTeamScheduleWithoutRejecting` yang menyiapkan data cuti karyawan lain (misal Dimas) berstatus `APPROVED` di tanggal yang sama. Jalankan `Submit` untuk Rina dan pastikan pengajuan tetap sukses tersimpan dengan status `SUBMITTED` dan tidak ditolak sesuai catatan BPMN LV-030.",
+   "rationale": "BPMN menambahkan service task LV-030 'Periksa jadwal tim' dengan catatan 'Menampilkan rekan yang cutinya sudah disetujui di tanggal yang sama. Tidak menolak pengajuan'. Pengujian application service harus membuktikan perilaku ini.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitChecksTeamScheduleWithoutRejecting(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tstore.Saved[\"r0\"] = domain.LeaveRequest{\n\t\tID: \"r0\", EmployeeID: \"e-dimas\", EmployeeName: \"Dimas\",\n\t\tStartDate: time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC),\n\t\tEndDate:   time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC),\n\t\tStatus:    domain.StatusApproved,\n\t}\n\n\tin := SubmitInput{\n\t\tStartDate: \"2026-11-17\", EndDate: \"2026-11-19\", Reason: \"Cuti flu\",\n\t\tLeaveType: string(domain.LeaveTypeSick),\n\t\tAttachments: []domain.Attachment{{Type: \"DOCTOR_NOTE\", URL: \"http://doc.pdf\"}},\n\t}\n\tgot, err := service(store).Submit(context.Background(), \"e-rina\", in)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.Status != domain.StatusSubmitted {\n\t\tt.Fatalf(\"want SUBMITTED, got %s\", got.Status)\n\t}\n}",
+   "acceptance_criteria": [
+    "Submit berhasil menyimpan jenis cuti dan lampiran",
+    "Submit tetap sukses dengan status SUBMITTED meskipun rekan satu tim memiliki cuti berstatus APPROVED di rentang tanggal yang sama"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitInvalidLeaveType"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji HTTP handler untuk penolakan jenis cuti tidak valid",
+   "description": "Tambahkan unit test `TestSubmitInvalidLeaveType` di `handler_test.go`. Kirim permintaan `POST /api/v1/leave-requests` dengan payload JSON yang memuat `leave_type: \"INVALID\"`. Verifikasi bahwa handler merespons dengan status 400 Bad Request dan payload problem code `INVALID_LEAVE_TYPE`.",
+   "rationale": "Handler memperbarui slice `failures` untuk memetakan `domain.ErrInvalidLeaveType` ke status HTTP 400 Bad Request. Perilaku ini memerlukan tes integrasi handler.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitInvalidLeaveType(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\tbadPayload := `{\"start_date\":\"2026-11-17\",\"end_date\":\"2026-11-19\",\"reason\":\"Acara\",\"leave_type\":\"INVALID\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", badPayload)\n\tif code != http.StatusBadRequest {\n\t\tt.Fatalf(\"want 400, got %d %v\", code, body)\n\t}\n\tif body[\"code\"] != \"INVALID_LEAVE_TYPE\" {\n\t\tt.Fatalf(\"want INVALID_LEAVE_TYPE, got %v\", body[\"code\"])\n\t}\n}",
+   "acceptance_criteria": [
+    "Endpoint POST /api/v1/leave-requests merespons 400 Bad Request ketika `leave_type` tidak sesuai",
+    "Response body memuat code 'INVALID_LEAVE_TYPE'"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store_test.go",
+    "symbol": "TestStoreFindApprovedOverlappingAndLeaveType"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji store PostgreSQL untuk penyimpanan leave_type, lampiran, dan kueri FindApprovedOverlapping",
+   "description": "Perbarui `store_test.go` untuk memverifikasi penyimpanan dan pembacaan kolom `leave_type` dan `attachments`. Tambahkan pengujian pemanggilan `store.FindApprovedOverlapping(ctx, start, end, excludeEmployeeID)` untuk memastikan query SQL hanya mengembalikan pengajuan karyawan lain yang disetujui (APPROVED) pada tanggal yang bersinggungan.",
+   "rationale": "Memastikan integritas skema database migrasi 000003 dan fungsi kueri `FindApprovedOverlapping` pada PostgreSQL store.",
+   "evidence": [
+    "E46"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestStoreFindApprovedOverlapping(t *testing.T) {\n\tpool := connect(t)\n\tctx := context.Background()\n\tstore := Store{Pool: pool}\n\tnow := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)\n\trina, _ := store.Employee(ctx, \"e-rina\")\n\tdimas, _ := store.Employee(ctx, \"e-dimas\")\n\n\treq1, _ := domain.NewRequest(dimas, time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC), \"Cuti\", domain.LeaveTypeAnnual, nil, now)\n\tc1, _ := store.Create(ctx, req1, domain.TraceSubmit)\n\tc1.Status = domain.StatusApproved\n\t_ = store.SaveDecision(ctx, c1, domain.TraceApprove)\n\n\toverlaps, err := store.FindApprovedOverlapping(ctx, time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC), rina.ID)\n\tif err != nil || len(overlaps) != 1 {\n\t\tt.Fatalf(\"want 1 overlap for dimas, got %v (%d)\", err, len(overlaps))\n\t}\n}",
+   "acceptance_criteria": [
+    "Permintaan cuti berhasil disimpan dan dimuat dengan kolom leave_type dan attachments",
+    "FindApprovedOverlapping hanya mengembalikan cuti dengan status APPROVED pada rentang tanggal bersinggungan dan mengecualikan pengaju itu sendiri"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S18",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.test.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui pengujian LeaveRequestForm untuk pemilihan jenis cuti dan lampiran dokumen",
+   "description": "Perbarui pengujian di `leave-request-form.test.tsx` agar menyertakan interaksi pemilihan jenis cuti ('Tahunan', 'Sakit', 'Khusus'). Tambahkan skenario untuk menguji tampilnya input lampiran surat dokter (LV-011) saat jenis cuti Sakit dipilih, serta input surat keterangan (LV-012) dan undangan acara (LV-013) saat jenis cuti Khusus dipilih, serta pastikan `api.submitLeaveRequest` dipanggil dengan `leave_type` dan array `attachments` yang sesuai.",
+   "rationale": "Formulir pengajuan cuti telah diperbarui untuk mendukung alur percabangan BPMN (GW-LV-JENIS, GW-LV-DOK-SPLIT, LV-011, LV-012, LV-013). Pengujian unit UI harus memverifikasi interaktivitas dan payload yang dikirim.",
+   "evidence": [
+    "E16"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"submits sick leave with doctor note attachment\", async () => {\n  const created = { id: \"r1\" } as api.LeaveRequest;\n  const submit = vi.spyOn(api, \"submitLeaveRequest\").mockResolvedValue(created);\n  render(<LeaveRequestForm actorId=\"e-rina\" onSubmitted={vi.fn()} />);\n  const user = userEvent.setup();\n\n  await user.selectOptions(screen.getByLabelText(\"Jenis Cuti\"), \"SICK\");\n  await user.type(screen.getByLabelText(\"Mulai\"), \"2026-11-17\");\n  await user.type(screen.getByLabelText(\"Selesai\"), \"2026-11-19\");\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Sakit radang tenggorokan\");\n  await user.type(screen.getByLabelText(\"Surat Dokter\"), \"https://files.co/doc.pdf\");\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n\n  expect(submit).toHaveBeenCalledWith(\"e-rina\", {\n    start_date: \"2026-11-17\",\n    end_date: \"2026-11-19\",\n    reason: \"Sakit radang tenggorokan\",\n    leave_type: \"SICK\",\n    attachments: [{ type: \"DOCTOR_NOTE\", url: \"https://files.co/doc.pdf\" }],\n  });\n});",
+   "acceptance_criteria": [
+    "Memverifikasi input surat dokter muncul saat jenis cuti Sakit dipilih",
+    "Memverifikasi input surat keterangan dan undangan muncul saat jenis cuti Khusus dipilih",
+    "Fungsi submitLeaveRequest dipanggil dengan leave_type dan daftar lampiran yang sesuai"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S19",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": "LeaveReviewPanel"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test LeaveReviewPanel untuk memeriksa render jenis cuti dan lampiran",
+   "description": "Perbarui `leave-review-panel.test.tsx` untuk memverifikasi bahwa kartu tinjauan atasan menampilkan label jenis cuti yang sesuai (misal 'Tahunan', 'Sakit', 'Khusus') dan merender tautan dokumen lampiran jika terdapat `attachments` dalam data pengajuan cuti.",
+   "rationale": "Komponen `LeaveReviewPanel` telah dimodifikasi untuk menampilkan jenis cuti dan daftar tautan berkas lampiran berdasarkan pembaruan BPMN.",
+   "evidence": [
+    "E48"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"renders leave type and attachment links when present\", () => {\n  const reqWithAtt: api.LeaveRequest = {\n    ...base,\n    leaveType: \"SICK\",\n    attachments: [{ type: \"DOCTOR_NOTE\", url: \"https://files.co/doc.pdf\" }],\n  };\n  render(<LeaveReviewPanel actorId=\"e-budi\" requests={[reqWithAtt]} onDecided={vi.fn()} />);\n\n  expect(screen.getByText(/Sakit/)).toBeInTheDocument();\n  const link = screen.getByRole(\"link\", { name: \"DOCTOR_NOTE\" });\n  expect(link).toHaveAttribute(\"href\", \"https://files.co/doc.pdf\");\n});",
+   "acceptance_criteria": [
+    "Teks label jenis cuti tampil pada kartu permintaan di review panel",
+    "Tautan untuk setiap lampiran ter-render dengan atribut href yang benar"
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "Format penyimpanan file lampiran (apakah URL dokumen atau data base64/metadata file) belum dirinci dalam BPMN; sementara dialokasikan sebagai metadata dalam kolom JSONB.",
+  "Nilai pasti dari daftar jenis cuti pada gateway GW-LV-JENIS belum didefinisikan secara eksplisit di BPMN selain indikasi surat dokter (sakit), surat keterangan, dan undangan acara.",
+  "BPMN mendefinisikan gateway inklusif GW-LV-DOK-SPLIT dan GW-LV-DOK-JOIN untuk pengunggahan dokumen lampiran, namun tidak merinci apakah ketiga dokumen tersebut wajib diunggah secara bersamaan atau kondisional berdasarkan jenis cuti tertentu.",
+  "BPMN service task LV-030 menyatakan 'Menampilkan rekan yang cutinya sudah disetujui di tanggal yang sama. Tidak menolak pengajuan', namun tidak menyebutkan apakah pengecekan ini dijalankan sebelum pengajuan disubmit atau ditampilkan ke manajer pada saat review.",
+  "Apakah pengunggahan dokumen (LV-011, LV-012, LV-013) bersifat wajib atau opsional bagi karyawan saat memilih cuti Sakit atau Khusus? Saat ini formulir frontend mengizinkan pengiriman tanpa mewajibkan lampiran bila backend tidak menetapkan aturan validasi ketat.",
+  "BPMN tidak mendefinisikan format file spesifik atau mekanisme upload berkas biner langsung (hanya URL atau referensi lampiran yang dipetakan pada frontend).",
+  "Apakah berkas surat dokter, surat keterangan, atau undangan wajib diunggah (mandatory) atau opsional bila karyawan memilih alur cuti Sakit atau Cuti Khusus? BPMN tidak secara eksplisit menentukan aturan validasi wajib unggah dokumen."
+ ],
+ "failed_groups": [],
+ "tokens": 35742,
+ "seconds": 79.0
+}

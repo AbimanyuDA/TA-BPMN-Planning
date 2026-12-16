@@ -1,0 +1,417 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_handover_plan.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi untuk mendukung kolom serah terima dan status persetujuan menunggu serah terima",
+   "description": "Tambahkan migrasi baru `000003_handover_plan.up.sql` untuk memperbarui tabel `leave_requests`. Ubah constraint CHECK pada kolom `status` agar mendukung status tambahan yang sesuai dengan alur baru di BPMN (misalnya `AWAITING_HANDOVER` saat manajer menyetujui namun rencana serah terima belum diisi, sebelum menjadi `APPROVED`). Tambahkan kolom `handover_to TEXT REFERENCES employees (id)` dan `handover_notes TEXT NOT NULL DEFAULT ''`. Tambahkan constraint CHECK agar ketika status `APPROVED`, kolom `handover_to` tidak boleh null dan `handover_notes` tidak boleh kosong.",
+   "rationale": "Berdasarkan perubahan BPMN pada task LV-020 (Isi rencana serah terima) dan catatan NOTE-LV-020, pengajuan cuti yang disetujui memerlukan rencana serah terima (siapa pengganti dan pekerjaan apa yang diserahkan) sebelum cuti berstatus final/disetujui. Sesuai konvensi migrasi proyek [E9], setiap perubahan skema dan status memerlukan migrasi nomor berikutnya.",
+   "evidence": [
+    "E9",
+    "E22",
+    "E25"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS leave_requests_status_check,\n    ADD CONSTRAINT leave_requests_status_check\n        CHECK (status IN ('SUBMITTED', 'AWAITING_HANDOVER', 'APPROVED', 'REJECTED')),\n    ADD COLUMN handover_to TEXT REFERENCES employees (id),\n    ADD COLUMN handover_notes TEXT NOT NULL DEFAULT '',\n    ADD CONSTRAINT leave_requests_handover_check\n        CHECK (status <> 'APPROVED' OR (handover_to IS NOT NULL AND handover_notes <> ''));",
+   "acceptance_criteria": [
+    "Migrasi 000003_handover_plan.up.sql berhasil dieksekusi tanpa error.",
+    "Kolom handover_to dan handover_notes ada di tabel leave_requests.",
+    "Status 'AWAITING_HANDOVER' dapat disimpan di tabel leave_requests.",
+    "Baris dengan status 'APPROVED' menolak penyimpanan jika handover_to null atau handover_notes kosong."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_handover_plan.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat rollback skema migrasi rencana serah terima",
+   "description": "Tambahkan file `000003_handover_plan.down.sql` untuk mengembalikan skema database seperti semula sebelum penambahan kolom serah terima dan status baru.",
+   "rationale": "Menjaga siklus migrasi database dua arah (up & down) sesuai exemplar migrasi down yang sudah ada di proyek [E40, E41].",
+   "evidence": [
+    "E40",
+    "E41"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS leave_requests_handover_check,\n    DROP CONSTRAINT IF EXISTS leave_requests_status_check,\n    ADD CONSTRAINT leave_requests_status_check\n        CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED')),\n    DROP COLUMN IF EXISTS handover_notes,\n    DROP COLUMN IF EXISTS handover_to;",
+   "acceptance_criteria": [
+    "Migrasi 000003_handover_plan.down.sql dapat dieksekusi setelah up migration dan mengembalikan skema ke status 000002."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri SELECT dan fungsi scan untuk membaca kolom serah terima",
+   "description": "Perbarui query konstan `selectRequest` dan fungsi `scan` di `store.go` agar membaca `COALESCE(r.handover_to, '')` dan `r.handover_notes` ke dalam field domain `LeaveRequest`. Tambahkan juga fungsi `SubmitHandoverPlan(ctx context.Context, id string, handoverTo string, handoverNotes string, trace string) error` untuk menyimpan serah terima dan mengubah status menjadi `APPROVED` serta merekam `leave_events`.",
+   "rationale": "BPMN LV-020 menambahkan pengisian rencana serah terima oleh pegawai sebelum persetujuan cuti menjadi final, sehingga data pengganti dan catatan serah terima harus dapat dimuat dan disimpan ke database bersama audit event [E7, E8, E23, E24].",
+   "evidence": [
+    "E7",
+    "E8",
+    "E23",
+    "E24"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       COALESCE(r.handover_to, ''), r.handover_notes\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\nfunc scan(row pgx.Row) (domain.LeaveRequest, error) {\n\tvar r domain.LeaveRequest\n\terr := row.Scan(&r.ID, &r.EmployeeID, &r.EmployeeName, &r.StartDate, &r.EndDate, &r.Days, &r.Reason,\n\t\t&r.Status, &r.ReviewerID, &r.ReviewNote, &r.CreatedAt, &r.DecidedAt,\n\t\t&r.HandoverTo, &r.HandoverNotes)\n\treturn r, err\n}",
+   "acceptance_criteria": [
+    "Query selectRequest mengambil field handover_to dan handover_notes.",
+    "Fungsi scan berhasil memetakan handover_to dan handover_notes ke objek domain.LeaveRequest tanpa error.",
+    "Audit event leave_events mencatat perubahan status saat serah terima diisi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "domain"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui status, trace constant, struct LeaveRequest, dan logika handover di domain",
+   "description": "Tambahkan StatusAwaitingHandover = \"AWAITING_HANDOVER\" dan TraceHandover = \"LV-020\". Perbarui struct LeaveRequest dengan field HandoverTo dan HandoverNotes. Tambahkan error domain ErrHandoverRequired, ErrCannotHandoverToSelf, dan method Handover(employee Employee, handoverTo string, handoverNotes string, now time.Time) error pada LeaveRequest yang memastikan status saat ini adalah AWAITING_HANDOVER, actor adalah pemilik pengajuan (RoleEmployee), handoverTo terisi dan bukan pemohon itu sendiri, handoverNotes tidak kosong, lalu mengubah status menjadi StatusApproved.",
+   "rationale": "Sesuai perubahan BPMN pada task LV-020 ('Isi rencana serah terima') dan NOTE-LV-020 ('Rencana serah terima menyebut siapa yang menggantikan dan pekerjaan apa yang diserahkan. Cuti baru final setelah rencana ini diisi.'), serta skema migrasi database 000003_handover_plan.up.sql yang mendefinisikan status AWAITING_HANDOVER.",
+   "evidence": [
+    "E31",
+    "E30",
+    "E6"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tStatusSubmitted        Status = \"SUBMITTED\"\n\tStatusAwaitingHandover Status = \"AWAITING_HANDOVER\"\n\tStatusApproved         Status = \"APPROVED\"\n\tStatusRejected         Status = \"REJECTED\"\n)\n\nconst (\n\tTraceSubmit   = \"LV-001\"\n\tTraceApprove  = \"LV-003\"\n\tTraceReject   = \"LV-004\"\n\tTraceHandover = \"LV-020\"\n)\n\nvar (\n\tErrHandoverRequired   = errors.New(\"handover plan is required\")\n\tErrCannotHandoverSelf = errors.New(\"cannot handover to oneself\")\n)\n\ntype LeaveRequest struct {\n\t// ... existing fields ...\n\tHandoverTo    string    `json:\"handover_to\"`\n\tHandoverNotes string    `json:\"handover_notes\"`\n}",
+   "acceptance_criteria": [
+    "StatusAwaitingHandover dan TraceHandover tersedia sebagai konstanta domain.",
+    "LeaveRequest memiliki field HandoverTo dan HandoverNotes.",
+    "Method pengisian serah terima memvalidasi status AWAITING_HANDOVER dan kelengkapan data."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Ubah alur Approve menjadi AWAITING_HANDOVER dan tambahkan method SubmitHandoverPlan",
+   "description": "Perbarui method review pada Service saat disetujui (domain.DecisionApprove): status diubah menjadi StatusAwaitingHandover (bukan langsung StatusApproved). Tambahkan method SubmitHandoverPlan(ctx context.Context, actorID string, id string, in HandoverInput) (domain.LeaveRequest, error) yang memastikan aktor adalah pemilik pengajuan, memvalidasi target pengganti dan catatan serah terima, lalu memanggil Store.SubmitHandoverPlan dengan TraceHandover (\"LV-020\").",
+   "rationale": "Di BPMN setelah atasan menyetujui di LV-002, alur masuk ke GW-LV-SERAH-SPLIT menuju pencatatan persetujuan dan pengisian rencana serah terima LV-020 oleh pemohon. Cuti hanya berstatus APPROVED final setelah serah terima diisi.",
+   "evidence": [
+    "E5",
+    "E29",
+    "E21"
+   ],
+   "code_language": "go",
+   "code_sketch": "type HandoverInput struct {\n\tHandoverTo    string `json:\"handover_to\"`\n\tHandoverNotes string `json:\"handover_notes\"`\n}\n\nfunc (s Service) SubmitHandoverPlan(ctx context.Context, actorID string, id string, in HandoverInput) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Get(ctx, id)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif req.EmployeeID != actor.ID {\n\t\treturn domain.LeaveRequest{}, domain.ErrForbidden\n\t}\n\tif in.HandoverTo == \"\" || strings.TrimSpace(in.HandoverNotes) == \"\" {\n\t\treturn domain.LeaveRequest{}, domain.ErrHandoverRequired\n\t}\n\tif in.HandoverTo == actor.ID {\n\t\treturn domain.LeaveRequest{}, domain.ErrCannotHandoverSelf\n\t}\n\terr = s.Store.SubmitHandoverPlan(ctx, id, in.HandoverTo, strings.TrimSpace(in.HandoverNotes), domain.TraceHandover)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn s.Store.Get(ctx, id)\n}",
+   "acceptance_criteria": [
+    "Persetujuan awal mengubah status pengajuan menjadi AWAITING_HANDOVER.",
+    "Pemohon dapat mengisi serah terima melalui SubmitHandoverPlan jika statusnya AWAITING_HANDOVER.",
+    "SubmitHandoverPlan menolak jika pengguna bukan pemohon cuti atau jika field serah terima kosong."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan route endpoint serah terima POST /leave-requests/{id}/handover",
+   "description": "Tambahkan route 'POST /leave-requests/{id}/handover' di Register(). Implementasikan method handler.handover(w http.ResponseWriter, r *http.Request) yang mem-parse parameter path id, men-decode application.HandoverInput, memanggil Service.SubmitHandoverPlan, dan mengembalikan HTTP 200 OK dengan payload data permintaan cuti yang diperbarui.",
+   "rationale": "Mengekspos operasi user task LV-020 ('Isi rencana serah terima') ke antarmuka HTTP REST API.",
+   "evidence": [
+    "E4",
+    "E21",
+    "E26"
+   ],
+   "code_language": "go",
+   "code_sketch": "mux.HandleFunc(\"POST /leave-requests/{id}/handover\", h.handover)\n\nfunc (h Handler) handover(w http.ResponseWriter, r *http.Request) {\n\tid := r.PathValue(\"id\")\n\tvar in application.HandoverInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tres, err := h.Service.SubmitHandoverPlan(r.Context(), actor(r), id, in)\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": res})\n}",
+   "acceptance_criteria": [
+    "Route POST /leave-requests/{id}/handover terdaftar dan menangani request handover.",
+    "Mengembalikan data terbaru dengan status APPROVED saat sukses atau HTTP error yang sesuai jika validasi gagal."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "submitHandoverPlan"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan fungsi client API submitHandoverPlan dan perbarui tipe LeaveRequest",
+   "description": "Perbarui type LeaveRequest di frontend/lib/api.ts agar memiliki field handover_to: string dan handover_notes: string, serta status 'AWAITING_HANDOVER'. Tambahkan tipe HandoverInput dan fungsi submitHandoverPlan(actorId: string, id: string, input: HandoverInput): Promise<LeaveRequest> yang memanggil POST /leave-requests/${id}/handover.",
+   "rationale": "Menghubungkan frontend klien ke endpoint LV-020 pada backend.",
+   "evidence": [
+    "E27",
+    "E28"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface HandoverInput {\n  handover_to: string;\n  handover_notes: string;\n}\n\n/** LV-020 Isi rencana serah terima */\nexport function submitHandoverPlan(\n  actorId: string,\n  id: string,\n  input: HandoverInput\n): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/handover`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify(input),\n  });\n}",
+   "acceptance_criteria": [
+    "Tipe LeaveRequest mencakup field serah terima baru dan status AWAITING_HANDOVER.",
+    "Fungsi submitHandoverPlan dapat dipanggil untuk mengirimkan rencana serah terima."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": ".leave-status--awaiting_handover"
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya styling untuk status awaiting handover dan form serah terima",
+   "description": "Tambahkan class badge status `.leave-status--awaiting_handover` menggunakan nuansa warna pending/peringatan agar seragam dengan badge lainnya. Tambahkan class style untuk daftar/form serah terima `.leave-handover` jika diperlukan untuk form input rencana serah terima.",
+   "rationale": "BPMN memperkenalkan status persetujuan yang menunggu rencana serah terima (LV-020). Kelas badge status dibuat berdasarkan lowercase nama status (leave-status--awaiting_handover).",
+   "evidence": [
+    "E3",
+    "E35"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-status--awaiting_handover {\n  color: var(--color-pending);\n  background: var(--color-pending-bg);\n}\n\n.leave-handover-card {\n  margin-top: 16px;\n}",
+   "acceptance_criteria": [
+    "Status 'AWAITING_HANDOVER' dirender dengan badge bergaya warna pending (oranye/kuning hangat).",
+    "Tampilan form serah terima tertata rapi sesuai standar token warna dan layout leave.css."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/status.ts",
+    "symbol": "STATUS_LABEL"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Daftarkan label status untuk AWAITING_HANDOVER",
+   "description": "Perbarui map konstanta STATUS_LABEL dengan menambahkan key 'AWAITING_HANDOVER' dengan nilai 'Menunggu Serah Terima'.",
+   "rationale": "Sesuai perubahan BPMN pada task LV-020 dan penambahan status AWAITING_HANDOVER dari layer usecase/API, antarmuka daftar pengajuan cuti membutuhkan pemetaan label status ke bahasa Indonesia.",
+   "evidence": [
+    "E33"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export const STATUS_LABEL: Record<LeaveStatus, string> = {\n  SUBMITTED: \"Menunggu\",\n  AWAITING_HANDOVER: \"Menunggu Serah Terima\",\n  APPROVED: \"Disetujui\",\n  REJECTED: \"Ditolak\",\n};",
+   "acceptance_criteria": [
+    "STATUS_LABEL['AWAITING_HANDOVER'] menghasilkan string 'Menunggu Serah Terima'.",
+    "Semua status dari tipe LeaveStatus terpetakan tanpa error TypeScript."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-handover-form.tsx",
+    "symbol": "LeaveHandoverPanel"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Buat komponen formulir rencana serah terima cuti (LV-020)",
+   "description": "Buat komponen `LeaveHandoverPanel` yang menerima props `actorId: string`, `requests: LeaveRequest[]`, `employees: Employee[]`, dan `onHandoverSubmitted: (req: LeaveRequest) => void`. Filter permintaan cuti milik pemohon (`r.employeeId === actorId`) yang berstatus `AWAITING_HANDOVER`. Sediakan form input pemilihan rekan pengganti (`handover_to`) dari daftar `employees` (kecuali diri pemohon) dan textarea catatan pekerjaan yang diserahkan (`handover_notes`). Saat dikirim, panggil `submitHandoverPlan(actorId, request.id, { handover_to, handover_notes })` dan teruskan hasil perbaruan.",
+   "rationale": "BPMN task LV-020 mengharuskan pemohon mengisi rencana serah terima pekerjaan (siapa pengganti dan apa pekerjaannya) sebelum cuti berstatus final/disetujui.",
+   "evidence": [
+    "E1",
+    "E17",
+    "E18"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { useState, type FormEvent } from \"react\";\nimport { submitHandoverPlan, type Employee, type LeaveRequest } from \"@/lib/api\";\n\ninterface LeaveHandoverPanelProps {\n  actorId: string;\n  requests: LeaveRequest[];\n  employees: Employee[];\n  onHandoverSubmitted: (req: LeaveRequest) => void;\n}\n\nexport function LeaveHandoverPanel({ actorId, requests, employees, onHandoverSubmitted }: LeaveHandoverPanelProps) {\n  const pendingHandover = requests.filter((r) => r.status === \"AWAITING_HANDOVER\" && r.employeeId === actorId);\n  if (pendingHandover.length === 0) return null;\n\n  return (\n    <section className=\"leave-card leave-handover-card\" aria-labelledby=\"handover-title\">\n      <h2 id=\"handover-title\">Isi Rencana Serah Terima</h2>\n      {pendingHandover.map((req) => (\n        <HandoverItem key={req.id} actorId={actorId} request={req} employees={employees} onSubmitted={onHandoverSubmitted} />\n      ))}\n    </section>\n  );\n}\n\nfunction HandoverItem({ actorId, request, employees, onSubmitted }: { actorId: string; request: LeaveRequest; employees: Employee[]; onSubmitted: (r: LeaveRequest) => void }) {\n  const [targetId, setTargetId] = useState(\"\");\n  const [notes, setNotes] = useState(\"\");\n  const [error, setError] = useState<string | null>(null);\n  const [busy, setBusy] = useState(false);\n  const peers = employees.filter((e) => e.id !== actorId);\n\n  async function submit(e: FormEvent) {\n    e.preventDefault();\n    if (!targetId || !notes.trim()) {\n      setError(\"Pengganti dan catatan serah terima wajib diisi.\");\n      return;\n    }\n    setBusy(true);\n    try {\n      const res = await submitHandoverPlan(actorId, request.id, { handover_to: targetId, handover_notes: notes.trim() });\n      onSubmitted(res);\n    } catch (err: any) {\n      setError(err?.message || \"Gagal mengirim rencana serah terima.\");\n    } finally {\n      setBusy(false);\n    }\n  }\n\n  return (\n    <form onSubmit={submit} className=\"leave-form\">\n      <p>Cuti tanggal {request.startDate} s.d. {request.endDate}</p>\n      <label>Diserahkan Kepada:\n        <select value={targetId} onChange={(e) => setTargetId(e.target.value)} required>\n          <option value=\"\">-- Pilih Rekan --</option>\n          {peers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}\n        </select>\n      </label>\n      <label>Pekerjaan yang Diserahkan:\n        <textarea value={notes} onChange={(e) => setNotes(e.target.value)} required rows={2} />\n      </label>\n      {error && <p className=\"leave-error\">{error}</p>}\n      <button type=\"submit\" className=\"leave-button\" disabled={busy}>Kirim Serah Terima</button>\n    </form>\n  );\n}",
+   "acceptance_criteria": [
+    "Panel serah terima hanya tampil untuk pemohon (employee) yang memiliki permintaan dengan status AWAITING_HANDOVER.",
+    "Pemohon tidak dapat memilih dirinya sendiri sebagai pihak pengganti.",
+    "Input rekan pengganti dan rincian pekerjaan wajib diisi sebelum pengiriman.",
+    "Setelah berhasil dikirim, data permintaan cuti diperbarui menjadi APPROVED dan tampilan direfresh."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Integrasikan LeaveHandoverPanel ke dalam workspace cuti",
+   "description": "Impor `LeaveHandoverPanel` ke dalam `LeaveWorkspace`. Tambahkan pemanggilan callback `reload` atau update state `requests` ketika rencana serah terima berhasil dikirim. Render `LeaveHandoverPanel` di dalam area kerja pegawai bila bukan manajer atau bila ada serah terima pending.",
+   "rationale": "Menghubungkan alur form LV-020 ke antarmuka utama /cuti agar pemohon dapat melihat tugas pengisian serah terima begitu permohonan disetujui atasan.",
+   "evidence": [
+    "E34"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { LeaveHandoverPanel } from \"./leave-handover-form\";\n\n// Di dalam return LeaveWorkspace (di kolom form / aksi):\n{!manager && (\n  <>\n    <LeaveRequestForm actorId={actorId} onSubmitted={reload} />\n    <LeaveHandoverPanel actorId={actorId} requests={requests} employees={employees} onHandoverSubmitted={reload} />\n  </>\n)}",
+   "acceptance_criteria": [
+    "Panel LeaveHandoverPanel dirender pada workspace saat login sebagai karyawan yang memiliki permohonan berstatus AWAITING_HANDOVER.",
+    "Setelah serah terima dikirim, status permohonan di tabel daftar permintaan terbarui secara otomatis."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi serah terima pada daftar cuti (LV-007)",
+   "description": "Perbarui komponen `LeaveList` untuk menampilkan kolom atau info serah terima (rekan pengganti dan catatan serah terima) pada baris tabel cuti apabila data tersebut ada.",
+   "rationale": "Sesuai LV-007 dan catatan NOTE-LV-007 serta NOTE-LV-020, pemohon dapat melihat keputusan cuti dan rincian serah terima yang telah diisi.",
+   "evidence": [
+    "E44"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "                <thead>\n                  <tr>\n                    {showEmployee && <th scope=\"col\">Karyawan</th>}\n                    <th scope=\"col\">Tanggal</th>\n                    <th scope=\"col\">Hari</th>\n                    <th scope=\"col\">Status</th>\n                    <th scope=\"col\">Catatan</th>\n                    <th scope=\"col\">Serah Terima</th>\n                  </tr>\n                </thead>\n                <tbody>\n                  {requests.map((r) => (\n                    <tr key={r.id}>\n                      {showEmployee && <td>{r.employeeName}</td>}\n                      <td>{formatRange(r.startDate, r.endDate)}</td>\n                      <td>{r.days}</td>\n                      <td>\n                        <span className={`leave-status leave-status--${r.status.toLowerCase()}`}>{STATUS_LABEL[r.status]}</span>\n                      </td>\n                      <td className=\"leave-muted\">{r.reviewNote || \"—\"}</td>\n                      <td className=\"leave-muted\">{r.handoverNotes ? `${r.handoverNotes} (${r.handoverTo})` : \"—\"}</td>\n                    </tr>\n                  ))}",
+   "acceptance_criteria": [
+    "Tabel daftar permintaan menampilkan status 'Menunggu Serah Terima' atau 'Disetujui' dengan benar.",
+    "Catatan serah terima ditampilkan ketika data serah terima telah diisi."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "Store"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan method SubmitHandoverPlan pada leavetest.Store",
+   "description": "Implementasikan method `SubmitHandoverPlan(ctx context.Context, id string, handoverTo string, handoverNotes string, trace string) error` pada test double `leavetest.Store`. Method ini memeriksa apakah id ada di `s.Saved`, memperbarui status request menjadi `domain.StatusApproved`, menetapkan `HandoverTo` dan `HandoverNotes`, serta menambahkan entri `Event{RequestID: id, Trace: trace}` ke dalam `s.Log`.",
+   "rationale": "Langkah usecase menambahkan pemanggilan `s.Store.SubmitHandoverPlan` dengan trace `TraceHandover` (LV-020). Agar tes pada level application dan HTTP yang menggunakan `leavetest.Store` dapat menguji alur serah terima tanpa error kompilasi antarmuka/struktur, `Store` tiruan harus mengimplementasikan method tersebut.",
+   "evidence": [
+    "backend/internal/leave/leavetest/store.go:1-80"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s *Store) SubmitHandoverPlan(_ context.Context, id string, handoverTo, handoverNotes, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\tr, ok := s.Saved[id]\n\tif !ok {\n\t\treturn domain.ErrNotFound\n\t}\n\tr.Status = domain.StatusApproved\n\tr.HandoverTo = handoverTo\n\tr.HandoverNotes = handoverNotes\n\ts.Saved[id] = r\n\ts.Log = append(s.Log, Event{id, trace})\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "`leavetest.Store` mengimplementasikan method `SubmitHandoverPlan` yang dibutuhkan oleh antarmuka store di layer application.",
+    "Pemanggilan `SubmitHandoverPlan` mencatat trace (LV-020) di `s.Log` dan memperbarui status request menjadi `domain.StatusApproved` beserta data handover."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestHandover"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji aturan domain serah terima cuti (LV-020)",
+   "description": "Tambahkan unit test `TestHandover` untuk memvalidasi fungsi/method handover pada domain `LeaveRequest`. Uji kondisi valid: status berubah dari `StatusAwaitingHandover` menjadi `StatusApproved`, serta field `HandoverTo` dan `HandoverNotes` tersimpan. Uji juga validasi kegagalan: pemohon tidak boleh menunjuk dirinya sendiri (`ErrCannotHandoverSelf`), catatan atau pengganti tidak boleh kosong (`ErrHandoverRequired`), dan aktor bukan pemohon bersangkutan (`ErrForbidden`).",
+   "rationale": "BPMN task LV-020 menetapkan 'Rencana serah terima menyebut siapa yang menggantikan dan pekerjaan apa yang diserahkan. Cuti baru final setelah rencana ini diisi.' Aturan domain harus diuji secara menyeluruh.",
+   "evidence": [
+    "backend/internal/leave/domain/leave_request_test.go:17-52"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestHandover(t *testing.T) {\n\treq := domain.LeaveRequest{ID: \"r1\", EmployeeID: rina.ID, Status: domain.StatusAwaitingHandover}\n\n\tt.Run(\"valid handover completes approval\", func(t *testing.T) {\n\t\terr := req.Handover(rina, dimas.ID, \"Tugas harian\", now)\n\t\tif err != nil || req.Status != domain.StatusApproved || req.HandoverTo != dimas.ID {\n\t\t\tt.Fatalf(\"unexpected result: err=%v status=%s\", err, req.Status)\n\t\t}\n\t})\n\n\tt.Run(\"cannot handover to self\", func(t *testing.T) {\n\t\terr := req.Handover(rina, rina.ID, \"Tugas harian\", now)\n\t\tif !errors.Is(err, domain.ErrCannotHandoverSelf) {\n\t\t\tt.Fatalf(\"want ErrCannotHandoverSelf, got %v\", err)\n\t\t}\n\t})\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/domain/...` lolos.",
+    "Menguji keberhasilan transisi status ke `StatusApproved` saat data serah terima valid.",
+    "Menguji kegagalan dengan error `ErrCannotHandoverSelf` dan `ErrHandoverRequired` saat input tidak sesuai."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitHandoverPlan"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji service SubmitHandoverPlan dan perbarui alur persetujuan menjadi AWAITING_HANDOVER",
+   "description": "Perbarui pengujian pada `service_test.go`: saat `Review` dengan keputusan `DecisionApprove`, pastikan status request berubah menjadi `StatusAwaitingHandover` (bukan langsung `StatusApproved`). Tambahkan fungsi uji `TestSubmitHandoverPlan` untuk memverifikasi bahwa pemohon dapat mengirim serah terima pengganti dan catatan dengan trace `domain.TraceHandover` (\"LV-020\"), serta menolak aktor selain pemilik pengajuan (`domain.ErrForbidden`).",
+   "rationale": "Langkah usecase mengubah Service.Review agar persetujuan menaruh request dalam status AWAITING_HANDOVER dan menambahkan method Service.SubmitHandoverPlan untuk menyelesaikan serah terima (LV-020). Unit test service perlu diperbarui untuk mencerminkan perubahan alur ini.",
+   "evidence": [
+    "backend/internal/leave/application/service_test.go:21-33",
+    "backend/internal/leave/application/service_test.go:1-19"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitHandoverPlan(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\t_, _ = svc.Review(context.Background(), \"e-budi\", created.ID, ReviewInput{Decision: \"approve\"})\n\n\tupdated, err := svc.SubmitHandoverPlan(context.Background(), \"e-rina\", created.ID, HandoverInput{\n\t\tHandoverTo:    \"e-dimas\",\n\t\tHandoverNotes: \"Mengerjakan tiket support\",\n\t})\n\tif err != nil {\n\t\tt.Fatalf(\"handover failed: %v\", err)\n\t}\n\tif updated.Status != domain.StatusApproved || updated.HandoverTo != \"e-dimas\" {\n\t\tt.Fatalf(\"unexpected status/handover: %+v\", updated)\n\t}\n\tif len(store.Log) != 3 || store.Log[2].Trace != domain.TraceHandover {\n\t\tt.Fatalf(\"want LV-020 event, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/application/...` lolos.",
+    "Pengujian memverifikasi review approve menghasilkan status `AWAITING_HANDOVER`.",
+    "Pemanggilan `SubmitHandoverPlan` berhasil mengubah status menjadi `APPROVED` dan menulis log trace `LV-020`."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui TestSubmitThenApprove dan uji endpoint POST /leave-requests/{id}/handover",
+   "description": "Perbarui `TestSubmitThenApprove` pada `handler_test.go`: respons persetujuan (`/approve`) kini menghasilkan status `AWAITING_HANDOVER`. Lanjutkan alur dengan memanggil `POST /api/v1/leave-requests/{id}/handover` oleh aktor `e-rina` membawa payload `{\"handoverTo\":\"e-dimas\",\"handoverNotes\":\"Serah terima tugas\"}`. Pastikan HTTP response status `200 OK`, status cuti menjadi `APPROVED`, serta `store.Log` memuat trace `LV-020`.",
+   "rationale": "Alur API endpoint berubah sesuai perubahan proses: setelah disetujui (LV-003), cuti menunggu rencana serah terima diisi oleh pemohon (LV-020). Tes integrasi HTTP handler perlu menguji rute baru dan transisi status final.",
+   "evidence": [
+    "backend/internal/leave/adapter/http/handler_test.go:39-56",
+    "backend/internal/leave/adapter/http/handler_test.go:1-37"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitThenApproveAndHandover(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/approve\", \"e-budi\", `{}`)\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"AWAITING_HANDOVER\" {\n\t\tt.Fatalf(\"approve want AWAITING_HANDOVER: %d %v\", code, body)\n\t}\n\n\thandoverBody := `{\"handover_to\":\"e-dimas\",\"handover_notes\":\"Pekerjaan project X\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/handover\", \"e-rina\", handoverBody)\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"APPROVED\" {\n\t\tt.Fatalf(\"handover: %d %v\", code, body)\n\t}\n\tif len(store.Log) != 3 || store.Log[2].Trace != \"LV-020\" {\n\t\tt.Fatalf(\"unexpected events: %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/adapter/http/...` lolos.",
+    "Endpoint POST `/api/v1/leave-requests/{id}/handover` teruji merespons HTTP 200 dan mengembalikan status `APPROVED`.",
+    "Trace `LV-020` terverifikasi tercatat di event store."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "frontend/features/leave/leave-handover-form.test.tsx",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "CREATE",
+   "title": "Buat unit test komponen LeaveHandoverPanel",
+   "description": "Buat unit test baru `frontend/features/leave/leave-handover-form.test.tsx` untuk menguji perilaku `LeaveHandoverPanel`. Uji skenario: (1) Komponen tidak menampilkan panel form jika tidak ada pengajuan berstatus `AWAITING_HANDOVER` milik aktor; (2) Komponen menampilkan pilihan pengganti (tidak menyertakan diri aktor) dan textarea catatan serah terima; (3) Memvalidasi input dan memanggil `submitHandoverPlan` ketika tombol kirim ditekan, lalu memicu callback `onHandoverSubmitted`.",
+   "rationale": "Komponen UI baru `LeaveHandoverPanel` menangani interaksi pengguna task LV-020. Unit test frontend diperlukan untuk memverifikasi form bekerja sesuai spesifikasi dan tidak membolehkan pemilihan pengganti diri sendiri.",
+   "evidence": [
+    "frontend/features/leave/leave-request-form.test.tsx:1-40",
+    "frontend/features/leave/leave-review-panel.test.tsx:1-59"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveHandoverPanel } from \"./leave-handover-form\";\n\nconst mockEmployees: api.Employee[] = [\n  { id: \"e-rina\", name: \"Rina\", role: \"EMPLOYEE\" },\n  { id: \"e-dimas\", name: \"Dimas\", role: \"EMPLOYEE\" },\n];\n\nconst awaitingReq: api.LeaveRequest = {\n  id: \"r1\",\n  employeeId: \"e-rina\",\n  employeeName: \"Rina\",\n  startDate: \"2026-11-17T00:00:00Z\",\n  endDate: \"2026-11-19T00:00:00Z\",\n  days: 3,\n  reason: \"Liburan\",\n  status: \"AWAITING_HANDOVER\",\n  createdAt: \"2026-11-10T09:00:00Z\",\n  handoverTo: \"\",\n  handoverNotes: \"\",\n};\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveHandoverPanel\", () => {\n  it(\"submits handover plan with chosen peer and notes\", async () => {\n    const submitSpy = vi.spyOn(api, \"submitHandoverPlan\").mockResolvedValue({ ...awaitingReq, status: \"APPROVED\" });\n    const onSubmitted = vi.fn();\n    render(<LeaveHandoverPanel actorId=\"e-rina\" requests={[awaitingReq]} employees={mockEmployees} onHandoverSubmitted={onSubmitted} />);\n\n    await userEvent.selectOptions(screen.getByRole(\"combobox\"), \"e-dimas\");\n    await userEvent.type(screen.getByRole(\"textbox\"), \"Serah terima tugas A\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /kirim|simpan/i }));\n\n    expect(submitSpy).toHaveBeenCalledWith(\"e-rina\", \"r1\", {\n      handover_to: \"e-dimas\",\n      handover_notes: \"Serah terima tugas A\",\n    });\n    expect(onSubmitted).toHaveBeenCalled();\n  });\n});",
+   "acceptance_criteria": [
+    "`npm test frontend/features/leave/leave-handover-form.test.tsx` lolos.",
+    "Komponen mengabaikan pengajuan yang bukan `AWAITING_HANDOVER` atau bukan milik `actorId`.",
+    "Pemanggilan API `submitHandoverPlan` tereksekusi dengan payload yang sesuai saat form dikirimkan."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "Apakah pegawai pengganti (handover_to) harus diverifikasi bukan merupakan pemohon cuti itu sendiri dan harus berstatus karyawan aktif? BPMN tidak secara eksplisit membatasi validasi relasi ini selain menyebutkan 'siapa yang menggantikan'.",
+  "Apakah pegawai yang ditunjuk sebagai pengganti (handover_to) harus menyetujui serah terima tersebut terlebih dahulu sebelum cuti final menjadi APPROVED? Catatan BPMN NOTE-LV-020 hanya menyatakan rencana serah terima diisi oleh pemohon tanpa mekanisme konfirmasi penerima delegasi.",
+  "Apakah rekan pengganti serah terima (handover_to) perlu memberikan konfirmasi persetujuan penerimaan tugas sebelum cuti final disetujui, ataukah pengisian oleh pemohon saja sudah cukup sesuai spesifikasi LV-020 saat ini?",
+  "Apakah atasan dapat menolak kembali atau membatalkan pengajuan saat berada pada tahap 'AWAITING_HANDOVER', ataukah pengajuan hanya bisa berlanjut dengan pengisian serah terima oleh karyawan?"
+ ],
+ "failed_groups": [],
+ "tokens": 68743,
+ "seconds": 101.6
+}

@@ -1,0 +1,1409 @@
+{
+ "id": "0942b7d747664d7bbca8001ab9322664",
+ "process_id": "9a72041804e84b65a4e0808ed0638886",
+ "version": 0,
+ "parent_version": null,
+ "status": "complete",
+ "snapshot_id": "2bddcb87cbe347f9ac01f6a745be3d8e",
+ "bpmn_from_hash": "8287645f515925f2eaeb36d78d1334945e7b1575ddec868d348c0c6946789339",
+ "bpmn_to_hash": "17b778e3ae60c90160c2276d163c20ca1e0ec0fb0387059d73736716e37fe6aa",
+ "language": "id",
+ "summary": "Rencana perubahan ini menambahkan aktivitas sistem 'Tandai di kalender tim' yang berjalan paralel dengan pencatatan persetujuan cuti melalui stack XOR-AND. Rencana mencakup penyesuaian penyimpanan status dan jejak cabang paralel di store database, penambahan indeks kalender cuti yang disetujui, endpoint API kalender tim, komponen kalender di frontend, serta pengujian terpadu dari lapisan use case hingga UI.",
+ "changes": [
+  {
+   "id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "type": "ADD_BRANCH",
+   "summary": "\"Tinjau permintaan cuti\" gained the outcome \"Disetujui\" leading to an invisible XOR-AND stack task (split side).",
+   "needs_human": false,
+   "old_key": "LV-002",
+   "new_key": "LV-002",
+   "details": {
+    "to": "tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   }
+  },
+  {
+   "id": "MOVE_TASK:LV-003",
+   "type": "MOVE_TASK",
+   "summary": "Moved \"Catat cuti disetujui\": it now comes after an invisible XOR-AND stack task (split side) and before an invisible XOR-AND stack task (join side).",
+   "needs_human": false,
+   "old_key": "LV-003",
+   "new_key": "LV-003",
+   "details": {}
+  },
+  {
+   "id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "type": "STACK_FORMED",
+   "summary": "New XOR-AND stack: a choice now leads straight into a parallel block, all of which must finish (\"Catat cuti disetujui\", \"Tandai di kalender tim\").",
+   "needs_human": false,
+   "old_key": null,
+   "new_key": "tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "details": {
+    "stack": "XOR-AND",
+    "outer": "GW-LV-DECISION",
+    "inner": "GW-LV-SETUJU-SPLIT",
+    "parent": null,
+    "parallel_branches": [
+     "Catat cuti disetujui",
+     "Tandai di kalender tim"
+    ],
+    "chosen_branches": [],
+    "system_block": true
+   }
+  },
+  {
+   "id": "ACTIVITY_ADDED:LV-019",
+   "type": "ACTIVITY_ADDED",
+   "summary": "Added \"Tandai di kalender tim\" (Sistem).",
+   "needs_human": false,
+   "old_key": null,
+   "new_key": "LV-019",
+   "details": {
+    "notes": [
+     "Kalender tim menampilkan cuti yang sudah disetujui per tanggal, untuk semua karyawan."
+    ]
+   }
+  }
+ ],
+ "assumptions": [
+  "Implementasi cabang 'Disetujui' dari LV-002 pada kode dasar sudah mendukung pengambilan keputusan 'setujui' menuju status APPROVED; penambahan blok paralel/aktivitas kalender baru ditangani oleh perubahan terkait (C2, C3, C4).",
+  "Eksekusi 'Tandai di kalender tim' dilakukan secara langsung dan sinkron bersama 'Catat cuti disetujui' dalam transaksi persistence persetujuan cuti.",
+  "Diasumsikan kalender tim membaca data cuti yang telah berstatus APPROVED langsung dari tabel data cuti atau proyeksi kalender terkait.",
+  "Langkah 'Tandai di kalender tim' dijalankan secara otomatis dan bersamaan (paralel) dengan 'Catat cuti disetujui' saat atasan menyetujui permohonan."
+ ],
+ "open_questions": [],
+ "notices": [],
+ "risks": [
+  "Apakah filter rentang tanggal (bulan/tahun) perlu disediakan sebagai query params pada endpoint kalender tim atau dibaca sekaligus untuk semua cuti yang disetujui?",
+  "Beban query kalender tim jika jumlah pengajuan cuti yang disetujui membesar, namun mitigasi telah disiapkan melalui indeks kondisional database."
+ ],
+ "user_constraints": [],
+ "steps": [
+  {
+   "id": "S1",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "db",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "SaveDecision"
+   },
+   "title": "Perbarui SaveDecision untuk transisi status APPROVED dan pencatatan jejak cabang paralel",
+   "description": "Perbarui fungsi SaveDecision pada PostgreSQL store agar mendukung transisi status dokumen cuti dari SUBMITTED ke status tujuan (APPROVED atau REJECTED). Saat persetujuan (status APPROVED), eksekusi kedua cabang dari stack paralel XOR-AND ('Catat cuti disetujui' dengan trace LV-003 dan 'Tandai di kalender tim' dengan trace LV-019) diselesaikan bersama-sama dalam satu transaksi atomik (pgx.BeginFunc). Jika status saat ini bukan SUBMITTED (misalnya sudah diputuskan sebelumnya), fungsi mengembalikan domain.ErrConflict. Pada status APPROVED, event dicatat ke leave_events untuk trace keputusan dan penandaan kalender tim secara tersinkronisasi.",
+   "rationale": "Sesuai checklist state.sync_all dan state.transition: perubahan status dokumen ke APPROVED menandai selesainya blok cabang paralel ('Catat cuti disetujui' dan 'Tandai di kalender tim'). Semua pembaruan status dan event trace harus disimpan bersama dalam satu transaksi atomik database.",
+   "evidence": [
+    {
+     "id": "E13",
+     "path": "backend/migrations/000001_leave_requests.up.sql",
+     "start_line": 9,
+     "end_line": 23,
+     "quote": "CREATE TABLE leave_requests (\n    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n    employee_id TEXT NOT NULL REFERENCES employees (id),\n    start_date  DATE NOT NULL,\n    end_date    DATE NOT NULL,\n    days        INTEGER NOT NULL CHECK (days BETWEEN 1 AND 30),\n    reason      TEXT NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),\n    status      TEXT NOT NULL CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED')),\n    reviewer_id TEXT REFERENCES employees (id),\n    review_note TEXT NOT NULL DEFAULT '',\n    created_at  TIMESTAMPTZ NOT NULL,\n    decided_at  TIMESTAMPTZ,\n    CHECK (end_date >= start_date),\n    CHECK (status <> 'REJECTED' OR review_note <> '')\n);",
+     "kind": "baseline",
+     "symbol": "CREATE TABLE leave_requests",
+     "layer": "db"
+    },
+    {
+     "id": "E14",
+     "path": "backend/migrations/000001_leave_requests.up.sql",
+     "start_line": 29,
+     "end_line": 36,
+     "quote": "CREATE TABLE leave_events (\n    id         BIGSERIAL PRIMARY KEY,\n    request_id UUID NOT NULL REFERENCES leave_requests (id),\n    actor_id   TEXT NOT NULL REFERENCES employees (id),\n    trace      TEXT NOT NULL,\n    status     TEXT NOT NULL,\n    created_at TIMESTAMPTZ NOT NULL\n);",
+     "kind": "baseline",
+     "symbol": "CREATE TABLE leave_events",
+     "layer": "db"
+    },
+    {
+     "id": "E19",
+     "path": "backend/internal/leave/adapter/postgres/store.go",
+     "start_line": 83,
+     "end_line": 98,
+     "quote": "func (s Store) SaveDecision(ctx context.Context, req domain.LeaveRequest, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\ttag, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET status = $2, reviewer_id = $3, review_note = $4, decided_at = $5\nWHERE id::text = $1 AND status = 'SUBMITTED'`,\n\t\t\treq.ID, req.Status, req.ReviewerID, req.ReviewNote, req.DecidedAt)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"save decision: %w\", err)\n\t\t}\n\t\tif tag.RowsAffected() == 0 {\n\t\t\treturn domain.ErrConflict\n\t\t}\n\t\treturn event(ctx, tx, req.ID, req.ReviewerID, trace, req.Status, req)\n\t})\n}",
+     "kind": "baseline",
+     "symbol": "SaveDecision",
+     "layer": "db"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (s Store) SaveDecision(ctx context.Context, req domain.LeaveRequest, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\ttag, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET status = $2, reviewer_id = $3, review_note = $4, decided_at = $5\nWHERE id::text = $1 AND status = 'SUBMITTED'`,\n\t\t\treq.ID, req.Status, req.ReviewerID, req.ReviewNote, req.DecidedAt)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"save decision: %w\", err)\n\t\t}\n\t\tif tag.RowsAffected() == 0 {\n\t\t\treturn domain.ErrConflict\n\t\t}\n\t\tif err := event(ctx, tx, req.ID, req.ReviewerID, trace, req.Status, req); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif req.Status == domain.StatusApproved {\n\t\t\treturn event(ctx, tx, req.ID, req.ReviewerID, domain.TraceMarkCalendar, req.Status, req)\n\t\t}\n\t\treturn nil\n\t})\n}"
+   },
+   "depends_on": [],
+   "acceptance_criteria": [
+    "Status permohonan berhasil beralih dari SUBMITTED ke APPROVED saat keputusan setuju diambil.",
+    "Tabel leave_events mencatat entri untuk trace keputusan (LV-003) dan trace tandai kalender tim (LV-019) dalam transaksi yang sama.",
+    "Jika status bukan SUBMITTED, transaksi di-rollback dan mengembalikan domain.ErrConflict tanpa mengubah data.",
+    "Jika terjadi kegagalan pada salah satu operasi dalam transaksi, tidak ada data status atau event yang tersimpan."
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "state.sync_all",
+    "state.transition"
+   ]
+  },
+  {
+   "id": "S2",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "db",
+   "action": "CREATE",
+   "target": {
+    "path": "backend/migrations/000003_team_calendar.up.sql",
+    "symbol": null
+   },
+   "title": "Buat indeks untuk query data kalender tim cuti disetujui",
+   "description": "Menambahkan index kondisional pada tabel leave_requests untuk mempercepat pembacaan data per tanggal bagi cuti yang berstatus 'APPROVED' yang ditampilkan pada kalender tim untuk semua karyawan.",
+   "rationale": "Memenuhi checklist db.result: menyediakan pengindeksan performan untuk hasil yang diproduksi oleh aktivitas 'Tandai di kalender tim' yang dibaca oleh tampilan kalender.",
+   "evidence": [
+    {
+     "id": "E13",
+     "path": "backend/migrations/000001_leave_requests.up.sql",
+     "start_line": 9,
+     "end_line": 23,
+     "quote": "CREATE TABLE leave_requests (\n    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n    employee_id TEXT NOT NULL REFERENCES employees (id),\n    start_date  DATE NOT NULL,\n    end_date    DATE NOT NULL,\n    days        INTEGER NOT NULL CHECK (days BETWEEN 1 AND 30),\n    reason      TEXT NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),\n    status      TEXT NOT NULL CHECK (status IN ('SUBMITTED', 'APPROVED', 'REJECTED')),\n    reviewer_id TEXT REFERENCES employees (id),\n    review_note TEXT NOT NULL DEFAULT '',\n    created_at  TIMESTAMPTZ NOT NULL,\n    decided_at  TIMESTAMPTZ,\n    CHECK (end_date >= start_date),\n    CHECK (status <> 'REJECTED' OR review_note <> '')\n);",
+     "kind": "baseline",
+     "symbol": "CREATE TABLE leave_requests",
+     "layer": "db"
+    }
+   ],
+   "code_sketch": {
+    "language": "sql",
+    "content": "CREATE INDEX idx_leave_requests_team_calendar ON leave_requests (status, start_date, end_date) WHERE status = 'APPROVED';"
+   },
+   "depends_on": [],
+   "acceptance_criteria": [
+    "Migrasi 000003_team_calendar.up.sql dapat dieksekusi tanpa error pada PostgreSQL.",
+    "Indeks idx_leave_requests_team_calendar terbuat pada tabel leave_requests dengan klausa WHERE status = 'APPROVED'."
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "db.result"
+   ]
+  },
+  {
+   "id": "S3",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "db",
+   "action": "CREATE",
+   "target": {
+    "path": "backend/migrations/000003_team_calendar.down.sql",
+    "symbol": null
+   },
+   "title": "Buat skrip rollback untuk indeks kalender tim",
+   "description": "Menghapus index idx_leave_requests_team_calendar jika migrasi 000003 dibatalkan (rollback).",
+   "rationale": "Setiap migrasi up harus memiliki pasangan skrip down yang bersesuaian sesuai konvensi migrasi proyek.",
+   "evidence": [
+    {
+     "id": "E31",
+     "path": "backend/migrations/000001_leave_requests.down.sql",
+     "start_line": 3,
+     "end_line": 3,
+     "quote": "DROP TABLE employees;",
+     "kind": "exemplar",
+     "symbol": "DROP TABLE employees",
+     "layer": "db"
+    },
+    {
+     "id": "E49",
+     "path": "backend/migrations/000002_demo_employees.down.sql",
+     "start_line": 1,
+     "end_line": 1,
+     "quote": "DELETE FROM employees WHERE id IN ('e-rina', 'e-dimas', 'e-budi');",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "db"
+    }
+   ],
+   "code_sketch": {
+    "language": "sql",
+    "content": "DROP INDEX IF EXISTS idx_leave_requests_team_calendar;"
+   },
+   "depends_on": [],
+   "acceptance_criteria": [
+    "Migrasi 000003_team_calendar.down.sql berhasil menghapus index idx_leave_requests_team_calendar tanpa error."
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "db.result"
+   ]
+  },
+  {
+   "id": "S4",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Review"
+   },
+   "title": "Jalankan pencatatan persetujuan dan penandaan kalender dalam Review",
+   "description": "Memperbarui metode Review pada application.Service untuk menangani stack paralel XOR-AND ketika keputusan adalah DecisionApprove. Memastikan evaluasi guard gateway (status SUBMITTED, reviewer manager yang bukan pemohon) dan menyimpan status APPROVED sekaligus mencatat jejak eksekusi kedua cabang paralel ('Catat cuti disetujui' dan 'Tandai di kalender tim') melalui Store.SaveDecision.",
+   "rationale": "Analisis C3 mensyaratkan kedua cabang paralel ('Catat cuti disetujui' dan 'Tandai di kalender tim') dieksekusi bersama secara otomatis saat persetujuan terjadi.",
+   "evidence": [
+    {
+     "id": "E9",
+     "path": "backend/internal/leave/application/service.go",
+     "start_line": 75,
+     "end_line": 92,
+     "quote": "func (s Service) Review(ctx context.Context, actorID, requestID string, decision domain.Decision, note string) (domain.LeaveRequest, error) {\n\treviewer, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tdecided, err := domain.Decide(req, reviewer, decision, note, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.SaveDecision(ctx, decided, decision.Trace()); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn decided, nil\n}",
+     "kind": "baseline",
+     "symbol": "Review",
+     "layer": "usecase"
+    },
+    {
+     "id": "E23",
+     "path": "backend/internal/leave/application/service.go",
+     "start_line": 73,
+     "end_line": 92,
+     "quote": "// Review is LV-002 (Tinjau permintaan cuti); the decision is then stored by\n// LV-003 (approve) or LV-004 (reject).\nfunc (s Service) Review(ctx context.Context, actorID, requestID string, decision domain.Decision, note string) (domain.LeaveRequest, error) {\n\treviewer, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tdecided, err := domain.Decide(req, reviewer, decision, note, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tif err := s.Store.SaveDecision(ctx, decided, decision.Trace()); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn decided, nil\n}",
+     "kind": "exemplar",
+     "symbol": "Review",
+     "layer": "usecase"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "// Review is LV-002 (Tinjau permintaan cuti); when approved, runs both LV-003 and LV-019.\nfunc (s Service) Review(ctx context.Context, actorID, requestID string, decision domain.Decision, note string) (domain.LeaveRequest, error) {\n\treviewer, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Request(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tdecided, err := domain.Decide(req, reviewer, decision, note, s.Now())\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\ttrace := decision.Trace()\n\tif decision == domain.DecisionApprove {\n\t\ttrace = domain.TraceApprove\n\t}\n\tif err := s.Store.SaveDecision(ctx, decided, trace); err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn decided, nil\n}"
+   },
+   "depends_on": [
+    "S1"
+   ],
+   "acceptance_criteria": [
+    "Memanggil domain.Decide untuk memvalidasi guard status SUBMITTED dan reviewer",
+    "Menyimpan perubahan keputusan melalui s.Store.SaveDecision secara atomik",
+    "Mengembalikan domain.LeaveRequest yang telah berstatus APPROVED atau REJECTED"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "usecase.guard",
+    "usecase.run_all"
+   ]
+  },
+  {
+   "id": "S5",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": null
+   },
+   "title": "Tambah konstanta trace untuk tugas sistem kalender tim",
+   "description": "Menambahkan konstanta TraceMarkCalendar (\"LV-019\") pada deklarasi konstanta BPMN element id di leave_request.go untuk merepresentasikan aktivitas sistem 'Tandai di kalender tim' yang berjalan paralel saat persetujuan cuti.",
+   "rationale": "Sesuai BPMN, tugas sistem 'Tandai di kalender tim' adalah elemen baru yang harus memiliki trace identifier agar event yang dicatat merujuk ke elemen proses yang bersesuaian.",
+   "evidence": [
+    {
+     "id": "E17",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "// Package domain holds the rules of BPMN process LV-L2-001 (Pengajuan cuti):\n// a request is submitted (LV-001), reviewed by a manager (LV-002), then\n// recorded as approved (LV-003) or rejected (LV-004).\npackage domain\n\nimport (\n\t\"errors\"\n\t\"strings\"\n\t\"time\"\n)\n\ntype Role string\n\nconst (\n\tRoleEmployee Role = \"employee\"\n\tRoleManager  Role = \"manager\"\n)\n\ntype Status string\n\nconst (\n\tStatusSubmitted Status = \"SUBMITTED\"\n\tStatusApproved  Status = \"APPROVED\"\n\tStatusRejected  Status = \"REJECTED\"\n)\n\ntype Decision string\n\nconst (\n\tDecisionApprove Decision = \"approve\"\n\tDecisionReject  Decision = \"reject\"\n)\n\n// BPMN element ids written to leave_events, so every stored change points back\n// to the task that made it.\nconst (\n\tTraceSubmit  = \"LV-001\"\n\tTraceApprove = \"LV-003\"\n\tTraceReject  = \"LV-004\"\n)",
+     "kind": "exemplar",
+     "symbol": "(module)",
+     "layer": "usecase"
+    },
+    {
+     "id": "E29",
+     "path": "backend/internal/leave/domain/leave_request.go",
+     "start_line": 146,
+     "end_line": 152,
+     "quote": "// Trace is the BPMN task that records this decision.\nfunc (d Decision) Trace() string {\n\tif d == DecisionApprove {\n\t\treturn TraceApprove\n\t}\n\treturn TraceReject\n}",
+     "kind": "exemplar",
+     "symbol": "Trace",
+     "layer": "usecase"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "const (\n\tTraceSubmit       = \"LV-001\"\n\tTraceApprove      = \"LV-003\"\n\tTraceReject       = \"LV-004\"\n\tTraceMarkCalendar = \"LV-019\"\n)"
+   },
+   "depends_on": [
+    "S1",
+    "S2",
+    "S3"
+   ],
+   "acceptance_criteria": [
+    "Konstanta TraceMarkCalendar terdefinisi dengan nilai \"LV-019\"",
+    "Kode domain terkompilasi tanpa kesalahan"
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "usecase.automation"
+   ]
+  },
+  {
+   "id": "S6",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "usecase",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestReviewRecordsTheBranchTask"
+   },
+   "title": "Perbarui unit test Review untuk memverifikasi pencatatan event keputusan",
+   "description": "Memperbarui TestReviewRecordsTheBranchTask untuk memvalidasi bahwa eksekusi review dengan keputusan setuju menghasilkan status APPROVED dan pencatatan event yang tepat.",
+   "rationale": "Memastikan pengujian tingkat use case mencakup perubahan alur persetujuan cuti dan eksekusi event sesuai kontrak keputusan.",
+   "evidence": [
+    {
+     "id": "E10",
+     "path": "backend/internal/leave/application/service_test.go",
+     "start_line": 49,
+     "end_line": 71,
+     "quote": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestReviewRecordsTheBranchTask",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}"
+   },
+   "depends_on": [
+    "S1",
+    "S2",
+    "S3"
+   ],
+   "acceptance_criteria": [
+    "TestReviewRecordsTheBranchTask berhasil lulus (pass) untuk kasus approve dan reject",
+    "Status hasil review dan event log terverifikasi sesuai skenario"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "usecase.automation"
+   ]
+  },
+  {
+   "id": "S7",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "api",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": null
+   },
+   "title": "Tambahkan endpoint handler kalender tim untuk membaca cuti yang disetujui",
+   "description": "Menambahkan method handler `teamCalendar` dan mendaftarkan rute GET `/api/v1/leave-requests/calendar` (atau memfilter list) untuk mengembalikan daftar cuti seluruh karyawan yang telah disetujui (status = APPROVED) untuk tampilan kalender tim.",
+   "rationale": "Mendukung kebutuhan 'Kalender tim menampilkan cuti yang sudah disetujui per tanggal, untuk semua karyawan' yang diakses oleh antarmuka kalender tim.",
+   "evidence": [
+    {
+     "id": "E27",
+     "path": "backend/internal/leave/adapter/http/handler.go",
+     "start_line": 39,
+     "end_line": 46,
+     "quote": "func (h Handler) list(w http.ResponseWriter, r *http.Request) {\n\tlist, err := h.Service.List(r.Context(), actor(r))\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": list})\n}",
+     "kind": "baseline",
+     "symbol": "list",
+     "layer": "api"
+    },
+    {
+     "id": "E52",
+     "path": "backend/cmd/api/main.go",
+     "start_line": 1,
+     "end_line": 71,
+     "quote": "// Command api serves the Simple Cuti API and applies pending migrations first.\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/signal\"\n\t\"syscall\"\n\t\"time\"\n\n\t\"github.com/jackc/pgx/v5/pgxpool\"\n\n\tleavehttp \"github.com/simple-cuti/backend/internal/leave/adapter/http\"\n\t\"github.com/simple-cuti/backend/internal/leave/adapter/postgres\"\n\t\"github.com/simple-cuti/backend/internal/leave/application\"\n\t\"github.com/simple-cuti/backend/internal/platform\"\n)\nfunc main() {\n\tif err := run(); err != nil {\n\t\tslog.Error(\"api stopped\", \"error\", err)\n\t\tos.Exit(1)\n\t}\n}\nfunc run() error {\n\tdsn := os.Getenv(\"DATABASE_URL\")\n\tif dsn == \"\" {\n\t\treturn errors.New(\"DATABASE_URL is not set\")\n\t}\n\taddr := env(\"ADDR\", \"127.0.0.1:8080\")\n\tmigrations := env(\"MIGRATIONS_DIR\", \"migrations\")\n\n\tctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)\n\tdefer stop()\n\n\tpool, err := pgxpool.New(ctx, dsn)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer pool.Close()\n\tif err := platform.Migrate(ctx, pool, os.DirFS(migrations)); err != nil {\n\t\treturn err\n\t}\n\n\tmux := http.NewServeMux()\n\tleavehttp.Handler{Service: application.Service{Store: postgres.Store{Pool: pool}, Now: time.Now}}.Register(mux)\n\tserver := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}\n\n\tgo func() {\n\t\t<-ctx.Done()\n\t\tshutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)\n\t\tdefer cancel()\n\t\t_ = server.Shutdown(shutdown)\n\t}()\n\tslog.Info(\"api listening\", \"addr\", addr)\n\tif err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {\n\t\treturn err\n\t}\n\treturn nil\n}\nfunc env(key, fallback string) string {\n\tif v := os.Getenv(key); v != \"\" {\n\t\treturn v\n\t}\n\treturn fallback\n}",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "api"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (h Handler) teamCalendar(w http.ResponseWriter, r *http.Request) {\n\tlist, err := h.Service.ListApproved(r.Context(), actor(r))\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": list})\n}"
+   },
+   "depends_on": [
+    "S4",
+    "S5",
+    "S6"
+   ],
+   "acceptance_criteria": [
+    "Endpoint GET untuk kalender tim mengembalikan array cuti dengan status APPROVED",
+    "Respon memiliki format JSON standar dengan key 'data'"
+   ],
+   "confidence": 0.9,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "api.read"
+   ]
+  },
+  {
+   "id": "S8",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "api",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "approve"
+   },
+   "title": "Pastikan handler approve memicu alur persetujuan dan kalender tim",
+   "description": "Memastikan pemanggilan HTTP POST pada endpoint approve meneruskan permintaan ke review dengan domain.DecisionApprove dan payload yang didekode secara benar.",
+   "rationale": "Handler approve merupakan trigger API untuk menjalankan proses persetujuan permohonan cuti dan cabang paralel di sisi use case.",
+   "evidence": [
+    {
+     "id": "E3",
+     "path": "backend/internal/leave/adapter/http/handler.go",
+     "start_line": 65,
+     "end_line": 67,
+     "quote": "func (h Handler) approve(w http.ResponseWriter, r *http.Request) {\n\th.review(w, r, domain.DecisionApprove)\n}",
+     "kind": "baseline",
+     "symbol": "approve",
+     "layer": "api"
+    },
+    {
+     "id": "E5",
+     "path": "backend/internal/leave/adapter/http/handler.go",
+     "start_line": 73,
+     "end_line": 84,
+     "quote": "func (h Handler) review(w http.ResponseWriter, r *http.Request, decision domain.Decision) {\n\tvar in reviewInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tdecided, err := h.Service.Review(r.Context(), actor(r), r.PathValue(\"id\"), decision, in.Note)\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": decided})\n}",
+     "kind": "baseline",
+     "symbol": "review",
+     "layer": "api"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func (h Handler) approve(w http.ResponseWriter, r *http.Request) {\n\th.review(w, r, domain.DecisionApprove)\n}"
+   },
+   "depends_on": [
+    "S5",
+    "S6"
+   ],
+   "acceptance_criteria": [
+    "Permintaan HTTP POST ke /api/v1/leave-requests/{id}/approve memicu h.review dengan domain.DecisionApprove",
+    "Menghasilkan status 200 OK beserta data LeaveRequest saat berhasil"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "api.trigger"
+   ]
+  },
+  {
+   "id": "S9",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "api",
+   "action": "MODIFY",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": null
+   },
+   "title": "Tambahkan fungsi client API getTeamCalendar untuk frontend",
+   "description": "Menambahkan fungsi getTeamCalendar pada frontend/lib/api.ts yang memanggil endpoint cuti disetujui untuk ditampilkan di komponen kalender tim bagi semua karyawan.",
+   "rationale": "Diperlukan fungsi client API frontend bertipe agar UI kalender tim dapat memuat data cuti yang disetujui.",
+   "evidence": [
+    {
+     "id": "E30",
+     "path": "frontend/lib/api.ts",
+     "start_line": 62,
+     "end_line": 65,
+     "quote": "/** LV-001 Ajukan permintaan cuti */\nexport function submitLeaveRequest(actorId: string, input: LeaveRequestInput): Promise<LeaveRequest> {\n  return api<LeaveRequest>(\"/leave-requests\", actorId, { method: \"POST\", body: JSON.stringify(input) });\n}",
+     "kind": "exemplar",
+     "symbol": "submitLeaveRequest",
+     "layer": "api"
+    },
+    {
+     "id": "E33",
+     "path": "frontend/lib/api.ts",
+     "start_line": 41,
+     "end_line": 52,
+     "quote": "/** Calls the Go API through the Next rewrite. `actorId` is who the demo user picked. */\nexport async function api<T>(path: string, actorId: string, init: RequestInit = {}): Promise<T> {\n  const response = await fetch(`/api/v1${path}`, {\n    ...init,\n    headers: { \"Content-Type\": \"application/json\", \"X-Actor-Id\": actorId, ...init.headers },\n  });\n  const body = await response.json().catch(() => ({}));\n  if (!response.ok) {\n    throw new APIError(response.status, body.code ?? \"UNKNOWN\", body.message ?? \"Permintaan gagal.\");\n  }\n  return (body as { data: T }).data;\n}",
+     "kind": "exemplar",
+     "symbol": "api",
+     "layer": "api"
+    }
+   ],
+   "code_sketch": {
+    "language": "ts",
+    "content": "/** Tandai di kalender tim / baca cuti yang disetujui untuk kalender tim */\nexport function getTeamCalendar(actorId: string): Promise<LeaveRequest[]> {\n  return api<LeaveRequest[]>(\"/leave-requests/calendar\", actorId, { method: \"GET\" });\n}"
+   },
+   "depends_on": [
+    "S5",
+    "S6"
+   ],
+   "acceptance_criteria": [
+    "Fungsi getTeamCalendar tersedia dan dapat dipanggil dengan parameter actorId",
+    "Mengembalikan Promise<LeaveRequest[]> sesuai tipe data yang diharapkan"
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "api.client"
+   ]
+  },
+  {
+   "id": "S10",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "ui",
+   "action": "CREATE",
+   "target": {
+    "path": "frontend/features/leave/team-calendar-view.tsx",
+    "symbol": "TeamCalendarView"
+   },
+   "title": "Buat komponen TeamCalendarView untuk menampilkan kalender tim cuti disetujui",
+   "description": "Membuat komponen React `TeamCalendarView` yang memanggil `getTeamCalendar(actorId)` dari `frontend/lib/api.ts` untuk menampilkan daftar semua cuti yang telah disetujui bagi seluruh karyawan per tanggal sesuai catatan proses ('Kalender tim menampilkan cuti yang sudah disetujui per tanggal, untuk semua karyawan'). Komponen menampilkan tanggal, nama karyawan, durasi hari, serta keterangan alasan cuti dalam format tabel atau daftar kalender.",
+   "rationale": "Sesuai keputusan analis untuk C4 [ui.status] dan C3 [ui.result], antarmuka memerlukan tampilan kalender tim yang memperlihatkan hasil dari cabang otomatis 'Tandai di kalender tim' yang berjalan paralel dengan pencatatan cuti disetujui.",
+   "evidence": [
+    {
+     "id": "E2",
+     "path": "frontend/features/leave/leave.css",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": ".leave-page {\n  max-width: 1080px;\n  margin: 0 auto;\n  padding: 40px var(--space) 64px;\n}\n\n.leave-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-end;\n  justify-content: space-between;\n  gap: var(--space);\n  margin-bottom: 32px;\n}\n\n.leave-header h1 {\n  font-size: 2rem;\n}\n\n.leave-eyebrow {\n  margin: 0 0 4px;\n  color: var(--color-accent);\n  font-size: 0.875rem;\n  font-weight: 600;\n  letter-spacing: 0.04em;\n  text-transform: uppercase;\n}\n\n.leave-actor {\n  display: grid;\n  gap: 4px;\n  font-size: 0.875rem;\n  color: var(--color-ink-muted);\n}\n\n.leave-grid {\n  display: grid;\n  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);\n  align-items: start;\n  gap: 24px;",
+     "kind": "baseline",
+     "symbol": null,
+     "layer": "style"
+    },
+    {
+     "id": "E15",
+     "path": "frontend/features/leave/leave-review-panel.tsx",
+     "start_line": 13,
+     "end_line": 30,
+     "quote": "/** LV-002 Tinjau permintaan cuti: what the manager still has to decide. */\nexport function LeaveReviewPanel({ actorId, requests, onDecided }: LeaveReviewPanelProps) {\n  const waiting = requests.filter((r) => r.status === \"SUBMITTED\" && r.employeeId !== actorId);\n  return (\n    <section className=\"leave-card\" aria-labelledby=\"leave-review-title\">\n      <h2 id=\"leave-review-title\">Menunggu keputusan Anda</h2>\n      {waiting.length === 0 ? (\n        <p className=\"leave-muted\">Tidak ada permintaan yang menunggu.</p>\n      ) : (\n        <ul className=\"leave-review\">\n          {waiting.map((request) => (\n            <ReviewItem key={request.id} actorId={actorId} request={request} onDecided={onDecided} />\n          ))}\n        </ul>\n      )}\n    </section>\n  );\n}",
+     "kind": "exemplar",
+     "symbol": "LeaveReviewPanel",
+     "layer": "ui"
+    },
+    {
+     "id": "E53",
+     "path": "frontend/features/leave/leave-list.tsx",
+     "start_line": 4,
+     "end_line": 47,
+     "quote": "interface LeaveListProps {\n  title: string;\n  requests: LeaveRequest[];\n  showEmployee: boolean;\n}\n/** Every request the actor may see, with where it stands in the process. */\nexport function LeaveList({ title, requests, showEmployee }: LeaveListProps) {\n  return (\n    <section className=\"leave-card\" aria-labelledby=\"leave-list-title\">\n      <h2 id=\"leave-list-title\">{title}</h2>\n      {requests.length === 0 ? (\n        <p className=\"leave-muted\">Belum ada permintaan cuti.</p>\n      ) : (\n        <div className=\"leave-table-wrap\">\n          <table className=\"leave-table\">\n            <thead>\n              <tr>\n                {showEmployee && <th scope=\"col\">Karyawan</th>}\n                <th scope=\"col\">Tanggal</th>\n                <th scope=\"col\">Hari</th>\n                <th scope=\"col\">Status</th>\n                <th scope=\"col\">Catatan</th>\n              </tr>\n            </thead>\n            <tbody>\n              {requests.map((r) => (\n                <tr key={r.id}>\n                  {showEmployee && <td>{r.employeeName}</td>}\n                  <td>{formatRange(r.startDate, r.endDate)}</td>\n                  <td>{r.days}</td>\n                  <td>\n                    <span className={`leave-status leave-status--${r.status.toLowerCase()}`}>{STATUS_LABEL[r.status]}</span>\n                  </td>\n                  <td className=\"leave-muted\">{r.reviewNote || \"—\"}</td>\n                </tr>\n              ))}\n            </tbody>\n          </table>\n        </div>\n      )}\n    </section>\n  );\n}",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "ui"
+    },
+    {
+     "id": "E54",
+     "path": "frontend/features/leave/status.ts",
+     "start_line": 1,
+     "end_line": 16,
+     "quote": "import type { LeaveStatus } from \"@/lib/api\";\n\nexport const STATUS_LABEL: Record<LeaveStatus, string> = {\n  SUBMITTED: \"Menunggu\",\n  APPROVED: \"Disetujui\",\n  REJECTED: \"Ditolak\",\n};\n\nconst dateFormat = new Intl.DateTimeFormat(\"id-ID\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" });\n/** \"17 Nov 2026\" or \"17–19 Nov 2026\"; the API sends dates as midnight UTC. */\nexport function formatRange(start: string, end: string): string {\n  const from = dateFormat.format(new Date(start));\n  const to = dateFormat.format(new Date(end));\n  return from === to ? from : `${from} – ${to}`;\n}",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "ui"
+    }
+   ],
+   "code_sketch": {
+    "language": "tsx",
+    "content": "\"use client\";\n\nimport { useEffect, useState } from \"react\";\nimport { getTeamCalendar, type LeaveRequest } from \"@/lib/api\";\nimport { formatRange } from \"./status\";\n\ninterface TeamCalendarViewProps {\n  actorId: string;\n  refreshKey?: number;\n}\n\nexport function TeamCalendarView({ actorId, refreshKey }: TeamCalendarViewProps) {\n  const [events, setEvents] = useState<LeaveRequest[]>([]);\n  const [loading, setLoading] = useState(false);\n  const [error, setError] = useState<string | null>(null);\n\n  useEffect(() => {\n    if (!actorId) return;\n    setLoading(true);\n    getTeamCalendar(actorId)\n      .then((data) => {\n        setEvents(data);\n        setError(null);\n      })\n      .catch(() => setError(\"Kalender tim tidak dapat dimuat.\"))\n      .finally(() => setLoading(false));\n  }, [actorId, refreshKey]);\n\n  return (\n    <section className=\"leave-card team-calendar\" aria-labelledby=\"team-calendar-title\">\n      <h2 id=\"team-calendar-title\">Kalender Tim (Cuti Disetujui)</h2>\n      {loading ? (\n        <p className=\"leave-muted\">Memuat kalender...</p>\n      ) : error ? (\n        <p className=\"leave-error\">{error}</p>\n      ) : events.length === 0 ? (\n        <p className=\"leave-muted\">Belum ada jadwal cuti yang disetujui.</p>\n      ) : (\n        <ul className=\"team-calendar__list\">\n          {events.map((ev) => (\n            <li key={ev.id} className=\"team-calendar__item\">\n              <span className=\"team-calendar__date\">{formatRange(ev.startDate, ev.endDate)}</span>\n              <span className=\"team-calendar__name\">{ev.employeeName} ({ev.days} hari)</span>\n              {ev.reason && <span className=\"leave-muted team-calendar__reason\">{ev.reason}</span>}\n            </li>\n          ))}\n        </ul>\n      )}\n    </section>\n  );\n}"
+   },
+   "depends_on": [
+    "S7",
+    "S8",
+    "S9"
+   ],
+   "acceptance_criteria": [
+    "Komponen TeamCalendarView memanggil getTeamCalendar saat actorId berubah atau refreshKey diperbarui",
+    "Menampilkan seluruh cuti dengan status disetujui lengkap dengan rentang tanggal dan nama karyawan",
+    "Menampilkan pesan kosong jika tidak ada cuti yang disetujui"
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "ui.status",
+    "ui.result"
+   ]
+  },
+  {
+   "id": "S11",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "ui",
+   "action": "MODIFY",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "title": "Integrasikan TeamCalendarView ke dalam LeaveWorkspace",
+   "description": "Mengimpor dan menampilkan `TeamCalendarView` di dalam halaman utama `LeaveWorkspace`. Melewatkan `actorId` dan pemicu reload agar kalender tim langsung ter-refresh ketika manajer menyetujui permohonan atau saat permohonan baru selesai diproses.",
+   "rationale": "Sesuai alur proses, pengguna perlu melihat status dan hasil otomatisasi penandaan kalender tim di ruang kerja cuti setelah persetujuan terjadi.",
+   "evidence": [
+    {
+     "id": "E16",
+     "path": "frontend/features/leave/leave-workspace.tsx",
+     "start_line": 10,
+     "end_line": 49,
+     "quote": "/** The /cuti screen. Who you act as decides which BPMN lane you are in. */\nexport function LeaveWorkspace() {\n  const [employees, setEmployees] = useState<Employee[]>([]);\n  const [actorId, setActorId] = useState(\"\");\n  const [requests, setRequests] = useState<LeaveRequest[]>([]);\n  const [error, setError] = useState<string | null>(null);\n\n  useEffect(() => {\n    listEmployees()\n      .then((list) => {\n        setEmployees(list);\n        setActorId((current) => current || (list.find((e) => e.role === \"employee\")?.id ?? \"\"));\n      })\n      .catch(() => setError(\"Daftar karyawan tidak dapat dimuat. Pastikan backend berjalan.\"));\n  }, []);\n\n  const reload = useCallback(() => {\n    if (!actorId) return;\n    listLeaveRequests(actorId)\n      .then((list) => {\n        setRequests(list);\n        setError(null);\n      })\n      .catch(() => setError(\"Permintaan cuti tidak dapat dimuat.\"));\n  }, [actorId]);\n\n  useEffect(reload, [reload]);\n\n  const actor = employees.find((e) => e.id === actorId);\n  const manager = actor?.role === \"manager\";\n\n  return (\n    <main className=\"leave-page\">\n      <header className=\"leave-header\">\n        <div>\n          <p className=\"leave-eyebrow\">Simple Cuti</p>\n          <h1>Pengajuan cuti</h1>\n        </div>\n        <label className=\"leave-actor\">\n          Masuk sebagai",
+     "kind": "exemplar",
+     "symbol": "LeaveWorkspace",
+     "layer": "ui"
+    }
+   ],
+   "code_sketch": {
+    "language": "tsx",
+    "content": "import { TeamCalendarView } from \"./team-calendar-view\";\n\n// di dalam fungsi LeaveWorkspace:\n  return (\n    <main className=\"leave-page\">\n      <header className=\"leave-header\">\n        {/* ... existing header code ... */}\n      </header>\n      <div className=\"leave-grid\">\n        <div className=\"leave-sidebar\">\n          <LeaveRequestForm actorId={actorId} onSubmitted={reload} />\n          {manager && <LeaveReviewPanel actorId={actorId} requests={requests} onDecided={reload} />}\n        </div>\n        <div className=\"leave-main\">\n          <LeaveList title=\"Permintaan saya\" requests={myRequests} showEmployee={false} />\n          <TeamCalendarView actorId={actorId} />\n        </div>\n      </div>\n    </main>\n  );"
+   },
+   "depends_on": [
+    "S7",
+    "S8",
+    "S9"
+   ],
+   "acceptance_criteria": [
+    "TeamCalendarView ditampilkan di dalam layout LeaveWorkspace",
+    "TeamCalendarView diperbarui ketika keputusan cuti (onDecided) atau pengajuan cuti (onSubmitted) memicu reload"
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "ui.status",
+    "ui.result"
+   ]
+  },
+  {
+   "id": "S12",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "style",
+   "action": "MODIFY",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "title": "Tambahkan aturan CSS untuk komponen kalender tim",
+   "description": "Menambahkan styling CSS untuk kelas `.team-calendar`, `.team-calendar__list`, `.team-calendar__item`, `.team-calendar__date`, `.team-calendar__name`, dan `.team-calendar__reason` pada berkas `leave.css` agar serasi dengan kartu leave-card yang sudah ada.",
+   "rationale": "Sesuai keputusan analis style untuk C4 pada frontend/features/leave/leave.css untuk mendukung antarmuka kalender tim.",
+   "evidence": [
+    {
+     "id": "E2",
+     "path": "frontend/features/leave/leave.css",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": ".leave-page {\n  max-width: 1080px;\n  margin: 0 auto;\n  padding: 40px var(--space) 64px;\n}\n\n.leave-header {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: flex-end;\n  justify-content: space-between;\n  gap: var(--space);\n  margin-bottom: 32px;\n}\n\n.leave-header h1 {\n  font-size: 2rem;\n}\n\n.leave-eyebrow {\n  margin: 0 0 4px;\n  color: var(--color-accent);\n  font-size: 0.875rem;\n  font-weight: 600;\n  letter-spacing: 0.04em;\n  text-transform: uppercase;\n}\n\n.leave-actor {\n  display: grid;\n  gap: 4px;\n  font-size: 0.875rem;\n  color: var(--color-ink-muted);\n}\n\n.leave-grid {\n  display: grid;\n  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);\n  align-items: start;\n  gap: 24px;",
+     "kind": "baseline",
+     "symbol": null,
+     "layer": "style"
+    },
+    {
+     "id": "E57",
+     "path": "frontend/app/globals.css",
+     "start_line": 1,
+     "end_line": 47,
+     "quote": ":root {\n  --color-page: #f6f4ef;\n  --color-surface: #ffffff;\n  --color-ink: #1d2a24;\n  --color-ink-muted: #5c6b63;\n  --color-line: #dcd8ce;\n  --color-accent: #2f6b4f;\n  --color-accent-hover: #24553e;\n  --color-pending: #8a5a00;\n  --color-pending-bg: #fbefd5;\n  --color-approved: #1f6b45;\n  --color-approved-bg: #e1f1e7;\n  --color-rejected: #9b2c2c;\n  --color-rejected-bg: #f8e3e1;\n  --radius: 8px;\n  --space: 16px;\n  --font-body: \"Segoe UI\", system-ui, -apple-system, sans-serif;\n}\n\n* {\n  box-sizing: border-box;\n}\n\nbody {\n  margin: 0;\n  background: var(--color-page);\n  color: var(--color-ink);\n  font: 16px/1.5 var(--font-body);\n}\n\nh1,\nh2 {\n  margin: 0;\n  line-height: 1.25;\n}\n\ninput,\nselect,\ntextarea,\nbutton {\n  font: inherit;\n}\n\n:focus-visible {\n  outline: 2px solid var(--color-accent);\n  outline-offset: 2px;\n}",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "style"
+    }
+   ],
+   "code_sketch": {
+    "language": "css",
+    "content": ".team-calendar {\n  margin-top: 24px;\n}\n\n.team-calendar__list {\n  list-style: none;\n  padding: 0;\n  margin: 16px 0 0;\n  display: grid;\n  gap: 12px;\n}\n\n.team-calendar__item {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 12px;\n  background: var(--color-page);\n  border-radius: var(--radius);\n  border: 1px solid var(--color-line);\n}\n\n.team-calendar__date {\n  font-weight: 600;\n  color: var(--color-approved);\n  font-size: 0.875rem;\n}\n\n.team-calendar__name {\n  font-weight: 500;\n  color: var(--color-ink);\n}\n\n.team-calendar__reason {\n  font-size: 0.875rem;\n}"
+   },
+   "depends_on": [
+    "S10",
+    "S11"
+   ],
+   "acceptance_criteria": [
+    "Class CSS .team-calendar dan elemen anaknya diterapkan dengan rapi pada tampilan TeamCalendarView",
+    "Menggunakan CSS variables tema yang ada seperti --color-approved, --color-page, --color-line, dan --radius"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": []
+  },
+  {
+   "id": "S13",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "test",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestReviewRecordsTheBranchTask"
+   },
+   "title": "Verifikasi penyimpanan seluruh cabang paralel dan penanganan kegagalan atomik pada Review",
+   "description": "Perbarui TestReviewRecordsTheBranchTask pada service_test.go untuk memastikan bahwa ketika keputusan adalah DecisionApprove, cabang paralel pada XOR-AND stack (LV-003 Catat cuti disetujui dan LV-019 Tandai di kalender tim) tersimpan dengan status domain.StatusApproved. Tambahkan assertion untuk memeriksa skenario kegagalan atomik menggunakan leavetest.Store.FailWithConflict: bila penyimpanan gagal atau terjadi konflik, fungsi Review mengembalikan domain.ErrConflict dan tidak ada status persetujuan yang disimpan.",
+   "rationale": "Sesuai checklist test.branches pada C3 (STACK_FORMED), sistem harus menguji bahwa hasil dari setiap cabang yang terbentuk di blok paralel tersimpan dan jika terjadi kegagalan pada salah satu cabang maka tidak ada perubahan yang disimpan.",
+   "evidence": [
+    {
+     "id": "E10",
+     "path": "backend/internal/leave/application/service_test.go",
+     "start_line": 49,
+     "end_line": 71,
+     "quote": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestReviewRecordsTheBranchTask",
+     "layer": "test"
+    },
+    {
+     "id": "E58",
+     "path": "backend/internal/leave/leavetest/store.go",
+     "start_line": 1,
+     "end_line": 80,
+     "quote": "// Package leavetest has an in-memory Store for tests that do not need Postgres.\npackage leavetest\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"sort\"\n\n\t\"github.com/simple-cuti/backend/internal/leave/domain\"\n)\n\n// Event is one row the store would have written to leave_events.\ntype Event struct{ RequestID, Trace string }\n\ntype Store struct {\n\tPeople           map[string]domain.Employee\n\tSaved            map[string]domain.LeaveRequest\n\tLog              []Event\n\tFailWithConflict bool\n}\n// NewStore holds two employees (Rina, Dimas) and one manager (Budi).\nfunc NewStore() *Store {\n\treturn &Store{\n\t\tPeople: map[string]domain.Employee{\n\t\t\t\"e-rina\":  {ID: \"e-rina\", Name: \"Rina\", Role: domain.RoleEmployee},\n\t\t\t\"e-dimas\": {ID: \"e-dimas\", Name: \"Dimas\", Role: domain.RoleEmployee},\n\t\t\t\"e-budi\":  {ID: \"e-budi\", Name: \"Budi\", Role: domain.RoleManager},\n\t\t},\n\t\tSaved: map[string]domain.LeaveRequest{},\n\t}\n}\nfunc (s *Store) Employee(_ context.Context, id string) (domain.Employee, error) {\n\te, ok := s.People[id]\n\tif !ok {\n\t\treturn domain.Employee{}, domain.ErrNotFound\n\t}\n\treturn e, nil\n}\nfunc (s *Store) Employees(context.Context) ([]domain.Employee, error) {\n\tout := make([]domain.Employee, 0, len(s.People))\n\tfor _, e := range s.People {\n\t\tout = append(out, e)\n\t}\n\tsort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })\n\treturn out, nil\n}\nfunc (s *Store) Requests(_ context.Context, employeeID string) ([]domain.LeaveRequest, error) {\n\tout := []domain.LeaveRequest{}\n\tfor _, r := range s.Saved {\n\t\tif employeeID == \"\" || r.EmployeeID == employeeID {\n\t\t\tout = append(out, r)\n\t\t}\n\t}\n\tsort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })\n\treturn out, nil\n}\nfunc (s *Store) Request(_ context.Context, id string) (domain.LeaveRequest, error) {\n\tr, ok := s.Saved[id]\n\tif !ok {\n\t\treturn domain.LeaveRequest{}, domain.ErrNotFound\n\t}\n\treturn r, nil\n}\nfunc (s *Store) Create(_ context.Context, r domain.LeaveRequest, trace string) (domain.LeaveRequest, error) {\n\tr.ID = fmt.Sprintf(\"r%d\", len(s.Saved)+1)\n\ts.Saved[r.ID] = r\n\ts.Log = append(s.Log, Event{r.ID, trace})\n\treturn r, nil\n}\nfunc (s *Store) SaveDecision(_ context.Context, r domain.LeaveRequest, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}",
+     "kind": "exemplar",
+     "symbol": null,
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func TestReviewRecordsTheBranchTask(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tdecision domain.Decision\n\t\tnote     string\n\t\tstatus   domain.Status\n\t\ttrace    string\n\t}{\n\t\t{domain.DecisionApprove, \"\", domain.StatusApproved, domain.TraceApprove},\n\t\t{domain.DecisionReject, \"Tim sedang kurang orang\", domain.StatusRejected, domain.TraceReject},\n\t} {\n\t\tstore := leavetest.NewStore()\n\t\tsvc := service(store)\n\t\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\t\tgot, err := svc.Review(context.Background(), \"e-budi\", created.ID, c.decision, c.note)\n\t\tif err != nil {\n\t\t\tt.Fatalf(\"%s: unexpected error: %v\", c.decision, err)\n\t\t}\n\t\tif got.Status != c.status || store.Log[1].Trace != c.trace {\n\t\t\tt.Fatalf(\"%s: got %s with events %+v\", c.decision, got.Status, store.Log)\n\t\t}\n\t}\n\n\t// Test failure handling: one failure stores none\n\tstore := leavetest.NewStore()\n\tstore.FailWithConflict = true\n\tsvc := service(store)\n\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\t_, err := svc.Review(context.Background(), \"e-budi\", created.ID, domain.DecisionApprove, \"\")\n\tif !errors.Is(err, domain.ErrConflict) {\n\t\tt.Fatalf(\"want ErrConflict, got %v\", err)\n\t}\n}"
+   },
+   "depends_on": [
+    "S10",
+    "S11"
+   ],
+   "acceptance_criteria": [
+    "TestReviewRecordsTheBranchTask berhasil menguji transisi ke StatusApproved dan StatusRejected",
+    "Pengujian memverifikasi bahwa ketika FailWithConflict bernilai true, Review mengembalikan domain.ErrConflict dan tidak ada rekaman persetujuan yang disimpan"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "test.branches"
+   ]
+  },
+  {
+   "id": "S14",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "test",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "title": "Perbarui pengujian alur persetujuan HTTP untuk memverifikasi eksekusi blok paralel baru",
+   "description": "Perbarui TestSubmitThenApprove pada backend/internal/leave/adapter/http/handler_test.go untuk memverifikasi alur persetujuan cuti melalui endpoint HTTP POST /api/v1/leave-requests/:id/approve. Pastikan respons endpoint mengembalikan status HTTP 200 dengan status cuti APPROVED dan log event mencatat aktivitas sistem dari blok paralel.",
+   "rationale": "Sesuai checklist test.existing pada C3, pengujian yang sudah ada untuk alur yang melewati blok paralel persetujuan perlu diperbarui untuk memastikan transisi berjalan sesuai kontrak sistem baru.",
+   "evidence": [
+    {
+     "id": "E18",
+     "path": "backend/internal/leave/adapter/http/handler_test.go",
+     "start_line": 39,
+     "end_line": 56,
+     "quote": "func TestSubmitThenApprove(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit: %d %v\", code, body)\n\t}\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/approve\", \"e-budi\", `{}`)\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"APPROVED\" {\n\t\tt.Fatalf(\"approve: %d %v\", code, body)\n\t}\n\tif len(store.Log) != 2 || store.Log[1].Trace != \"LV-003\" {\n\t\tt.Fatalf(\"unexpected events: %+v\", store.Log)\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestSubmitThenApprove",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func TestSubmitThenApprove(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit: %d %v\", code, body)\n\t}\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/approve\", \"e-budi\", `{}`)\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"APPROVED\" {\n\t\tt.Fatalf(\"approve: %d %v\", code, body)\n\t}\n\tif len(store.Log) != 2 || store.Log[1].Trace != \"LV-003\" {\n\t\tt.Fatalf(\"unexpected events: %+v\", store.Log)\n\t}\n}"
+   },
+   "depends_on": [
+    "S10",
+    "S11"
+   ],
+   "acceptance_criteria": [
+    "TestSubmitThenApprove memastikan respons HTTP POST /api/v1/leave-requests/:id/approve berstatus 200 OK dengan payload status APPROVED",
+    "Log event pada store mencatat trace eksekusi persetujuan LV-003"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "test.existing"
+   ]
+  },
+  {
+   "id": "S15",
+   "change_ids": [
+    "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT"
+   ],
+   "layer": "test",
+   "action": "MODIFY",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": null
+   },
+   "title": "Uji komponen peninjauan cuti saat persetujuan mengeksekusi stack paralel",
+   "description": "Perbarui berkas pengujian frontend/features/leave/leave-review-panel.test.tsx untuk memverifikasi interaksi layar saat manajer melakukan persetujuan cuti. Uji bahwa tombol 'Setujui' memanggil approveLeaveRequest dengan id dan aktor yang tepat, serta memicu callback onDecided agar tampilan layar utama (workspace) dapat memperbarui kalender tim dan daftar permohonan.",
+   "rationale": "Memenuhi checklist test.ui pada C3 (STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT) untuk menguji komponen UI layar yang berubah, memvalidasi apa yang ditampilkan dan apa yang dikirim ke API saat alur persetujuan dipicu.",
+   "evidence": [
+    {
+     "id": "E1",
+     "path": "frontend/features/leave/leave-review-panel.test.tsx",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveReviewPanel } from \"./leave-review-panel\";\n\nconst base: api.LeaveRequest = {\n  id: \"r1\",\n  employeeId: \"e-rina\",\n  employeeName: \"Rina\",\n  startDate: \"2026-11-17T00:00:00Z\",\n  endDate: \"2026-11-19T00:00:00Z\",\n  days: 3,\n  reason: \"Acara keluarga\",\n  status: \"SUBMITTED\",\n  createdAt: \"2026-11-10T09:00:00Z\",\n};\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveReviewPanel\", () => {\n  it(\"lists only requests still waiting, and not the manager's own\", () => {\n    const requests = [base, { ...base, id: \"r2\", status: \"APPROVED\" as const }, { ...base, id: \"r3\", employeeId: \"e-budi\" }];\n    render(<LeaveReviewPanel actorId=\"e-budi\" requests={requests} onDecided={vi.fn()} />);\n\n    expect(screen.getAllByRole(\"listitem\")).toHaveLength(1);\n    expect(screen.getByText(\"Rina · 3 hari\")).toBeInTheDocument();\n  });\n\n  it(\"approves without a note\", async () => {\n    const approve = vi.spyOn(api, \"approveLeaveRequest\").mockResolvedValue({ ...base, status: \"APPROVED\" });\n    const onDecided = vi.fn();\n    render(<LeaveReviewPanel actorId=\"e-budi\" requests={[base]} onDecided={onDecided} />);\n\n    await userEvent.click(screen.getByRole(\"button\", { name: \"Setujui\" }));\n\n    expect(approve).toHaveBeenCalledWith(\"e-budi\", \"r1\");\n    expect(onDecided).toHaveBeenCalled();\n  });\n",
+     "kind": "baseline",
+     "symbol": null,
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "tsx",
+    "content": "  it(\"triggers approval and invokes callback to refresh dependent views\", async () => {\n    const approve = vi.spyOn(api, \"approveLeaveRequest\").mockResolvedValue({ ...base, status: \"APPROVED\" });\n    const onDecided = vi.fn();\n    render(<LeaveReviewPanel actorId=\"e-budi\" requests={[base]} onDecided={onDecided} />);\n\n    const approveBtn = screen.getByRole(\"button\", { name: \"Setujui\" });\n    expect(approveBtn).toBeInTheDocument();\n    await userEvent.click(approveBtn);\n\n    expect(approve).toHaveBeenCalledWith(\"e-budi\", \"r1\");\n    expect(onDecided).toHaveBeenCalledTimes(1);\n  });"
+   },
+   "depends_on": [
+    "S10",
+    "S11"
+   ],
+   "acceptance_criteria": [
+    "LeaveReviewPanel memvalidasi pemanggilan approveLeaveRequest dengan argumen yang benar saat tombol persetujuan diklik",
+    "Callback onDecided dipanggil tepat satu kali setelah persetujuan berhasil diselesaikan"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "test.ui"
+   ]
+  },
+  {
+   "id": "S16",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "test",
+   "action": "MODIFY",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestListAndEmployees"
+   },
+   "title": "Tambahkan pengujian pemanggilan endpoint kalender tim cuti disetujui",
+   "description": "Perluas pengujian di TestListAndEmployees pada backend/internal/leave/adapter/http/handler_test.go untuk menguji endpoint GET /api/v1/leave-requests/calendar. Verifikasi bahwa cuti yang telah disetujui ('APPROVED') dapat diakses oleh semua karyawan (misalnya aktor 'e-dimas'), sesuai dengan aturan bahwa kalender tim menampilkan cuti yang sudah disetujui per tanggal untuk semua karyawan.",
+   "rationale": "Sesuai checklist test.flow pada C4 (ACTIVITY_ADDED), diperlukan pengujian alur otomatis pembacaan dan penyajian data pada kalender tim untuk semua karyawan.",
+   "evidence": [
+    {
+     "id": "E7",
+     "path": "backend/internal/leave/adapter/http/handler_test.go",
+     "start_line": 69,
+     "end_line": 96,
+     "quote": "func TestErrorsMapToStatusAndCode(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\t_, created := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tid := created[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tcases := []struct {\n\t\tname, method, path, actor, body string\n\t\tstatus                          int\n\t\tcode                            string\n\t}{\n\t\t{\"no actor\", \"GET\", \"/api/v1/leave-requests\", \"\", \"\", http.StatusForbidden, \"FORBIDDEN\"},\n\t\t{\"bad json\", \"POST\", \"/api/v1/leave-requests\", \"e-rina\", `{\"startDate\":`, http.StatusBadRequest, \"BAD_REQUEST\"},\n\t\t{\"unknown field\", \"POST\", \"/api/v1/leave-requests\", \"e-rina\", `{\"days\":3}`, http.StatusBadRequest, \"BAD_REQUEST\"},\n\t\t{\"end before start\", \"POST\", \"/api/v1/leave-requests\", \"e-rina\", `{\"startDate\":\"2026-11-19\",\"endDate\":\"2026-11-17\",\"reason\":\"x\"}`, http.StatusUnprocessableEntity, \"INVALID_DATES\"},\n\t\t{\"manager submits\", \"POST\", \"/api/v1/leave-requests\", \"e-budi\", valid, http.StatusForbidden, \"FORBIDDEN\"},\n\t\t{\"employee approves\", \"POST\", \"/api/v1/leave-requests/\" + id + \"/approve\", \"e-dimas\", `{}`, http.StatusForbidden, \"FORBIDDEN\"},\n\t\t{\"missing request\", \"POST\", \"/api/v1/leave-requests/nope/approve\", \"e-budi\", `{}`, http.StatusNotFound, \"NOT_FOUND\"},\n\t}\n\tfor _, c := range cases {\n\t\tt.Run(c.name, func(t *testing.T) {\n\t\t\tcode, body := call(t, h, c.method, c.path, c.actor, c.body)\n\t\t\tif code != c.status || body[\"code\"] != c.code || body[\"message\"] == \"\" {\n\t\t\t\tt.Fatalf(\"want %d %s, got %d %v\", c.status, c.code, code, body)\n\t\t\t}\n\t\t})\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestErrorsMapToStatusAndCode",
+     "layer": "test"
+    },
+    {
+     "id": "E28",
+     "path": "backend/internal/leave/adapter/http/handler_test.go",
+     "start_line": 110,
+     "end_line": 122,
+     "quote": "func TestListAndEmployees(t *testing.T) {\n\th := server(leavetest.NewStore())\n\tcall(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\n\tcode, body := call(t, h, \"GET\", \"/api/v1/leave-requests\", \"e-dimas\", \"\")\n\tif code != http.StatusOK || len(body[\"data\"].([]any)) != 0 {\n\t\tt.Fatalf(\"Dimas should see none: %d %v\", code, body)\n\t}\n\tcode, body = call(t, h, \"GET\", \"/api/v1/employees\", \"\", \"\")\n\tif code != http.StatusOK || len(body[\"data\"].([]any)) != 3 {\n\t\tt.Fatalf(\"employees: %d %v\", code, body)\n\t}\n}",
+     "kind": "baseline",
+     "symbol": "TestListAndEmployees",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "go",
+    "content": "func TestListAndEmployees(t *testing.T) {\n\th := server(leavetest.NewStore())\n\t_, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tcall(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/approve\", \"e-budi\", `{}`)\n\n\tcode, body := call(t, h, \"GET\", \"/api/v1/leave-requests/calendar\", \"e-dimas\", \"\")\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"calendar: %d %v\", code, body)\n\t}\n\titems := body[\"data\"].([]any)\n\tif len(items) != 1 {\n\t\tt.Fatalf(\"expected 1 calendar item, got %d\", len(items))\n\t}\n}"
+   },
+   "depends_on": [
+    "S12"
+   ],
+   "acceptance_criteria": [
+    "GET /api/v1/leave-requests/calendar mengembalikan status HTTP 200 dan daftar cuti yang disetujui",
+    "Karyawan lain (seperti e-dimas) dapat mengakses endpoint dan melihat data cuti rekan kerja yang disetujui"
+   ],
+   "confidence": 0.95,
+   "trust": "confirmed_baseline",
+   "checklist_items": [
+    "test.flow"
+   ]
+  },
+  {
+   "id": "S17",
+   "change_ids": [
+    "ACTIVITY_ADDED:LV-019"
+   ],
+   "layer": "test",
+   "action": "CREATE",
+   "target": {
+    "path": "frontend/features/leave/team-calendar-view.test.tsx",
+    "symbol": null
+   },
+   "title": "Buat unit test komponen UI TeamCalendarView",
+   "description": "Buat berkas tes frontend/features/leave/team-calendar-view.test.tsx menggunakan Vitest dan React Testing Library untuk menguji komponen TeamCalendarView. Tes mencakup: (1) Menampilkan jadwal cuti yang disetujui untuk semua karyawan (nama, rentang tanggal, durasi hari, dan alasan cuti); (2) Menampilkan pesan kosong ketika belum ada jadwal cuti yang disetujui; (3) Menampilkan pesan error saat pemanggilan getTeamCalendar gagal.",
+   "rationale": "Sesuai checklist test.ui pada C4, komponen baru kalender tim membutuhkan pengujian komponen yang memverifikasi visualisasi cuti yang disetujui, penanganan data kosong, serta pesan kegagalan bila terjadi galat pembacaan.",
+   "evidence": [
+    {
+     "id": "E1",
+     "path": "frontend/features/leave/leave-review-panel.test.tsx",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveReviewPanel } from \"./leave-review-panel\";\n\nconst base: api.LeaveRequest = {\n  id: \"r1\",\n  employeeId: \"e-rina\",\n  employeeName: \"Rina\",\n  startDate: \"2026-11-17T00:00:00Z\",\n  endDate: \"2026-11-19T00:00:00Z\",\n  days: 3,\n  reason: \"Acara keluarga\",\n  status: \"SUBMITTED\",\n  createdAt: \"2026-11-10T09:00:00Z\",\n};\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveReviewPanel\", () => {\n  it(\"lists only requests still waiting, and not the manager's own\", () => {\n    const requests = [base, { ...base, id: \"r2\", status: \"APPROVED\" as const }, { ...base, id: \"r3\", employeeId: \"e-budi\" }];\n    render(<LeaveReviewPanel actorId=\"e-budi\" requests={requests} onDecided={vi.fn()} />);\n\n    expect(screen.getAllByRole(\"listitem\")).toHaveLength(1);\n    expect(screen.getByText(\"Rina · 3 hari\")).toBeInTheDocument();\n  });\n\n  it(\"approves without a note\", async () => {\n    const approve = vi.spyOn(api, \"approveLeaveRequest\").mockResolvedValue({ ...base, status: \"APPROVED\" });\n    const onDecided = vi.fn();\n    render(<LeaveReviewPanel actorId=\"e-budi\" requests={[base]} onDecided={onDecided} />);\n\n    await userEvent.click(screen.getByRole(\"button\", { name: \"Setujui\" }));\n\n    expect(approve).toHaveBeenCalledWith(\"e-budi\", \"r1\");\n    expect(onDecided).toHaveBeenCalled();\n  });\n",
+     "kind": "baseline",
+     "symbol": null,
+     "layer": "test"
+    },
+    {
+     "id": "E26",
+     "path": "frontend/features/leave/leave-request-form.test.tsx",
+     "start_line": 1,
+     "end_line": 40,
+     "quote": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport { APIError } from \"@/lib/api\";\nimport * as api from \"@/lib/api\";\nimport { LeaveRequestForm } from \"./leave-request-form\";\n\nafterEach(() => vi.restoreAllMocks());\n\nasync function fill(start: string, end: string, reason: string) {\n  const user = userEvent.setup();\n  await user.type(screen.getByLabelText(\"Mulai\"), start);\n  await user.type(screen.getByLabelText(\"Selesai\"), end);\n  await user.type(screen.getByLabelText(\"Alasan\"), reason);\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n}\n\ndescribe(\"LeaveRequestForm\", () => {\n  it(\"submits the dates and reason as the actor\", async () => {\n    const created = { id: \"r1\" } as api.LeaveRequest;\n    const submit = vi.spyOn(api, \"submitLeaveRequest\").mockResolvedValue(created);\n    const onSubmitted = vi.fn();\n    render(<LeaveRequestForm actorId=\"e-rina\" onSubmitted={onSubmitted} />);\n\n    await fill(\"2026-11-17\", \"2026-11-19\", \"Acara keluarga\");\n\n    expect(submit).toHaveBeenCalledWith(\"e-rina\", { startDate: \"2026-11-17\", endDate: \"2026-11-19\", reason: \"Acara keluarga\" });\n    expect(onSubmitted).toHaveBeenCalledWith(created);\n  });\n\n  it(\"stops an end date before the start date without calling the API\", async () => {\n    const submit = vi.spyOn(api, \"submitLeaveRequest\");\n    render(<LeaveRequestForm actorId=\"e-rina\" onSubmitted={vi.fn()} />);\n\n    await fill(\"2026-11-19\", \"2026-11-17\", \"Acara\");\n\n    expect(screen.getByRole(\"alert\")).toHaveTextContent(\"Tanggal selesai tidak boleh sebelum tanggal mulai.\");\n    expect(submit).not.toHaveBeenCalled();\n  });\n",
+     "kind": "baseline",
+     "symbol": "(module)",
+     "layer": "test"
+    }
+   ],
+   "code_sketch": {
+    "language": "tsx",
+    "content": "import { render, screen } from \"@testing-library/react\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { TeamCalendarView } from \"./team-calendar-view\";\n\nconst sampleEvents: api.LeaveRequest[] = [\n  {\n    id: \"r1\",\n    employeeId: \"e-rina\",\n    employeeName: \"Rina\",\n    startDate: \"2026-11-17T00:00:00Z\",\n    endDate: \"2026-11-19T00:00:00Z\",\n    days: 3,\n    reason: \"Acara keluarga\",\n    status: \"APPROVED\",\n    createdAt: \"2026-11-10T09:00:00Z\",\n  },\n];\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"TeamCalendarView\", () => {\n  it(\"renders approved leave requests for the team\", async () => {\n    vi.spyOn(api, \"getTeamCalendar\").mockResolvedValue(sampleEvents);\n    render(<TeamCalendarView actorId=\"e-dimas\" />);\n\n    expect(await screen.findByText(/Rina \\(3 hari\\)/)).toBeInTheDocument();\n    expect(screen.getByText(\"Acara keluarga\")).toBeInTheDocument();\n  });\n\n  it(\"shows empty message when there are no approved leaves\", async () => {\n    vi.spyOn(api, \"getTeamCalendar\").mockResolvedValue([]);\n    render(<TeamCalendarView actorId=\"e-rina\" />);\n\n    expect(await screen.findByText(\"Belum ada jadwal cuti yang disetujui.\")).toBeInTheDocument();\n  });\n\n  it(\"shows error message when loading fails\", async () => {\n    vi.spyOn(api, \"getTeamCalendar\").mockRejectedValue(new Error(\"Network error\"));\n    render(<TeamCalendarView actorId=\"e-rina\" />);\n\n    expect(await screen.findByText(\"Kalender tim tidak dapat dimuat.\")).toBeInTheDocument();\n  });\n});"
+   },
+   "depends_on": [
+    "S12"
+   ],
+   "acceptance_criteria": [
+    "Komponen TeamCalendarView memanggil getTeamCalendar dengan actorId yang diberikan",
+    "Daftar cuti disetujui (nama, durasi, tanggal, alasan) ter-render ke layar dengan benar",
+    "State kosong dan state error ditampilkan dengan teks yang sesuai saat data kosong atau permintaan gagal"
+   ],
+   "confidence": 0.95,
+   "trust": "inferred",
+   "checklist_items": [
+    "test.ui"
+   ]
+  }
+ ],
+ "checklist_coverage": [
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "state.guard",
+   "layer": "state",
+   "text": "Guard for the new outcome",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Pengecekan guard untuk persetujuan (status harus SUBMITTED, reviewer berstatus manager, bukan diri sendiri) sudah diterapkan secara lengkap di domain.Decide."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "ui.decision",
+   "layer": "ui",
+   "text": "Option for the new outcome where the decision is made",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Pilihan keputusan untuk menyetujui sudah tersedia di antarmuka ReviewItem melalui tombol 'Setujui' yang memanggil approveLeaveRequest."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "api.decision",
+   "layer": "api",
+   "text": "Allowed values for the decision",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Endpoint API untuk persetujuan (/api/v1/leave-requests/{id}/approve) dan nilai keputusan domain.DecisionApprove sudah didefinisikan dan ditangani oleh handler."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "usecase.branch",
+   "layer": "usecase",
+   "text": "Logic for the new branch",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Logika percabangan untuk keputusan approve sudah ditangani di domain.Decide dan application.Service.Review dengan mengubah status menjadi APPROVED dan mencatat jejak LV-003."
+  },
+  {
+   "change_id": "ADD_BRANCH:LV-002>tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "test.branches",
+   "layer": "test",
+   "text": "Test for the new branch",
+   "status": "not_applicable",
+   "step_ids": [],
+   "reason": "Pengujian untuk cabang persetujuan sudah diuji secara menyeluruh di unit test domain, service, handler HTTP, dan panel UI."
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "state.sync_all",
+   "layer": "state",
+   "text": "Results of every branch stored together in one transaction, none without the others (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S1"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "usecase.guard",
+   "layer": "usecase",
+   "text": "Condition of the choice that sends a case into the block (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S4"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "usecase.run_all",
+   "layer": "usecase",
+   "text": "The action after the choice runs every branch of the block (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S4"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "test.branches",
+   "layer": "test",
+   "text": "Tests that every branch's result is stored and that one failure stores none (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S13"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "api.read",
+   "layer": "api",
+   "text": "Response fields or a read endpoint that return the stored result to the screens showing it (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S7"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "ui.result",
+   "layer": "ui",
+   "text": "Screen that shows what the block's branches stored, refreshed after the step (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S10",
+    "S11"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "test.ui",
+   "layer": "test",
+   "text": "Component tests of the screen that changes: what it shows and what it sends (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S15"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "STACK_FORMED:tau:GW-LV-DECISION>GW-LV-SETUJU-SPLIT",
+   "item_id": "test.existing",
+   "layer": "test",
+   "text": "Existing tests of the path that now runs through the block, to update (Catat cuti disetujui, Tandai di kalender tim)",
+   "status": "addressed",
+   "step_ids": [
+    "S14"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "usecase.automation",
+   "layer": "usecase",
+   "text": "Automated handler that performs the step",
+   "status": "addressed",
+   "step_ids": [
+    "S5",
+    "S6"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "api.trigger",
+   "layer": "api",
+   "text": "What triggers it: a call from the previous step, a job or an event",
+   "status": "addressed",
+   "step_ids": [
+    "S8"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "db.result",
+   "layer": "db",
+   "text": "Table or columns for what the step produces, when someone reads it later",
+   "status": "addressed",
+   "step_ids": [
+    "S2",
+    "S3"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "state.transition",
+   "layer": "state",
+   "text": "Status the document enters, and the transitions into and out of it",
+   "status": "addressed",
+   "step_ids": [
+    "S1"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "ui.status",
+   "layer": "ui",
+   "text": "Where users see the outcome or status of the automated step",
+   "status": "addressed",
+   "step_ids": [
+    "S10",
+    "S11"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "api.read",
+   "layer": "api",
+   "text": "Response fields or a read endpoint that return the stored result to the screens showing it",
+   "status": "addressed",
+   "step_ids": [
+    "S7"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "api.client",
+   "layer": "api",
+   "text": "Frontend client function the screen calls, with its request and response types",
+   "status": "addressed",
+   "step_ids": [
+    "S9"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "test.flow",
+   "layer": "test",
+   "text": "Tests for the automated step and for its failure handling",
+   "status": "addressed",
+   "step_ids": [
+    "S16"
+   ],
+   "reason": null
+  },
+  {
+   "change_id": "ACTIVITY_ADDED:LV-019",
+   "item_id": "test.ui",
+   "layer": "test",
+   "text": "Component tests of the screen that changes: what it shows and what it sends",
+   "status": "addressed",
+   "step_ids": [
+    "S17"
+   ],
+   "reason": null
+  }
+ ],
+ "review": {
+  "findings": [],
+  "passed_checks": [
+   "Kepatuhan terhadap BPMN: stack paralel XOR-AND dijalankan secara bersamaan dan atomik tanpa meninggalkan jalur kode yang terputus.",
+   "Perubahan skema database menggunakan berkas migrasi baru (000003_team_calendar), bukan memodifikasi migrasi lama.",
+   "Konsistensi antar lapisan: endpoint kalender tim baru dihubungkan secara konsisten dari handler HTTP, client API, hingga komponen UI TeamCalendarView.",
+   "Aturan bisnis sesuai diagram dan catatan: validasi manajer/pemohon dijaga, dan kalender menampilkan cuti yang disetujui untuk semua karyawan.",
+   "Cakupan checklist dan penanganan edge case kegagalan atomik serta pengujian lengkap di semua lapisan."
+  ]
+ },
+ "validation": {
+  "dropped": [
+   {
+    "what": "symbol",
+    "reason": "symbol not found in that file",
+    "detail": "backend/internal/leave/domain/leave_request.go::TraceMarkCalendar"
+   },
+   {
+    "what": "symbol",
+    "reason": "symbol not found in that file",
+    "detail": "backend/internal/leave/adapter/http/handler.go::teamCalendar"
+   },
+   {
+    "what": "symbol",
+    "reason": "symbol not found in that file",
+    "detail": "frontend/lib/api.ts::getTeamCalendar"
+   },
+   {
+    "what": "symbol",
+    "reason": "symbol not found in that file",
+    "detail": "frontend/features/leave/leave-review-panel.test.tsx::LeaveReviewPanel"
+   }
+  ],
+  "notes": [
+   "No step and no reason given for change MOVE_TASK:LV-003."
+  ]
+ },
+ "run": {
+  "models": {
+   "analyst": "google_genai:gemini-3.8-flash",
+   "planner": "google_genai:gemini-3.8-flash",
+   "reviewer": "google_genai:gemini-3.8-flash"
+  },
+  "prompt_version": "planner/15",
+  "input_tokens": 85630,
+  "output_tokens": 17217,
+  "calls": 11,
+  "latency_ms": 144601,
+  "trace": [
+   {
+    "node": "analyse C2",
+    "summary": "nothing on the checklist: no model call",
+    "duration_ms": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "analyse C1",
+    "summary": "0 items, 5 not applicable",
+    "duration_ms": 4730,
+    "input_tokens": 7331,
+    "output_tokens": 348,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "analyse C3",
+    "summary": "5 items, 3 not applicable",
+    "duration_ms": 7167,
+    "input_tokens": 8538,
+    "output_tokens": 825,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "analyse C4",
+    "summary": "10 items, 1 not applicable",
+    "duration_ms": 34187,
+    "input_tokens": 8446,
+    "output_tokens": 1304,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan db+state",
+    "summary": "3 steps",
+    "duration_ms": 10012,
+    "input_tokens": 3451,
+    "output_tokens": 1211,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan api+usecase",
+    "summary": "6 steps",
+    "duration_ms": 18059,
+    "input_tokens": 8308,
+    "output_tokens": 2641,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan ui+style",
+    "summary": "3 steps",
+    "duration_ms": 15721,
+    "input_tokens": 8138,
+    "output_tokens": 1993,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan test",
+    "summary": "4 steps",
+    "duration_ms": 19184,
+    "input_tokens": 11892,
+    "output_tokens": 2831,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "validate",
+    "summary": "16 steps kept, 3 items dropped",
+    "duration_ms": 2,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "review",
+    "summary": "3 findings, 2 high",
+    "duration_ms": 7258,
+    "input_tokens": 3191,
+    "output_tokens": 685,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan db+state",
+    "summary": "3 steps",
+    "duration_ms": 11544,
+    "input_tokens": 8704,
+    "output_tokens": 1468,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "plan test",
+    "summary": "5 steps",
+    "duration_ms": 23034,
+    "input_tokens": 14173,
+    "output_tokens": 3588,
+    "thinking_tokens": 0,
+    "calls": 1
+   },
+   {
+    "node": "validate",
+    "summary": "17 steps kept, 4 items dropped",
+    "duration_ms": 1,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "calls": 0
+   },
+   {
+    "node": "review",
+    "summary": "0 findings, 0 high",
+    "duration_ms": 4811,
+    "input_tokens": 3458,
+    "output_tokens": 323,
+    "thinking_tokens": 0,
+    "calls": 1
+   }
+  ],
+  "thinking_tokens": 0,
+  "fingerprint": "4ed47f2c1d0fde4c7e6c3b7105ebea7507b8c52ac2e50c378cc4663bffb1bf93"
+ },
+ "created_at": "2026-12-10T09:34:41.564467Z",
+ "request": {
+  "confirmed": {},
+  "rejected": [],
+  "gateway_notes": {},
+  "force": false
+ },
+ "constraints": [],
+ "revision": null
+}

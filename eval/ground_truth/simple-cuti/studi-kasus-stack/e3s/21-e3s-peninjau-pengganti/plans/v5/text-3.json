@@ -1,0 +1,376 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_delegate_reviews.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi untuk mendukung peninjau pengganti dan peran HRD",
+   "description": "Perbarui batasan peran (role CHECK constraint) pada tabel `employees` agar mencakup peran `'hrd'` (sesuai penambahan Lane HRD / tugas LV-033). Tambahkan kolom pada `leave_requests` untuk menandai atasan berhalangan (`manager_unavailable` BOOLEAN NOT NULL DEFAULT FALSE), atasan pengganti (`substitute_manager_id` TEXT REFERENCES employees(id)), dan flag apakah meminta peninjauan HRD (`requires_hr_review` BOOLEAN NOT NULL DEFAULT FALSE). Buat tabel `leave_substitute_reviews` untuk menyimpan status peninjauan individual (oleh atasan pengganti dan/atau HRD) lengkap dengan keputusan dan catatan, guna mengakomodasi inclusive gateway GW-LV-WAKIL-JOIN dan aturan NOTE-GW-LV-DECISION.",
+   "rationale": "BPMN menambahkan alur pengecekan atasan berhalangan (GW-LV-HALANGAN), percabangan inklusif peninjau pengganti ke atasan pengganti (LV-032) dan/atau HRD (LV-033), serta penggabungan keputusan (NOTE-GW-LV-DECISION). Hal ini memerlukan perubahan skema database dan role baru 'hrd'.",
+   "evidence": [
+    "E9",
+    "E22",
+    "E25"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager', 'hrd'));\n\nALTER TABLE leave_requests\n    ADD COLUMN manager_unavailable BOOLEAN NOT NULL DEFAULT FALSE,\n    ADD COLUMN substitute_manager_id TEXT REFERENCES employees (id),\n    ADD COLUMN requires_hr_review BOOLEAN NOT NULL DEFAULT FALSE;\n\nCREATE TABLE leave_substitute_reviews (\n    id BIGSERIAL PRIMARY KEY,\n    request_id UUID NOT NULL REFERENCES leave_requests (id) ON DELETE CASCADE,\n    reviewer_id TEXT NOT NULL REFERENCES employees (id),\n    reviewer_role TEXT NOT NULL CHECK (reviewer_role IN ('substitute_manager', 'hrd')),\n    status TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),\n    review_note TEXT NOT NULL DEFAULT '',\n    decided_at TIMESTAMPTZ,\n    UNIQUE (request_id, reviewer_role)\n);",
+   "acceptance_criteria": [
+    "Migrasi 000003_delegate_reviews.up.sql berhasil dijalankan pada PostgreSQL.",
+    "Kolom role pada tabel employees menerima nilai 'hrd'.",
+    "Tabel leave_substitute_reviews terbentuk dengan foreign key dan check constraints yang sesuai.",
+    "leave_requests berhasil menyimpan flag manager_unavailable, substitute_manager_id, dan requires_hr_review."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_delegate_reviews.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk peninjau pengganti dan peran HRD",
+   "description": "Sediakan script rollback untuk menghapus tabel `leave_substitute_reviews`, menghapus kolom baru dari `leave_requests`, serta mengembalikan batasan peran `employees_role_check` ke `('employee', 'manager')`.",
+   "rationale": "Setiap file migrasi PostgreSQL up wajib memiliki file down yang bersesuaian sesuai konvensi repositori.",
+   "evidence": [
+    "E39",
+    "E40"
+   ],
+   "code_language": "sql",
+   "code_sketch": "DROP TABLE IF EXISTS leave_substitute_reviews;\n\nALTER TABLE leave_requests\n    DROP COLUMN IF EXISTS requires_hr_review,\n    DROP COLUMN IF EXISTS substitute_manager_id,\n    DROP COLUMN IF EXISTS manager_unavailable;\n\nALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager'));",
+   "acceptance_criteria": [
+    "Migrasi 000003_delegate_reviews.down.sql dapat dieksekusi tanpa error dan mengembalikan skema seperti pada migrasi 000002."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Create"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui Store.Create dan query pemetaan untuk menyimpan peninjau pengganti",
+   "description": "Perbarui `const selectRequest` dan fungsi `Create` pada `Store` agar mengikutsertakan kolom baru (`manager_unavailable`, `substitute_manager_id`, `requires_hr_review`). Jika `manager_unavailable` aktif, lakukan insert baris ke `leave_substitute_reviews` untuk setiap peninjau pengganti yang dipilih (atasan pengganti dan/atau HRD) dengan status awal `PENDING` di dalam satu transaksi pgx.",
+   "rationale": "Sesuai dengan alur BPMN GW-LV-HALANGAN dan GW-LV-WAKIL-SPLIT, sistem harus menyimpan pilihan peninjau saat pengajuan diajukan dan melacak peninjau pengganti yang ditugaskan.",
+   "evidence": [
+    "E7",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "// In store.go: update selectRequest and Create\nconst selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       r.manager_unavailable, COALESCE(r.substitute_manager_id, ''), r.requires_hr_review\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\n// Inside Create:\nif err := tx.QueryRow(ctx, `\nINSERT INTO leave_requests (employee_id, start_date, end_date, days, reason, status, created_at, manager_unavailable, substitute_manager_id, requires_hr_review)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), $10)\nRETURNING id::text`,\n\treq.EmployeeID, req.StartDate, req.EndDate, req.Days, req.Reason, req.Status, req.CreatedAt,\n\treq.ManagerUnavailable, req.SubstituteManagerID, req.RequiresHRReview,\n).Scan(&created.ID); err != nil {\n\treturn err\n}",
+   "acceptance_criteria": [
+    "Fungsi Create menyimpan kolom manager_unavailable, substitute_manager_id, dan requires_hr_review ke database.",
+    "Data permintaan cuti yang berhasil disimpan dapat dibaca kembali dengan nilai flag pengganti yang sesuai."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "NewRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui domain model dan validasi pengajuan untuk peninjau pengganti",
+   "description": "Perbarui entitas domain `LeaveRequest` dengan menambahkan field `ManagerUnavailable` (bool), `SubstituteManagerID` (string), dan `RequiresHRReview` (bool). Tambahkan peran baru `RoleHRD = \"hrd\"` pada daftar role. Tambahkan konstanta error domain seperti `ErrSubstituteReviewerRequired` (bila atasan berhalangan namun tidak memilih atasan pengganti maupun HRD). Perbarui fungsi konstruktor `NewRequest` (atau sediakan parameter konfigurasi peninjau pengganti) untuk memvalidasi: jika `managerUnavailable` bernilai true, maka setidaknya salah satu dari `substituteManagerID` tidak kosong atau `requiresHRReview` true; pastikan pula `substituteManagerID` tidak sama dengan ID karyawan pemohon (sesuai NOTE-LV-002 bahwa pemohon tidak boleh meninjau permintaannya sendiri).",
+   "rationale": "Sesuai dengan penambahan gateway GW-LV-HALANGAN, GW-LV-WAKIL-SPLIT, dan anotasi NOTE-GW-LV-HALANGAN serta NOTE-GW-LV-WAKIL-SPLIT pada BPMN, karyawan dapat menandai atasan sedang berhalangan dan harus memilih peninjau pengganti (atasan pengganti, HRD, atau keduanya; minimal satu).",
+   "evidence": [
+    "E6",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tRoleHRD = \"hrd\"\n)\n\nvar (\n\tErrSubstituteReviewerRequired = errors.New(\"at least one substitute reviewer must be selected\")\n\tErrSelfReview = errors.New(\"substitute manager cannot be the applicant\")\n)\n\ntype SubstituteOptions struct {\n\tManagerUnavailable  bool\n\tSubstituteManagerID string\n\tRequiresHRReview    bool\n}\n\nfunc NewRequestWithSubstitutes(employee Employee, start, end time.Time, reason string, opts SubstituteOptions, now time.Time) (LeaveRequest, error) {\n\treq, err := NewRequest(employee, start, end, reason, now)\n\tif err != nil {\n\t\treturn LeaveRequest{}, err\n\t}\n\tif opts.ManagerUnavailable {\n\t\tif opts.SubstituteManagerID == \"\" && !opts.RequiresHRReview {\n\t\t\treturn LeaveRequest{}, ErrSubstituteReviewerRequired\n\t\t}\n\t\tif opts.SubstituteManagerID != \"\" && opts.SubstituteManagerID == employee.ID {\n\t\t\treturn LeaveRequest{}, ErrSelfReview\n\t\t}\n\t\treq.ManagerUnavailable = true\n\t\treq.SubstituteManagerID = opts.SubstituteManagerID\n\t\treq.RequiresHRReview = opts.RequiresHRReview\n\t}\n\treturn req, nil\n}",
+   "acceptance_criteria": [
+    "Domain `LeaveRequest` memuat field `ManagerUnavailable`, `SubstituteManagerID`, dan `RequiresHRReview`.",
+    "`RoleHRD` terdefinisi dan valid.",
+    "Mengembalikan `ErrSubstituteReviewerRequired` jika `ManagerUnavailable` bernilai true namun tidak ada atasan pengganti dan tidak memilih HRD.",
+    "Mengembalikan `ErrSelfReview` jika `SubstituteManagerID` sama dengan ID pemohon cuti."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Submit"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui application SubmitInput dan logika Review untuk delegasi",
+   "description": "Perbarui `SubmitInput` pada `application/service.go` dengan field `ManagerUnavailable bool`, `SubstituteManagerID string`, dan `RequiresHRReview bool`. Modifikasi pemanggilan di dalam fungsi `Service.Submit` agar memanggil pembentukan permintaan cuti dengan opsi peninjau pengganti (`NewRequestWithSubstitutes`). Selain itu, perbarui `Service.Review` untuk memeriksa apakah peninjau adalah atasan pengganti yang ditugaskan atau pengguna dengan peran `RoleHRD` ketika `ManagerUnavailable` aktif, serta mengintegrasikan status peninjauan individual sesuai aturan NOTE-GW-LV-DECISION (cuti disetujui hanya jika semua peninjau yang ditugaskan menyetujui, dan ditolak jika salah satu menolak).",
+   "rationale": "Sesuai BPMN tugas LV-032 (Tinjau sebagai atasan pengganti), LV-033 (Tinjau oleh HRD), dan gateway keputusan GW-LV-DECISION beserta catatannya, service layer harus menerima data peninjau pengganti saat submit dan memproses peninjauan sesuai otorisasi peran terkait.",
+   "evidence": [
+    "E5",
+    "E29",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "type SubmitInput struct {\n\tStartDate           string `json:\"start_date\"`\n\tEndDate             string `json:\"end_date\"`\n\tReason              string `json:\"reason\"`\n\tManagerUnavailable  bool   `json:\"manager_unavailable\"`\n\tSubstituteManagerID string `json:\"substitute_manager_id\"`\n\tRequiresHRReview    bool   `json:\"requires_hr_review\"`\n}\n\n// In Submit:\nopts := domain.SubstituteOptions{\n\tManagerUnavailable:  in.ManagerUnavailable,\n\tSubstituteManagerID: in.SubstituteManagerID,\n\tRequiresHRReview:    in.RequiresHRReview,\n}\nreq, err := domain.NewRequestWithSubstitutes(actor, start, end, in.Reason, opts, s.Now())\nif err != nil {\n\treturn domain.LeaveRequest{}, err\n}",
+   "acceptance_criteria": [
+    "`SubmitInput` dapat mendeserialisasi field `manager_unavailable`, `substitute_manager_id`, dan `requires_hr_review`.",
+    "Permintaan cuti tersimpan dengan peninjau pengganti dan review pending di database.",
+    "Review oleh HRD (LV-033) dan atasan pengganti (LV-032) tervalidasi dengan benar sesuai hak aksesnya."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "LeaveRequestInput"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui antarmuka TypeScript LeaveRequestInput dan LeaveRequest untuk peninjau pengganti",
+   "description": "Perbarui type `LeaveRequestInput` pada frontend API client dengan field opsional `manager_unavailable?: boolean`, `substitute_manager_id?: string`, dan `requires_hr_review?: boolean`. Perbarui interface `LeaveRequest` agar mencakup `manager_unavailable: boolean`, `substitute_manager_id?: string`, dan `requires_hr_review: boolean`. Pastikan `submitLeaveRequest` mengirimkan field-field tersebut ke endpoint POST `/leave-requests`.",
+   "rationale": "Sesuai tugas LV-001 serta gateway GW-LV-HALANGAN dan GW-LV-WAKIL-SPLIT, pemohon perlu mengirimkan penanda atasan berhalangan serta pilihan peninjau pengganti melalui API client.",
+   "evidence": [
+    "E26",
+    "E27",
+    "E28"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "export interface LeaveRequestInput {\n  start_date: string;\n  end_date: string;\n  reason: string;\n  manager_unavailable?: boolean;\n  substitute_manager_id?: string;\n  requires_hr_review?: boolean;\n}\n\nexport interface LeaveRequest {\n  id: string;\n  employee_id: string;\n  employee_name: string;\n  start_date: string;\n  end_date: string;\n  days: number;\n  reason: string;\n  status: string;\n  reviewer_id?: string;\n  review_note?: string;\n  created_at: string;\n  decided_at?: string;\n  manager_unavailable: boolean;\n  substitute_manager_id?: string;\n  requires_hr_review: boolean;\n}",
+   "acceptance_criteria": [
+    "`LeaveRequestInput` memiliki field `manager_unavailable`, `substitute_manager_id`, dan `requires_hr_review`.",
+    "`LeaveRequest` merefleksikan metadata peninjau delegasi.",
+    "`submitLeaveRequest` mengirimkan payload yang sesuai tanpa type error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.tsx",
+    "symbol": "LeaveRequestForm"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui formulir pengajuan cuti untuk mendukung pilihan atasan berhalangan dan peninjau pengganti",
+   "description": "Perbarui komponen `LeaveRequestForm` agar menerima prop daftar karyawan (`employees: Employee[]`). Tambahkan opsi input checkbox 'Atasan berhalangan' (`manager_unavailable`). Jika dicentang, tampilkan pilihan peninjau pengganti: dropdown memilih atasan pengganti (dari daftar karyawan ber-role 'manager' dan bukan pemohon itu sendiri) dan checkbox 'Tinjau oleh HRD' (`requires_hr_review`). Tambahkan validasi sisi klien: bila atasan berhalangan dipilih, minimal salah satu peninjau pengganti (atasan pengganti atau HRD) harus dipilih sesuai aturan BPMN GW-LV-WAKIL-SPLIT. Kirimkan nilai `manager_unavailable`, `substitute_manager_id`, dan `requires_hr_review` saat memanggil `submitLeaveRequest`.",
+   "rationale": "Sesuai perubahan BPMN pada gateway GW-LV-HALANGAN, GW-LV-WAKIL-SPLIT, dan anotasi NOTE-GW-LV-HALANGAN serta NOTE-GW-LV-WAKIL-SPLIT, karyawan dapat menandai jika atasannya berhalangan dan wajib memilih setidaknya satu peninjau pengganti (atasan pengganti, HRD, atau keduanya).",
+   "evidence": [
+    "E1",
+    "E2"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveRequestFormProps {\n  actorId: string;\n  employees: Employee[];\n  onSubmitted: (created: LeaveRequest) => void;\n}\n\nexport function LeaveRequestForm({ actorId, employees, onSubmitted }: LeaveRequestFormProps) {\n  const [startDate, setStartDate] = useState(\"\");\n  const [endDate, setEndDate] = useState(\"\");\n  const [reason, setReason] = useState(\"\");\n  const [managerUnavailable, setManagerUnavailable] = useState(false);\n  const [substituteManagerId, setSubstituteManagerId] = useState(\"\");\n  const [requiresHRReview, setRequiresHRReview] = useState(false);\n  const [error, setError] = useState<string | null>(null);\n  const [sending, setSending] = useState(false);\n\n  const managerOptions = employees.filter((e) => e.role === \"manager\" && e.id !== actorId);\n\n  async function submit(event: FormEvent<HTMLFormElement>) {\n    event.preventDefault();\n    setError(null);\n    if (endDate < startDate) {\n      setError(\"Tanggal selesai tidak boleh sebelum tanggal mulai.\");\n      return;\n    }\n    if (managerUnavailable && !substituteManagerId && !requiresHRReview) {\n      setError(\"Pilih paling sedikit satu peninjau pengganti (atasan pengganti atau HRD).\");\n      return;\n    }\n    setSending(true);\n    try {\n      const created = await submitLeaveRequest(actorId, {\n        start_date: startDate,\n        end_date: endDate,\n        reason,\n        manager_unavailable: managerUnavailable,\n        substitute_manager_id: managerUnavailable ? substituteManagerId : undefined,\n        requires_hr_review: managerUnavailable ? requiresHRReview : false,\n      });\n      // reset form...\n      onSubmitted(created);\n    } catch (e) {\n      setError(e instanceof APIError ? e.message : \"Pengajuan gagal dikirim. Coba lagi.\");\n    } finally {\n      setSending(false);\n    }\n  }",
+   "acceptance_criteria": [
+    "Checkbox 'Atasan berhalangan' tersedia pada formulir pengajuan cuti.",
+    "Saat checkbox 'Atasan berhalangan' dicentang, input pemilihan atasan pengganti dan checkbox HRD muncul.",
+    "Daftar atasan pengganti tidak memuat nama pemohon (actorId).",
+    "Form menolak pengiriman dan menampilkan pesan kesalahan jika atasan berhalangan dicentang namun tidak ada atasan pengganti maupun HRD yang dipilih.",
+    "Payload yang dikirimkan ke `submitLeaveRequest` menyertakan `manager_unavailable`, `substitute_manager_id`, dan `requires_hr_review`."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui alur kerja workspace cuti untuk peninjau pengganti dan peran HRD",
+   "description": "Perbarui `LeaveWorkspace` agar meneruskan prop `employees` ke `LeaveRequestForm`. Sesuaikan kondisi pemeriksaan peninjau: pengguna yang memiliki wewenang meninjau permintaan kini mencakup peran 'manager' (baik atasan langsung maupun atasan pengganti LV-032) dan pengguna dengan peran 'hrd' (LV-033). Berikan penanda peran baru 'HRD' pada selector 'Masuk sebagai' jika ada karyawan ber-role 'hrd'. Filter permintaan pada panel peninjauan sesuai peran aktif.",
+   "rationale": "Sesuai diagram BPMN jalur peninjau pengganti: Lane HRD (LV-033) dan Lane Atasan pengganti (LV-032). Workspace harus memungkinkan pengguna dengan peran HRD untuk masuk dan melihat panel peninjauan.",
+   "evidence": [
+    "E33",
+    "E17"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "  const actor = employees.find((e) => e.id === actorId);\n  const isManager = actor?.role === \"manager\";\n  const isHR = actor?.role === \"hrd\";\n  const canReview = isManager || isHR;\n\n  return (\n    <main className=\"leave-page\">\n      {/* header and selector */}\n      <div className=\"leave-grid\">\n        <LeaveRequestForm actorId={actorId} employees={employees} onSubmitted={reload} />\n        <div className=\"leave-stack\">\n          {canReview && (\n            <LeaveReviewPanel\n              actorId={actorId}\n              actorRole={actor?.role}\n              requests={requests}\n              onDecided={reload}\n            />\n          )}\n          <LeaveList title=\"Permintaan saya\" requests={myRequests} showEmployee={false} />\n          {canReview && (\n            <LeaveList title=\"Semua permintaan cuti\" requests={requests} showEmployee={true} />\n          )}\n        </div>\n      </div>\n    </main>\n  );",
+   "acceptance_criteria": [
+    "Prop `employees` diteruskan ke `LeaveRequestForm`.",
+    "Pengguna dengan peran HRD dapat melihat panel review cuti (`LeaveReviewPanel`).",
+    "Panel review menyaring permintaan cuti yang relevan bagi atasan pengganti dan HRD."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "LeaveReviewPanel"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Dukung penyaringan tugas peninjauan untuk atasan pengganti dan HRD",
+   "description": "Perbarui `LeaveReviewPanelProps` dengan menambahkan prop opsional `actorRole?: string`. Sesuaikan filter item peninjauan (`waiting`): sertakan permintaan yang statusnya `SUBMITTED`, bukan diajukan oleh pemohon sendiri, dan memenuhi kriteria: jika `manager_unavailable` tidak aktif maka peninjau adalah manajer normal; jika `manager_unavailable` aktif maka tampilkan jika `actorRole === 'hrd'` (dan `request.requires_hr_review` bernilai true) atau `request.substitute_manager_id === actorId`. Pada `ReviewItem`, tampilkan label informasi delegasi jika pengajuan ditugaskan ke peninjau pengganti/HRD.",
+   "rationale": "Sesuai dengan penambahan tugas LV-032 ('Tinjau sebagai atasan pengganti') dan LV-033 ('Tinjau oleh HRD') pada diagram BPMN.",
+   "evidence": [
+    "E17",
+    "E18"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveReviewPanelProps {\n  actorId: string;\n  actorRole?: string;\n  requests: LeaveRequest[];\n  onDecided: (request: LeaveRequest) => void;\n}\n\nexport function LeaveReviewPanel({ actorId, actorRole, requests, onDecided }: LeaveReviewPanelProps) {\n  const waiting = requests.filter((r) => {\n    if (r.status !== \"SUBMITTED\" || r.employee_id === actorId) return false;\n    if (r.manager_unavailable) {\n      const isAssignedSub = r.substitute_manager_id === actorId;\n      const isTargetHR = actorRole === \"hrd\" && r.requires_hr_review;\n      return isAssignedSub || isTargetHR;\n    }\n    return actorRole === \"manager\";\n  });\n\n  return (\n    <section className=\"leave-card\" aria-labelledby=\"leave-review-title\">\n      <h2 id=\"leave-review-title\">Menunggu keputusan Anda</h2>\n      {waiting.length === 0 ? (\n        <p className=\"leave-muted\">Tidak ada permintaan yang menunggu.</p>\n      ) : (\n        <ul className=\"leave-review\">\n          {waiting.map((request) => (\n            <ReviewItem key={request.id} actorId={actorId} request={request} onDecided={onDecided} />\n          ))}\n        </ul>\n      )}\n    </section>\n  );\n}",
+   "acceptance_criteria": [
+    "HRD hanya melihat pengajuan dengan `requires_hr_review` true saat atasan berhalangan.",
+    "Atasan pengganti hanya melihat pengajuan dengan `substitute_manager_id` yang sesuai dengan ID-nya.",
+    "Pemohon tidak dapat meninjau pengajuannya sendiri sekalipun terdaftar sebagai atasan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya styling untuk opsi peninjau pengganti dan checkbox delegasi pada formulir",
+   "description": "Tambahkan class CSS pendukung formulir cuti pada `leave.css`, yaitu `.leave-form__checkbox-group`, `.leave-form__substitute-section`, dan badge status delegasi `.leave-badge--substitute`. Pastikan tata letak checkbox rapi berjejer vertikal dengan indentasi dan spasi serasi dengan tema UI formulir saat ini.",
+   "rationale": "Elemen baru pada formulir pengajuan cuti (checkbox atasan berhalangan dan pilihan peninjau pengganti) membutuhkan tata letak dan spasi yang konsisten dengan desain sistem di leave.css.",
+   "evidence": [
+    "E3",
+    "E36"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-form__checkbox-group {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  font-size: 0.875rem;\n  cursor: pointer;\n}\n\n.leave-form__checkbox-group input[type=\"checkbox\"] {\n  width: auto;\n  margin: 0;\n  cursor: pointer;\n}\n\n.leave-form__substitute-section {\n  display: grid;\n  gap: 12px;\n  padding: 12px;\n  background: var(--color-page);\n  border: 1px dashed var(--color-line);\n  border-radius: var(--radius);\n  margin-top: 4px;\n}\n\n.leave-badge--substitute {\n  display: inline-block;\n  font-size: 0.75rem;\n  color: var(--color-accent);\n  background: var(--color-page);\n  border: 1px solid var(--color-line);\n  border-radius: 4px;\n  padding: 1px 6px;\n  margin-left: 6px;\n}",
+   "acceptance_criteria": [
+    "Checkbox peninjau pengganti ditampilkan rapi dengan alignment vertikal center.",
+    "Container `.leave-form__substitute-section` memiliki batas tepi dashed dan latar belakang kontras halus.",
+    "Tampilan form responsif dan tidak merusak layout grid formulir cuti yang ada."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestNewRequestWithSubstitutes"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji validasi domain pengajuan cuti dengan peninjau pengganti",
+   "description": "Tambahkan unit test untuk `NewRequestWithSubstitutes` yang memverifikasi skenario atasan berhalangan: berhasil mengajukan bila memilih atasan pengganti, HRD, atau keduanya; gagal dengan `ErrSubstituteReviewerRequired` bila `ManagerUnavailable` true namun tidak memilih keduanya; dan gagal dengan `ErrSelfReview` jika `SubstituteManagerID` sama dengan ID pemohon.",
+   "rationale": "BPMN GW-LV-HALANGAN, GW-LV-WAKIL-SPLIT, dan NOTE-GW-LV-WAKIL-SPLIT mewajibkan minimal satu peninjau pengganti dipilih saat atasan berhalangan, serta NOTE-LV-002 melarang atasan meninjau permintaannya sendiri.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestWithSubstitutes(t *testing.T) {\n\tcases := []struct {\n\t\tname string\n\t\topts SubstituteOptions\n\t\twant error\n\t}{\n\t\t{\"missing both\", SubstituteOptions{ManagerUnavailable: true}, ErrSubstituteReviewerRequired},\n\t\t{\"self review\", SubstituteOptions{ManagerUnavailable: true, SubstituteManagerID: rina.ID}, ErrSelfReview},\n\t\t{\"substitute manager only\", SubstituteOptions{ManagerUnavailable: true, SubstituteManagerID: budi.ID}, nil},\n\t\t{\"hr only\", SubstituteOptions{ManagerUnavailable: true, RequiresHRReview: true}, nil},\n\t\t{\"both reviewers\", SubstituteOptions{ManagerUnavailable: true, SubstituteManagerID: budi.ID, RequiresHRReview: true}, nil},\n\t}\n\tfor _, c := range cases {\n\t\tt.Run(c.name, func(t *testing.T) {\n\t\t\t_, err := NewRequestWithSubstitutes(rina, day(17), day(19), \"Acara keluarga\", c.opts, now)\n\t\t\tif !errors.Is(err, c.want) {\n\t\t\t\tt.Fatalf(\"want %v, got %v\", c.want, err)\n\t\t\t}\n\t\t})\n\t}\n}",
+   "acceptance_criteria": [
+    "Pengajuan dengan ManagerUnavailable = true tanpa peninjau pengganti maupun HRD menghasilkan error ErrSubstituteReviewerRequired.",
+    "Pengajuan dengan SubstituteManagerID sama dengan ID pemohon menghasilkan error ErrSelfReview.",
+    "Pengajuan yang valid dengan salah satu atau kedua opsi peninjau pengganti berhasil dibuat tanpa error."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestSubmitWithSubstitutes"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji pengajuan dan peninjauan cuti dengan atasan pengganti dan HRD pada Application Service",
+   "description": "Tambahkan unit test pada service_test.go untuk menguji fungsi Submit dengan parameter `ManagerUnavailable`, `SubstituteManagerID`, dan `RequiresHRReview`. Tambahkan juga test untuk memverifikasi bahwa atasan pengganti dan pengguna HRD dapat meninjau permintaan sesuai hak aksesnya, serta keputusan multi-reviewer mematuhi aturan persetujuan (NOTE-GW-LV-DECISION).",
+   "rationale": "Sesuai implementasi usecase Service.Submit dan Service.Review yang diperbarui untuk mendukung alur GW-LV-WAKIL-SPLIT, LV-032, LV-033, dan GW-LV-DECISION.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E48"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitWithSubstitutes(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\tin := SubmitInput{\n\t\tStartDate:           \"2026-11-17\",\n\t\tEndDate:             \"2026-11-19\",\n\t\tReason:              \"Acara keluarga\",\n\t\tManagerUnavailable:  true,\n\t\tSubstituteManagerID: \"e-budi\",\n\t\tRequiresHRReview:    true,\n\t}\n\tgot, err := svc.Submit(context.Background(), \"e-rina\", in)\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif !got.ManagerUnavailable || got.SubstituteManagerID != \"e-budi\" || !got.RequiresHRReview {\n\t\tt.Fatalf(\"substitute options not stored: %+v\", got)\n\t}\n}",
+   "acceptance_criteria": [
+    "Submit dengan opsi delegasi berhasil mengembalikan domain.LeaveRequest dengan field ManagerUnavailable, SubstituteManagerID, dan RequiresHRReview yang sesuai.",
+    "Log event store mencatat trace pengajuan dengan benar."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitWithDelegateOptions"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji endpoint HTTP pengajuan cuti dengan opsi peninjau delegasi",
+   "description": "Perbarui handler_test.go dengan menambahkan skenario POST /api/v1/leave-requests yang mengirimkan payload JSON berisi field `manager_unavailable`, `substitute_manager_id`, dan `requires_hr_review`, serta memverifikasi respons status HTTP 201 Created dan data kembalian.",
+   "rationale": "Memastikan integrasi HTTP handler meneruskan parameter delegasi dengan tepat dari request body ke service.",
+   "evidence": [
+    "E10",
+    "E37"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitWithDelegateOptions(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\tpayload := `{\"start_date\":\"2026-11-17\",\"end_date\":\"2026-11-19\",\"reason\":\"Acara\",\"manager_unavailable\":true,\"substitute_manager_id\":\"e-budi\",\"requires_hr_review\":true}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", payload)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit: %d %v\", code, body)\n\t}\n\tdata := body[\"data\"].(map[string]any)\n\tif data[\"manager_unavailable\"] != true || data[\"substitute_manager_id\"] != \"e-budi\" || data[\"requires_hr_review\"] != true {\n\t\tt.Fatalf(\"unexpected response data: %v\", data)\n\t}\n}",
+   "acceptance_criteria": [
+    "Request POST /api/v1/leave-requests dengan data delegasi menghasilkan status code 201.",
+    "Payload response 'data' mencerminkan nilai manager_unavailable, substitute_manager_id, dan requires_hr_review."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "frontend/features/leave/leave-request-form.test.tsx",
+    "symbol": "describe LeaveRequestForm"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji komponen LeaveRequestForm untuk pemilihan atasan berhalangan dan peninjau pengganti",
+   "description": "Perbarui pengujian LeaveRequestForm untuk memverifikasi interaksi form delegasi: mengaktifkan checkbox 'Atasan berhalangan' memunculkan opsi peninjau pengganti, menampilkan pesan error bila tidak ada peninjau yang dipilih, serta memanggil `submitLeaveRequest` dengan payload delegasi yang benar saat salah satu atau kedua opsi dipilih.",
+   "rationale": "Sesuai dengan perubahan pada LeaveRequestForm yang kini menangani GW-LV-HALANGAN dan GW-LV-WAKIL-SPLIT.",
+   "evidence": [
+    "E16"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"shows validation error when manager is unavailable but no substitute selected\", async () => {\n  const user = userEvent.setup();\n  const mockEmployees = [{ id: \"e-budi\", name: \"Budi\", role: \"manager\" }];\n  render(<LeaveRequestForm actorId=\"e-rina\" employees={mockEmployees} onSubmitted={vi.fn()} />);\n\n  await user.type(screen.getByLabelText(\"Mulai\"), \"2026-11-17\");\n  await user.type(screen.getByLabelText(\"Selesai\"), \"2026-11-19\");\n  await user.type(screen.getByLabelText(\"Alasan\"), \"Acara keluarga\");\n  await user.click(screen.getByLabelText(/Atasan berhalangan/i));\n  await user.click(screen.getByRole(\"button\", { name: \"Ajukan\" }));\n\n  expect(screen.getByRole(\"alert\")).toHaveTextContent(\"Pilih paling sedikit satu peninjau pengganti\");\n});",
+   "acceptance_criteria": [
+    "Form menampilkan pesan error bila checkbox atasan berhalangan aktif namun tidak ada peninjau yang dipilih.",
+    "Pemanggilan API submitLeaveRequest menyertakan manager_unavailable, substitute_manager_id, dan requires_hr_review yang sesuai saat disubmit."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.test.tsx",
+    "symbol": "describe LeaveReviewPanel"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Uji penyaringan panel peninjauan untuk atasan pengganti dan HRD",
+   "description": "Perbarui unit test LeaveReviewPanel untuk memverifikasi penyaringan daftar permintaan menunggu: peninjau pengganti melihat permintaan yang menugaskan dirinya, dan pengguna dengan `actorRole === 'hrd'` melihat permintaan dengan `requires_hr_review = true`.",
+   "rationale": "Memastikan logika filtering peninjau sesuai dengan tugas LV-032 (atasan pengganti) dan LV-033 (HRD).",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "it(\"displays delegated request to assigned substitute manager and HRD\", () => {\n  const delegatedReq: api.LeaveRequest = {\n    ...base,\n    id: \"r-sub\",\n    manager_unavailable: true,\n    substitute_manager_id: \"e-budi-sub\",\n    requires_hr_review: true,\n  };\n  const { rerender } = render(\n    <LeaveReviewPanel actorId=\"e-budi-sub\" actorRole=\"manager\" requests={[delegatedReq]} onDecided={vi.fn()} />\n  );\n  expect(screen.getByText(\"Rina · 3 hari\")).toBeInTheDocument();\n\n  rerender(\n    <LeaveReviewPanel actorId=\"e-hrd\" actorRole=\"hrd\" requests={[delegatedReq]} onDecided={vi.fn()} />\n  );\n  expect(screen.getByText(\"Rina · 3 hari\")).toBeInTheDocument();\n});",
+   "acceptance_criteria": [
+    "LeaveReviewPanel menampilkan permintaan cuti jika actorId cocok dengan substitute_manager_id.",
+    "LeaveReviewPanel menampilkan permintaan cuti jika actorRole adalah 'hrd' dan requires_hr_review bernilai true."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "BPMN menyatakan bahwa HRD dapat meninjau (LV-033), namun belum menentukan bagaimana sistem memilih akun HRD tertentu jika ada lebih dari satu pengguna dengan peran HRD, atau apakah ada pembagian antrean untuk tim HRD.",
+  "Bagaimana urutan atau batas waktu peninjauan jika kedua peninjau (atasan pengganti dan HRD) dipilih secara bersamaan (apakah terdapat SLA khusus sebelum eskalasi otomatis)?",
+  "Apakah atasan utama yang berhalangan tetap diizinkan meninjau jika tiba-tiba hadir kembali sebelum peninjau pengganti mengambil keputusan?",
+  "Apakah saat salah satu peninjau pengganti menolak, status di UI langsung berubah menjadi Ditolak dan menutup kesempatan peninjau lain untuk memutuskan?",
+  "Apakah karyawan pemohon dapat melihat rincian catatan dari masing-masing peninjau pengganti (atasan pengganti dan HRD) secara terpisah di daftar permintaan?",
+  "BPMN mendefinisikan inclusive gateway merge (GW-LV-WAKIL-JOIN) jika kedua peninjau (atasan pengganti dan HRD) dipilih, namun urutan peninjauan atau penanganan parsial (apakah peninjauan dapat dilakukan secara paralel dan kapan status akhir diperbarui) perlu diselaraskan dalam spesifikasi usecase."
+ ],
+ "failed_groups": [],
+ "tokens": 78940,
+ "seconds": 67.1
+}

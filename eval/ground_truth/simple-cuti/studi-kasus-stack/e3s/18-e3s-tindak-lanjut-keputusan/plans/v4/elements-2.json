@@ -1,0 +1,339 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_emergency_contact_and_suggested_dates.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Tambah kolom kontak darurat dan tanggal usulan pada leave_requests",
+   "description": "Buat file migrasi baru untuk menambahkan kolom emergency_contact_name, emergency_contact_phone, suggested_start_date, dan suggested_end_date pada tabel leave_requests beserta constraint validasi tanggal usulan.",
+   "rationale": "Sesuai perubahan BPMN, LV-025 membutuhkan penyimpanan kontak darurat (nama dan nomor telepon), sedangkan LV-026 menambahkan opsi bagi atasan untuk mengusulkan rentang tanggal baru saat penolakan.",
+   "evidence": [
+    "E9",
+    "E8"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN emergency_contact_name TEXT NOT NULL DEFAULT '',\n    ADD COLUMN emergency_contact_phone TEXT NOT NULL DEFAULT '',\n    ADD COLUMN suggested_start_date DATE,\n    ADD COLUMN suggested_end_date DATE;\n\nALTER TABLE leave_requests\n    ADD CONSTRAINT check_suggested_dates CHECK (\n        (suggested_start_date IS NULL AND suggested_end_date IS NULL) OR\n        (suggested_start_date IS NOT NULL AND suggested_end_date IS NOT NULL AND suggested_end_date >= suggested_start_date)\n    );",
+   "acceptance_criteria": [
+    "Migrasi 000003_emergency_contact_and_suggested_dates.up.sql dapat dijalankan tanpa error pada PostgreSQL.",
+    "Kolom emergency_contact_name, emergency_contact_phone, suggested_start_date, dan suggested_end_date tersedia di tabel leave_requests.",
+    "Constraint check_suggested_dates memvalidasi bahwa jika salah satu tanggal usulan diisi, keduanya harus terisi dan suggested_end_date >= suggested_start_date."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_emergency_contact_and_suggested_dates.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk kolom kontak darurat dan usulan tanggal",
+   "description": "Buat file migrasi down untuk menghapus constraint dan kolom yang ditambahkan pada migrasi up 000003.",
+   "rationale": "Menjaga konsistensi migrasi database agar perubahan skema dapat dibatalkan (rollback) dengan aman.",
+   "evidence": [
+    "E9"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_suggested_dates,\n    DROP COLUMN IF EXISTS emergency_contact_name,\n    DROP COLUMN IF EXISTS emergency_contact_phone,\n    DROP COLUMN IF EXISTS suggested_start_date,\n    DROP COLUMN IF EXISTS suggested_end_date;",
+   "acceptance_criteria": [
+    "Migrasi 000003_emergency_contact_and_suggested_dates.down.sql dapat dieksekusi tanpa error dan mengembalikan skema leave_requests seperti semula."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri selectRequest dan pemetaan persistensi PostgreSQL",
+   "description": "Perbarui konstanta selectRequest serta fungsi Update/SaveDecision/SaveEmergencyContact untuk mendukung kolom baru emergency contact dan suggested dates.",
+   "rationale": "Adapter postgres perlu membaca dan menyimpan atribut baru yang ditambahkan di LV-025 dan LV-026 ke/dari entitas leave_requests.",
+   "evidence": [
+    "E23",
+    "E24"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       r.emergency_contact_name, r.emergency_contact_phone,\n       r.suggested_start_date, r.suggested_end_date\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\nfunc (s Store) SaveEmergencyContact(ctx context.Context, id string, name, phone string) error {\n\t_, err := s.Pool.Exec(ctx, `\nUPDATE leave_requests\nSET emergency_contact_name = $2, emergency_contact_phone = $3\nWHERE id::text = $1`,\n\t\tid, name, phone)\n\treturn err\n}",
+   "acceptance_criteria": [
+    "Query selectRequest memuat field emergency_contact_name, emergency_contact_phone, suggested_start_date, dan suggested_end_date.",
+    "Method SaveEmergencyContact berhasil memperbarui kontak darurat pada basis data."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambah konstanta trace, error validasi, dan fungsi validasi untuk LV-025 serta LV-026 di domain",
+   "description": "Tambahkan konstanta TraceConfirmEmergency = \"LV-025\" dan TraceSuggestDates = \"LV-026\". Definisikan error domain baru: ErrEmergencyContactRequired, ErrEmergencyPhoneRequired, ErrSuggestedDatePast, ErrSuggestedDateInvalid, ErrSuggestedDateTooLong. Tambahkan field EmergencyContactName, EmergencyContactPhone, SuggestedStartDate, SuggestedEndDate pada struct LeaveRequest bila diperlukan, serta fungsi validasi ConfirmEmergencyContact dan ValidateSuggestedDates yang mematuhi batas maksimal 30 hari (kedua ujung dihitung) dan tidak boleh sebelum hari ini (now).",
+   "rationale": "BPMN menambahkan task LV-025 (Karyawan mengisi kontak darurat) dan LV-026 (Atasan mengusulkan tanggal lain yang tidak boleh sebelum hari ini dan maksimal 30 hari). Aturan validasi domain harus ditempatkan di domain layer sesuai exemplar [E30] dan [E31].",
+   "evidence": [
+    "E30",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tTraceConfirmEmergency = \"LV-025\"\n\tTraceSuggestDates      = \"LV-026\"\n)\n\nvar (\n\tErrEmergencyContactRequired = errors.New(\"nama kontak darurat wajib diisi\")\n\tErrEmergencyPhoneRequired   = errors.New(\"nomor telepon kontak darurat wajib diisi\")\n\tErrSuggestedDatePast        = errors.New(\"tanggal usulan tidak boleh sebelum hari ini\")\n\tErrSuggestedDateInvalid     = errors.New(\"rentang tanggal usulan tidak valid\")\n\tErrSuggestedDateTooLong     = errors.New(\"rentang tanggal usulan melebihi batas maksimum\")\n)\n\nfunc ValidateSuggestedDates(start, end, today time.Time) (int, error) {\n\tif start.Before(today) {\n\t\treturn 0, ErrSuggestedDatePast\n\t}\n\tif end.Before(start) {\n\t\treturn 0, ErrSuggestedDateInvalid\n\t}\n\tdays := int(end.Sub(start).Hours()/24) + 1\n\tif days > MaxDays {\n\t\treturn 0, ErrSuggestedDateTooLong\n\t}\n\treturn days, nil\n}",
+   "acceptance_criteria": [
+    "Konstanta TraceConfirmEmergency (\"LV-025\") dan TraceSuggestDates (\"LV-026\") tersedia.",
+    "Fungsi ValidateSuggestedDates mengembalikan error jika tanggal mulai sebelum hari ini atau rentang lebih dari 30 hari."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan metode use case untuk konfirmasi kontak darurat dan usulan tanggal alternatif",
+   "description": "Definisikan DTO ConfirmEmergencyInput (ContactName, ContactPhone) dan SuggestDatesInput (SuggestedStartDate, SuggestedEndDate). Tambahkan metode ConfirmEmergencyContact(ctx, actorID, requestID, in) dan SuggestAlternativeDates(ctx, actorID, requestID, in) pada struct Service. Validasi peran aktor (karyawan untuk konfirmasi darurat, atasan/manager untuk usulan tanggal), validasi input dengan domain logic, simpan ke Store, dan catat event trace dengan TraceConfirmEmergency atau TraceSuggestDates.",
+   "rationale": "Sesuai perubahan BPMN pada task LV-025 dan LV-026 yang membutuhkan penanganan logika aplikasi setelah persetujuan / penolakan.",
+   "evidence": [
+    "E5",
+    "E29",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type ConfirmEmergencyInput struct {\n\tContactName  string `json:\"contact_name\"`\n\tContactPhone string `json:\"contact_phone\"`\n}\n\ntype SuggestDatesInput struct {\n\tStartDate string `json:\"start_date\"`\n\tEndDate   string `json:\"end_date\"`\n}\n\nfunc (s Service) ConfirmEmergencyContact(ctx context.Context, actorID, reqID string, in ConfirmEmergencyInput) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil { return err }\n\tif actor.Role != domain.RoleEmployee { return domain.ErrForbidden }\n\tif strings.TrimSpace(in.ContactName) == \"\" { return domain.ErrEmergencyContactRequired }\n\tif strings.TrimSpace(in.ContactPhone) == \"\" { return domain.ErrEmergencyPhoneRequired }\n\treturn s.Store.UpdateEmergencyContact(ctx, reqID, in.ContactName, in.ContactPhone, domain.TraceConfirmEmergency)\n}",
+   "acceptance_criteria": [
+    "Service memiliki metode ConfirmEmergencyContact dan SuggestAlternativeDates.",
+    "Input tanggal usulan divalidasi tidak boleh sebelum s.Now() dan tidak melebihi 30 hari.",
+    "Perubahan status/data mencatat trace yang bersesuaian ke store."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan endpoint HTTP untuk konfirmasi kontak darurat dan usul tanggal lain",
+   "description": "Di method Register, tambahkan rute `POST /api/v1/leave-requests/{id}/confirm-emergency` ke handler `h.confirmEmergency` (LV-025) dan `POST /api/v1/leave-requests/{id}/suggest-dates` ke handler `h.suggestDates` (LV-026). Implementasikan kedua fungsi handler dengan pola decode request body, memanggil service use case terkait, dan mengembalikan respons JSON sesuai konvensi yang ada.",
+   "rationale": "Mengimplementasikan antarmuka HTTP REST API agar klien frontend dapat mengeksekusi user task LV-025 dan LV-026 sesuai perubahan BPMN.",
+   "evidence": [
+    "E4",
+    "E27",
+    "E28"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (h Handler) Register(mux *http.ServeMux) {\n\tmux.HandleFunc(\"GET /api/v1/employees\", h.employees)\n\tmux.HandleFunc(\"GET /api/v1/leave-requests\", h.list)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests\", h.submit)               // LV-001\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/approve\", h.approve) // LV-002 -> LV-003\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/reject\", h.reject)   // LV-002 -> LV-004\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/confirm-emergency\", h.confirmEmergency) // LV-025\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/suggest-dates\", h.suggestDates)         // LV-026\n}\n\nfunc (h Handler) confirmEmergency(w http.ResponseWriter, r *http.Request) {\n\tvar in application.ConfirmEmergencyInput\n\tif !decode(w, r, &in) { return }\n\tid := r.PathValue(\"id\")\n\tif err := h.Service.ConfirmEmergencyContact(r.Context(), actor(r), id, in); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"ok\": true})\n}",
+   "acceptance_criteria": [
+    "Endpoint POST /api/v1/leave-requests/{id}/confirm-emergency dan POST /api/v1/leave-requests/{id}/suggest-dates terdaftar di mux.",
+    "Request dengan payload tidak valid ditolak dengan HTTP 400 atau error yang sesuai."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": null
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan fungsi client API frontend untuk LV-025 dan LV-026",
+   "description": "Ekspor interface EmergencyContactInput dan SuggestDatesInput. Tambahkan fungsi `confirmEmergencyContact(actorId: string, id: string, input: EmergencyContactInput): Promise<void>` dan `suggestAlternativeDates(actorId: string, id: string, input: SuggestDatesInput): Promise<void>` yang memanggil endpoint backend yang bersangkutan.",
+   "rationale": "Klien frontend membutuhkan fungsi pembungkus fetch untuk berinteraksi dengan endpoint LV-025 dan LV-026 yang baru dibuat.",
+   "evidence": [
+    "E26"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface EmergencyContactInput {\n  contact_name: string;\n  contact_phone: string;\n}\n\nexport interface SuggestDatesInput {\n  start_date: string;\n  end_date: string;\n}\n\n/** LV-025 Konfirmasi kontak darurat */\nexport function confirmEmergencyContact(actorId: string, id: string, input: EmergencyContactInput): Promise<{ ok: boolean }> {\n  return api<{ ok: boolean }>(`/leave-requests/${id}/confirm-emergency`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify(input),\n  });\n}\n\n/** LV-026 Usulkan tanggal lain */\nexport function suggestAlternativeDates(actorId: string, id: string, input: SuggestDatesInput): Promise<{ ok: boolean }> {\n  return api<{ ok: boolean }>(`/leave-requests/${id}/suggest-dates`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify(input),\n  });\n}",
+   "acceptance_criteria": [
+    "Fungsi confirmEmergencyContact dan suggestAlternativeDates tersedia dan diekspor dari frontend/lib/api.ts.",
+    "Request dikirim dengan path, method POST, dan payload JSON yang sesuai."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/emergency-contact-dialog.tsx",
+    "symbol": "EmergencyContactDialog"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Buat komponen dialog atau form konfirmasi kontak darurat",
+   "description": "Menambahkan komponen antarmuka untuk tugas LV-025 ('Konfirmasi kontak darurat') yang meminta karyawan mengisi nama dan nomor telepon yang bisa dihubungi selama cuti ketika pengajuan disetujui.",
+   "rationale": "Berdasarkan BPMN, ditambahkan userTask LV-025 'Konfirmasi kontak darurat' di lane Karyawan setelah split persetujuan. Karyawan wajib mengonfirmasi kontak darurat.",
+   "evidence": [
+    "frontend/features/leave/leave-request-form.tsx:12-51"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { useState, type FormEvent } from \"react\";\n\ninterface EmergencyContactDialogProps {\n  requestId: string;\n  onSubmitContact: (contact: { name: string; phone: string }) => Promise<void>;\n  onCancel?: () => void;\n}\n\nexport function EmergencyContactDialog({ requestId, onSubmitContact, onCancel }: EmergencyContactDialogProps) {\n  const [name, setName] = useState(\"\");\n  const [phone, setPhone] = useState(\"\");\n  const [submitting, setSubmitting] = useState(false);\n\n  async function handleSubmit(e: FormEvent) {\n    e.preventDefault();\n    setSubmitting(true);\n    try {\n      await onSubmitContact({ name, phone });\n    } finally {\n      setSubmitting(false);\n    }\n  }\n\n  return (\n    <form className=\"leave-card leave-form\" onSubmit={handleSubmit}>\n      <h3>Konfirmasi Kontak Darurat</h3>\n      <label>\n        Nama Kontak\n        <input type=\"text\" required value={name} onChange={(e) => setName(e.target.value)} />\n      </label>\n      <label>\n        Nomor Telepon\n        <input type=\"tel\" required value={phone} onChange={(e) => setPhone(e.target.value)} />\n      </label>\n      <button type=\"submit\" className=\"leave-button\" disabled={submitting}>Simpan Kontak</button>\n    </form>\n  );\n}",
+   "acceptance_criteria": [
+    "Komponen merender input nama dan nomor telepon kontak darurat.",
+    "Form melakukan validasi required pada kedua field dan memanggil callback penyimpanan saat disubmit."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan opsi pengusulan tanggal alternatif pada form review penolakan",
+   "description": "Menyesuaikan form ReviewItem agar ketika atasan menolak pengajuan, atasan memiliki opsi untuk mengusulkan rentang tanggal baru (userTask LV-026 'Usulkan tanggal lain') dengan validasi tanggal tidak boleh sebelum hari ini dan rentang maksimal 30 hari.",
+   "rationale": "Berdasarkan BPMN, penolakan melalui inclusiveGateway GW-LV-TOLAK-SPLIT memungkinkan atasan menjalankan userTask LV-026 'Usulkan tanggal lain' dengan batasan tanggal tidak boleh sebelum hari ini dan paling lama 30 hari.",
+   "evidence": [
+    "frontend/features/leave/leave-review-panel.tsx:38-77",
+    "frontend/lib/api.ts:73-78"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const [proposeAlternate, setProposeAlternate] = useState(false);\nconst [suggestedStart, setSuggestedStart] = useState(\"\");\nconst [suggestedEnd, setSuggestedEnd] = useState(\"\");\n\nfunction validateProposedDates(start: string, end: string): string | null {\n  const today = new Date().toISOString().split(\"T\")[0];\n  if (start < today) return \"Tanggal usulan tidak boleh sebelum hari ini.\";\n  if (end < start) return \"Tanggal selesai usulan tidak boleh sebelum tanggal mulai.\";\n  const diffDays = Math.round((new Date(end).getTime() - new Date(start).getTime()) / 86400000) + 1;\n  if (diffDays > 30) return \"Rentang usulan paling lama 30 hari.\";\n  return null;\n}",
+   "acceptance_criteria": [
+    "Tersedia input toggle/checkbox dan date picker untuk usulan tanggal alternatif saat penolakan.",
+    "Tanggal usulan divalidasi tidak boleh mendahului hari ini dan tidak melebihi rentang 30 hari (inklusif)."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan styling untuk field usulan tanggal dan formulir kontak darurat",
+   "description": "Menambahkan styling CSS untuk mendukung elemen form kontak darurat dan opsi usulan tanggal alternatif pada komponen review cuti.",
+   "rationale": "Komponen dialog kontak darurat dan opsi usulan alternatif memerlukan layout grid dan kontrol input tanggal tambahan yang selaras dengan kelas desain yang ada.",
+   "evidence": [
+    "frontend/features/leave/leave.css:61-100"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-review__proposal {\n  margin-top: 12px;\n  padding: 12px;\n  border: 1px dashed var(--color-line);\n  border-radius: var(--radius);\n  background: var(--color-surface);\n}\n\n.leave-review__proposal-dates {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 12px;\n  margin-top: 8px;\n}",
+   "acceptance_criteria": [
+    "Style .leave-review__proposal dan .leave-review__proposal-dates diterapkan secara rapi dan selaras dengan variabel tema global."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestEmergencyContactAndProposedDates"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test domain untuk kontak darurat dan tanggal usulan baru",
+   "description": "Menambahkan pengujian domain untuk fungsi/metode baru pada leave request terkait pengisian kontak darurat (LV-025) dan validasi pengusulan tanggal alternatif oleh atasan (LV-026: tanggal usulan tidak boleh sebelum hari ini dan paling lama 30 hari).",
+   "rationale": "Perubahan BPMN menambahkan task LV-025 'Konfirmasi kontak darurat' dan LV-026 'Usulkan tanggal lain' dengan aturan validasi tanggal maksimal 30 hari dan tidak sebelum hari ini.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestProposeAlternativeDatesValidation(t *testing.T) {\n\treq, _ := NewRequest(rina, day(17), day(19), \"Acara keluarga\", now)\n\tcases := []struct {\n\t\tname       string\n\t\tstart, end time.Time\n\t\twant       error\n\t}{\n\t\t{\"start before today\", now.AddDate(0, 0, -1), now.AddDate(0, 0, 2), ErrBadDate},\n\t\t{\"longer than limit\", now.AddDate(0, 0, 1), now.AddDate(0, 0, MaxDays+2), ErrTooLong},\n\t\t{\"end before start\", now.AddDate(0, 0, 5), now.AddDate(0, 0, 2), ErrInvalidDates},\n\t}\n\tfor _, c := range cases {\n\t\tt.Run(c.name, func(t *testing.T) {\n\t\t\tif err := req.ProposeDates(budi, c.start, c.end, now); !errors.Is(err, c.want) {\n\t\t\t\tt.Fatalf(\"want %v, got %v\", c.want, err)\n\t\t\t}\n\t\t})\n\t}\n}",
+   "acceptance_criteria": [
+    "Test memastikan bahwa tanggal usulan yang sebelum hari ini ditolak.",
+    "Test memastikan durasi tanggal usulan yang melebihi batas 30 hari ditolak.",
+    "Test memastikan validasi kontak darurat (nama dan nomor telepon) berjalan dengan benar."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestConfirmEmergencyContactAndProposeDates"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test use case service untuk alur kontak darurat dan usulan tanggal alternatif",
+   "description": "Menambahkan skenario pengetesan service layer untuk mengonfirmasi kontak darurat (LV-025) dan atasan yang menolak sambil mengusulkan tanggal baru (LV-026) dengan pencatatan trace audit log yang sesuai.",
+   "rationale": "Sesuai BPMN, setelah persetujuan ada konfirmasi kontak darurat (LV-025) sebelum join, dan pada penolakan ada cabang inklusif untuk mengusulkan tanggal lain (LV-026). Layanan service harus memverifikasi flow dan pencatatan audit trail.",
+   "evidence": [
+    "E11",
+    "E12",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestConfirmEmergencyContact(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\treq, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\terr := svc.ConfirmEmergencyContact(context.Background(), \"e-rina\", req.ID, EmergencyContactInput{\n\t\tName:  \"Budi Darurat\",\n\t\tPhone: \"08123456789\",\n\t})\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif len(store.Log) < 2 || store.Log[len(store.Log)-1].Trace != \"LV-025\" {\n\t\tt.Fatalf(\"expected LV-025 trace in audit log, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "Skenario konfirmasi kontak darurat berhasil menyimpan data dan mencatat trace LV-025.",
+    "Skenario penolakan dengan usulan tanggal lain memvalidasi input tanggal dan mencatat trace LV-026."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestEmergencyContactAndProposeDatesEndpoints"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah test HTTP endpoint untuk kontak darurat dan usulan tanggal penolakan",
+   "description": "Menambahkan test API handler untuk endpoint konfirmasi kontak darurat (POST /api/v1/leave-requests/:id/emergency-contact) dan penolakan berusulan (POST /api/v1/leave-requests/:id/reject dengan usulan tanggal).",
+   "rationale": "Memastikan HTTP adapter menerima request payload LV-025 dan LV-026, memeriksa header otorisasi X-Actor-Id, serta mengembalikan status HTTP yang benar.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestConfirmEmergencyContactEndpoint(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tpayload := `{\"name\":\"Dewi\",\"phone\":\"0812345678\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/emergency-contact\", \"e-rina\", payload)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"emergency contact: %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "Endpoint konfirmasi kontak darurat mengembalikan 200 OK saat payload valid.",
+    "Endpoint penolakan dengan tanggal usulan menghasilkan 200 OK dan memperbarui status permintaan."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "frontend/lib/api.test.ts",
+    "symbol": "apiTestEmergencyAndAlternativeDates"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah test frontend API client untuk fungsi kontak darurat dan penolakan berusulan",
+   "description": "Menambahkan unit test pada fungsi client frontend api.ts untuk memanggil API konfirmasi kontak darurat dan menolak dengan tanggal alternatif usulan.",
+   "rationale": "Frontend membutuhkan pemanggilan API baru sesuai task LV-025 dan LV-026 agar konsisten dengan payload yang diharapkan backend.",
+   "evidence": [
+    "E37"
+   ],
+   "code_language": "ts",
+   "code_sketch": "it(\"submits emergency contact information\", async () => {\n  const fetchMock = reply(200, { data: { id: \"r1\", status: \"APPROVED\" } });\n  await confirmEmergencyContact(\"e-rina\", \"r1\", { name: \"Dewi\", phone: \"0812345678\" });\n\n  const [url, init] = fetchMock.mock.calls[0];\n  expect(url).toBe(\"/api/v1/leave-requests/r1/emergency-contact\");\n  expect(init.method).toBe(\"POST\");\n  expect(JSON.parse(init.body)).toEqual({ name: \"Dewi\", phone: \"0812345678\" });\n});",
+   "acceptance_criteria": [
+    "Test memverifikasi URL, method POST, header actor ID, dan body JSON yang dikirimkan untuk LV-025.",
+    "Test memverifikasi parameter opsional tanggal usulan pada fungsi reject."
+   ],
+   "confidence": 0.9
+  }
+ ],
+ "risks": [
+  "Apakah konfirmasi kontak darurat (LV-025) wajib diisi sebelum status menjadi APPROVED sepenuhnya atau dapat diisi secara terpisah setelah persetujuan manajer?",
+  "Apakah tanggal usulan (LV-026) harus divalidasi tidak boleh sebelum hari ini langsung pada level constraint database atau cukup pada validasi usecase/domain?",
+  "BPMN tidak mendefinisikan secara spesifik apakah pengusulan tanggal alternatif (LV-026) langsung mengubah pengajuan cuti yang ditolak menjadi pengajuan baru atau hanya dicatat sebagai catatan/rekomendasi saran.",
+  "BPMN tidak menjelaskan status akhir atau tahapan berikutnya bagi karyawan setelah atasan mengusulkan tanggal lain pada percabangan penolakan.",
+  "Bagaimana format payload API persisnya ketika penolakan disertai usulan tanggal baru, apakah dikirimkan ke endpoint terpisah atau bagian dari payload reject?",
+  "Apakah konfirmasi kontak darurat menghalangi perubahan status cuti menjadi final, atau disimpan secara independen dalam paralel flow?",
+  "Apakah konfirmasi kontak darurat (LV-025) wajib diisi sebelum status cuti menjadi fully approved atau berjalan paralel tanpa memblokir finalisasi?",
+  "Apakah karyawan harus memberikan persetujuan atau konfirmasi terpisah atas tanggal usulan baru dari atasan (LV-026)?"
+ ],
+ "failed_groups": [],
+ "tokens": 21717,
+ "seconds": 18.8
+}

@@ -1,0 +1,399 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_rejection_followups.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema tabel untuk penjadwalan pembicaraan dan tanggapan penolakan",
+   "description": "Menambahkan tabel `leave_followups` (atau kolom pada tabel terkait) untuk menampung data pembicaraan yang dijadwalkan oleh atasan (LV-029) dengan batas maksimal 7 hari setelah penolakan, serta tanggapan penolakan dari karyawan (LV-031) maksimal 500 karakter. Tabel ini memiliki relasi foreign key ke `leave_requests(id)` dan `employees(id)` serta pencatatan audit waktu.",
+   "rationale": "BPMN menambahkan dua task paralel setelah penolakan cuti (LV-004): task atasan 'Jadwalkan pembicaraan' (LV-029) dan task karyawan 'Tanggapi penolakan' (LV-031) dengan batasan tanggapan maksimal 500 karakter dan tanggal pembicaraan maksimal 7 hari setelah penolakan.",
+   "evidence": [
+    "E9",
+    "E25"
+   ],
+   "code_language": "sql",
+   "code_sketch": "CREATE TABLE leave_followups (\n    id BIGSERIAL PRIMARY KEY,\n    request_id UUID NOT NULL REFERENCES leave_requests(id) ON DELETE CASCADE,\n    meeting_date DATE,\n    meeting_scheduled_by TEXT REFERENCES employees(id),\n    meeting_scheduled_at TIMESTAMPTZ,\n    response_text TEXT CHECK (response_text IS NULL OR char_length(response_text) BETWEEN 1 AND 500),\n    responded_by TEXT REFERENCES employees(id),\n    responded_at TIMESTAMPTZ,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n    CONSTRAINT uq_leave_followup_request UNIQUE (request_id)\n);\n\nCREATE INDEX leave_followups_request_idx ON leave_followups (request_id);",
+   "acceptance_criteria": [
+    "Migrasi 000003_rejection_followups.up.sql dapat dijalankan tanpa error di PostgreSQL.",
+    "Tabel leave_followups terbentuk dengan constraint UNIQUE pada request_id dan CHECK char_length maksimal 500 untuk response_text."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_rejection_followups.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk penghapusan tabel tindak lanjut penolakan",
+   "description": "Membuat skrip rollback SQL untuk mendrop tabel `leave_followups` yang dibuat pada file migrasi 000003_rejection_followups.up.sql.",
+   "rationale": "Sesuai konvensi proyek migrations, setiap file .up.sql wajib memiliki pasangan .down.sql.",
+   "evidence": [
+    "E39",
+    "E40"
+   ],
+   "code_language": "sql",
+   "code_sketch": "DROP TABLE IF EXISTS leave_followups;",
+   "acceptance_criteria": [
+    "Skrip migrasi rollback berhasil mendrop tabel leave_followups secara bersih."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Tambahkan method penyimpanan dan pembacaan follow-up penolakan pada Store PostgreSQL",
+   "description": "Menambahkan fungsi pada `Store` untuk mencatat penjadwalan pembicaraan (`ScheduleMeeting`) dan tanggapan karyawan (`SubmitRejectionResponse`) serta memperbarui query detail atau menambahkan query untuk memuat detail follow-up bersama dengan pencatatan event ke `leave_events`.",
+   "rationale": "Task LV-029 dan LV-031 membutuhkan penyimpanan dan pengambilan data pembicaraan serta tanggapan penolakan pada layer database Postgres.",
+   "evidence": [
+    "E7",
+    "E8",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s Store) SaveMeetingSchedule(ctx context.Context, reqID string, managerID string, meetingDate time.Time, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\t_, err := tx.Exec(ctx, `\n\t\t\tINSERT INTO leave_followups (request_id, meeting_date, meeting_scheduled_by, meeting_scheduled_at)\n\t\t\tVALUES ($1::uuid, $2, $3, NOW())\n\t\t\tON CONFLICT (request_id) DO UPDATE \n\t\t\tSET meeting_date = EXCLUDED.meeting_date, meeting_scheduled_by = EXCLUDED.meeting_scheduled_by, meeting_scheduled_at = NOW()`, \n\t\t\treqID, meetingDate, managerID)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn event(ctx, tx, reqID, managerID, trace, \"MEETING_SCHEDULED\", nil)\n\t})\n}\n\nfunc (s Store) SaveRejectionResponse(ctx context.Context, reqID string, empID string, response string, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\t_, err := tx.Exec(ctx, `\n\t\t\tINSERT INTO leave_followups (request_id, response_text, responded_by, responded_at)\n\t\t\tVALUES ($1::uuid, $2, $3, NOW())\n\t\t\tON CONFLICT (request_id) DO UPDATE \n\t\t\tSET response_text = EXCLUDED.response_text, responded_by = EXCLUDED.responded_by, responded_at = NOW()`, \n\t\t\treqID, response, empID)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn event(ctx, tx, reqID, empID, trace, \"RESPONSE_SUBMITTED\", nil)\n\t})\n}",
+   "acceptance_criteria": [
+    "Fungsi SaveMeetingSchedule dan SaveRejectionResponse berhasil menyimpan ke leave_followups dan menyisipkan baris di leave_events dalam satu transaksi.",
+    "Query eksekusi gagal jika terjadi pelanggaran constraint database."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "domain"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan konstanta trace, batas aturan, dan validasi domain untuk tindak lanjut penolakan",
+   "description": "Tambahkan konstanta trace `TraceScheduleMeeting = \"LV-029\"` dan `TraceRespond = \"LV-031\"`. Tambahkan error domain `ErrMeetingTooLate`, `ErrResponseTooLong`, `ErrResponseEmpty`, `ErrNotRejected`. Tambahkan fungsi validasi domain untuk verifikasi penjadwalan pembicaraan (hanya untuk pengajuan dengan status REJECTED, oleh atasan/manager, dan tanggal pembicaraan maksimal 7 hari setelah penolakan) serta tanggapan karyawan (hanya untuk pengajuan REJECTED, oleh karyawan pemilik pengajuan, tidak boleh kosong, dan maksimal 500 karakter).",
+   "rationale": "Sesuai perubahan BPMN pada LV-029 (Jadwalkan pembicaraan - batas maksimal 7 hari setelah penolakan) dan LV-031 (Tanggapi penolakan - maksimal 500 karakter). Logika domain memastikan integritas aturan bisnis sebelum disimpan ke store.",
+   "evidence": [
+    "E29",
+    "E30",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tTraceScheduleMeeting = \"LV-029\"\n\tTraceRespond         = \"LV-031\"\n\tMaxResponseLength    = 500\n\tMaxMeetingDays       = 7\n)\n\nvar (\n\tErrNotRejected     = errors.New(\"leave request is not rejected\")\n\tErrMeetingTooLate  = errors.New(\"meeting must be scheduled within 7 days of rejection\")\n\tErrResponseEmpty   = errors.New(\"response text cannot be empty\")\n\tErrResponseTooLong = errors.New(\"response text cannot exceed 500 characters\")\n)\n\nfunc ValidateMeetingSchedule(req LeaveRequest, actor Employee, meetingDate time.Time) error {\n\tif actor.Role != RoleManager {\n\t\treturn ErrForbidden\n\t}\n\tif req.Status != StatusRejected {\n\t\treturn ErrNotRejected\n\t}\n\tif req.ReviewedAt == nil || meetingDate.Before(*req.ReviewedAt) || meetingDate.After(req.ReviewedAt.AddDate(0, 0, MaxMeetingDays)) {\n\t\treturn ErrMeetingTooLate\n\t}\n\treturn nil\n}\n\nfunc ValidateRejectionResponse(req LeaveRequest, actor Employee, text string) (string, error) {\n\tif actor.ID != req.EmployeeID {\n\t\treturn \"\", ErrForbidden\n\t}\n\tif req.Status != StatusRejected {\n\t\treturn \"\", ErrNotRejected\n\t}\n\ttext = strings.TrimSpace(text)\n\tif text == \"\" {\n\t\treturn \"\", ErrResponseEmpty\n\t}\n\tif len([]rune(text)) > MaxResponseLength {\n\t\treturn \"\", ErrResponseTooLong\n\t}\n\treturn text, nil\n}",
+   "acceptance_criteria": [
+    "Penjadwalan pembicaraan pada pengajuan yang tidak berstatus REJECTED mengembalikan ErrNotRejected.",
+    "Penjadwalan oleh non-manager mengembalikan ErrForbidden.",
+    "Penjadwalan pertemuan lebih dari 7 hari setelah tanggal penolakan (ReviewedAt) mengembalikan ErrMeetingTooLate.",
+    "Tanggapan penolakan oleh pengguna selain pemilik pengajuan mengembalikan ErrForbidden.",
+    "Tanggapan penolakan kosong mengembalikan ErrResponseEmpty dan yang lebih dari 500 karakter mengembalikan ErrResponseTooLong."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan method ScheduleMeeting dan SubmitResponse pada Service",
+   "description": "Definisikan tipe input `ScheduleMeetingInput` (berisi field `MeetingDate string`) dan `SubmitResponseInput` (berisi field `Response string`). Perbarui interface `Store` di application layer agar memuat `SaveMeetingSchedule(ctx, reqID, managerID, meetingDate, trace)` dan `SaveRejectionResponse(ctx, reqID, empID, response, trace)`. Implementasikan fungsi `ScheduleMeeting` dan `SubmitResponse` pada `Service` yang memvalidasi otorisasi aktor dan aturan domain sebelum memanggil store terkait.",
+   "rationale": "Menghubungkan usecase LV-029 dan LV-031 dari adapter HTTP ke domain dan store PostgreSQL yang telah dibuat pada layer DB.",
+   "evidence": [
+    "E4",
+    "E5",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type ScheduleMeetingInput struct {\n\tMeetingDate string `json:\"meeting_date\"`\n}\n\ntype SubmitResponseInput struct {\n\tResponse string `json:\"response\"`\n}\n\nfunc (s Service) ScheduleMeeting(ctx context.Context, actorID string, reqID string, in ScheduleMeetingInput) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn err\n\t}\n\treq, err := s.Store.Get(ctx, reqID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tmDate, err := time.Parse(time.DateOnly, in.MeetingDate)\n\tif err != nil {\n\t\treturn ErrBadDate\n\t}\n\tif err := domain.ValidateMeetingSchedule(req, actor, mDate); err != nil {\n\t\treturn err\n\t}\n\treturn s.Store.SaveMeetingSchedule(ctx, reqID, actor.ID, mDate, domain.TraceScheduleMeeting)\n}\n\nfunc (s Service) SubmitResponse(ctx context.Context, actorID string, reqID string, in SubmitResponseInput) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn err\n\t}\n\treq, err := s.Store.Get(ctx, reqID)\n\tif err != nil {\n\t\treturn err\n\t}\n\tcleanText, err := domain.ValidateRejectionResponse(req, actor, in.Response)\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn s.Store.SaveRejectionResponse(ctx, reqID, actor.ID, cleanText, domain.TraceRespond)\n}",
+   "acceptance_criteria": [
+    "Service.ScheduleMeeting berhasil menyimpan tanggal pembicaraan dan event LV-029 ketika divalidasi dengan benar.",
+    "Service.SubmitResponse berhasil menyimpan teks tanggapan penolakan dan event LV-031 ketika teks memenuhi syarat batas 500 karakter.",
+    "Mengembalikan error validasi domain yang sesuai ketika tanggal atau teks tidak valid."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan route HTTP dan buat handler untuk schedule-meeting dan respond",
+   "description": "Tambahkan route `POST /api/v1/leave-requests/{id}/schedule-meeting` (LV-029) dan `POST /api/v1/leave-requests/{id}/respond` (LV-031) pada method `Register`. Buat method `scheduleMeeting` dan `respondRejection` pada `Handler` yang membaca id dari path parameter `r.PathValue(\"id\")`, men-decode payload, memanggil usecase `Service`, dan memetakan error domain baru (`ErrMeetingTooLate`, `ErrResponseTooLong`, `ErrResponseEmpty`, `ErrNotRejected`) pada tabel mapping error `failures`.",
+   "rationale": "Menyediakan endpoint REST API bagi pengguna atasan (LV-029) dan karyawan (LV-031) agar dapat berinteraksi dengan proses lanjutan penolakan izin cuti.",
+   "evidence": [
+    "E21",
+    "E26",
+    "E27",
+    "E28"
+   ],
+   "code_language": "go",
+   "code_sketch": "// In Register:\nmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/schedule-meeting\", h.scheduleMeeting) // LV-029\nmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/respond\", h.respondRejection)         // LV-031\n\nfunc (h Handler) scheduleMeeting(w http.ResponseWriter, r *http.Request) {\n\treqID := r.PathValue(\"id\")\n\tvar in application.ScheduleMeetingInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tif err := h.Service.ScheduleMeeting(r.Context(), actor(r), reqID, in); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"message\": \"Pertemuan berhasil dijadwalkan.\"})\n}\n\nfunc (h Handler) respondRejection(w http.ResponseWriter, r *http.Request) {\n\treqID := r.PathValue(\"id\")\n\tvar in application.SubmitResponseInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tif err := h.Service.SubmitResponse(r.Context(), actor(r), reqID, in); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"message\": \"Tanggapan berhasil dikirim.\"})\n}",
+   "acceptance_criteria": [
+    "Endpoint POST /api/v1/leave-requests/{id}/schedule-meeting merespons status 200 saat penjadwalan berhasil dan status 400/403/422 sesuai domain error.",
+    "Endpoint POST /api/v1/leave-requests/{id}/respond merespons status 200 saat tanggapan penolakan berhasil disimpan.",
+    "Input yang melebihi 500 karakter atau tanggal di luar 7 hari menghasilkan problem response yang sesuai standar handler."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "api"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan fungsi client API scheduleMeeting dan submitRejectionResponse",
+   "description": "Tambahkan fungsi `scheduleMeeting(id: string, meetingDate: string): Promise<void>` dan `submitRejectionResponse(id: string, response: string): Promise<void>` pada pustaka HTTP client frontend `frontend/lib/api.ts`. Fungsi mengirimkan request POST dengan menyertakan header aktor `X-Actor-Id` dan JSON payload ke masing-masing endpoint backend yang baru.",
+   "rationale": "Menghubungkan lapisan antarmuka pengguna frontend dengan endpoint API backend yang baru ditambahkan untuk memenuhi alur LV-029 dan LV-031.",
+   "evidence": [
+    "E26"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export async function scheduleMeeting(id: string, meetingDate: string, actorId: string): Promise<void> {\n  const res = await fetch(`/api/v1/leave-requests/${id}/schedule-meeting`, {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json', 'X-Actor-Id': actorId },\n    body: JSON.stringify({ meeting_date: meetingDate }),\n  });\n  if (!res.ok) {\n    const err = await res.json().catch(() => ({}));\n    throw new Error(err.message || 'Gagal menjadwalkan pembicaraan');\n  }\n}\n\nexport async function submitRejectionResponse(id: string, response: string, actorId: string): Promise<void> {\n  const res = await fetch(`/api/v1/leave-requests/${id}/respond`, {\n    method: 'POST',\n    headers: { 'Content-Type': 'application/json', 'X-Actor-Id': actorId },\n    body: JSON.stringify({ response }),\n  });\n  if (!res.ok) {\n    const err = await res.json().catch(() => ({}));\n    throw new Error(err.message || 'Gagal mengirim tanggapan penolakan');\n  }\n}",
+   "acceptance_criteria": [
+    "Fungsi scheduleMeeting melakukan POST ke /api/v1/leave-requests/{id}/schedule-meeting dengan payload { meeting_date }.",
+    "Fungsi submitRejectionResponse melakukan POST ke /api/v1/leave-requests/{id}/respond dengan payload { response }.",
+    "Keduanya melempar Error jika respons status HTTP tidak OK."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-followup-modal.tsx",
+    "symbol": "LeaveFollowupModal"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Buat komponen modal dialog untuk tindak lanjut penolakan cuti (LV-029 & LV-031)",
+   "description": "Buat komponen `LeaveFollowupModal` untuk menangani user task tindak lanjut penolakan: penjadwalan pembicaraan oleh atasan (LV-029) dan pengiriman tanggapan oleh karyawan (LV-031). Modal menerima prop `request: LeaveRequest`, `actorRole: string`, `actorId: string`, `isOpen: boolean`, `onClose: () => void`, dan `onSuccess: () => void`. Jika aktor adalah atasan (`manager`), tampilkan input tanggal pertemuan dengan validasi client-side tidak boleh lebih dari 7 hari dari tanggal penolakan (`reviewedAt`). Jika aktor adalah karyawan (`employee`), tampilkan textarea tanggapan maksimal 500 karakter dengan penghitung sisa karakter. Panggil `scheduleMeeting` atau `submitRejectionResponse` dari `@/lib/api` saat submit.",
+   "rationale": "Sesuai dengan perubahan proses BPMN setelah gateway GW-LV-LANJUTAN-SPLIT, terdapat user task LV-029 (Atasan menjadwalkan pembicaraan maksimal 7 hari setelah penolakan) dan LV-031 (Karyawan menanggapi alasan penolakan maksimal 500 karakter). Komponen UI modal ini menyediakan interaksi yang dibutuhkan untuk menyelesaikan kedua task tersebut.",
+   "evidence": [
+    "NOTE-LV-029",
+    "NOTE-LV-031",
+    "E18",
+    "E34"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { useState, type FormEvent } from \"react\";\nimport { type LeaveRequest, scheduleMeeting, submitRejectionResponse } from \"@/lib/api\";\n\ninterface LeaveFollowupModalProps {\n  request: LeaveRequest;\n  actorRole: \"manager\" | \"employee\";\n  actorId: string;\n  onClose: () => void;\n  onSuccess: () => void;\n}\n\nexport function LeaveFollowupModal({ request, actorRole, actorId, onClose, onSuccess }: LeaveFollowupModalProps) {\n  const [meetingDate, setMeetingDate] = useState(\"\");\n  const [response, setResponse] = useState(\"\");\n  const [error, setError] = useState<string | null>(null);\n  const [busy, setBusy] = useState(false);\n\n  async function submit(e: FormEvent) {\n    e.preventDefault();\n    setError(null);\n    setBusy(true);\n    try {\n      if (actorRole === \"manager\") {\n        await scheduleMeeting(request.id, meetingDate, actorId);\n      } else {\n        if (!response.trim()) throw new Error(\"Tanggapan tidak boleh kosong\");\n        await submitRejectionResponse(request.id, response.trim(), actorId);\n      }\n      onSuccess();\n      onClose();\n    } catch (err: any) {\n      setError(err.message || \"Gagal memproses aksi.\");\n    } finally {\n      setBusy(false);\n    }\n  }\n\n  return (\n    <div className=\"leave-modal-backdrop\" role=\"dialog\" aria-modal=\"true\">\n      <div className=\"leave-card leave-modal\">\n        <h3>{actorRole === \"manager\" ? \"Jadwalkan Pembicaraan\" : \"Tanggapi Penolakan\"}</h3>\n        <form onSubmit={submit} className=\"leave-form\">\n          {actorRole === \"manager\" ? (\n            <label>\n              Tanggal Pembicaraan (maks. 7 hari dari penolakan)\n              <input type=\"date\" required value={meetingDate} onChange={(e) => setMeetingDate(e.target.value)} />\n            </label>\n          ) : (\n            <label>\n              Tanggapan (maks. 500 karakter)\n              <textarea rows={4} maxLength={500} required value={response} onChange={(e) => setResponse(e.target.value)} />\n              <small className=\"leave-muted\">{500 - response.length} karakter tersisa</small>\n            </label>\n          )}\n          {error && <p className=\"leave-error\">{error}</p>}\n          <div className=\"leave-modal__actions\">\n            <button type=\"button\" className=\"leave-button leave-button--secondary\" onClick={onClose} disabled={busy}>Batal</button>\n            <button type=\"submit\" className=\"leave-button\" disabled={busy}>{busy ? \"Menyimpan...\" : \"Kirim\"}</button>\n          </div>\n        </form>\n      </div>\n    </div>\n  );\n}",
+   "acceptance_criteria": [
+    "Modal menampilkan form pemilihan tanggal jika aktor adalah manager (LV-029).",
+    "Modal menampilkan textarea hingga maksimal 500 karakter dengan validasi input jika aktor adalah employee (LV-031).",
+    "Menampilkan pesan kesalahan jika API gagal atau input tidak valid.",
+    "Menutup modal dan memicu callback onSuccess setelah data berhasil disimpan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan kolom aksi tindak lanjut penolakan pada tabel daftar pengajuan cuti",
+   "description": "Perbarui komponen `LeaveList` agar menerima prop `actorRole: string`, `actorId: string`, dan `onUpdated?: () => void`. Tambahkan kolom 'Aksi' pada header dan baris tabel jika pengajuan berstatus 'REJECTED'. Berikan tombol untuk membuka modal tindak lanjut: jika aktor adalah atasan (`manager`), tampilkan tombol 'Jadwalkan Pembicaraan' (LV-029); jika aktor adalah pemilik pengajuan (`employee`), tampilkan tombol 'Tanggapi' (LV-031). Kelola state modal yang dibuka saat tombol diklik.",
+   "rationale": "Sesuai BPMN LV-007, LV-029, dan LV-031, setelah permintaan cuti ditolak, atasan perlu menjadwalkan pembicaraan dan karyawan dapat memberikan tanggapan atas penolakan tersebut melalui daftar pengajuan cuti.",
+   "evidence": [
+    "NOTE-LV-007",
+    "NOTE-LV-029",
+    "NOTE-LV-031",
+    "E32"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// In LeaveList component:\nimport { useState } from \"react\";\nimport { LeaveFollowupModal } from \"./leave-followup-modal\";\n\ninterface LeaveListProps {\n  title: string;\n  requests: LeaveRequest[];\n  showEmployee: boolean;\n  actorRole?: \"manager\" | \"employee\";\n  actorId?: string;\n  onUpdated?: () => void;\n}\n\n// Inside LeaveList table row render:\nconst [activeRequest, setActiveRequest] = useState<LeaveRequest | null>(null);\n\n// ... in thead: <th scope=\"col\">Aksi</th>\n// ... in tbody tr td:\n<td>\n  {r.status === \"REJECTED\" && actorRole && (\n    <button\n      type=\"button\"\n      className=\"leave-button leave-button--small\"\n      onClick={() => setActiveRequest(r)}\n    >\n      {actorRole === \"manager\" ? \"Jadwalkan\" : \"Tanggapi\"}\n    </button>\n  )}\n</td>\n\n{activeRequest && actorRole && actorId && (\n  <LeaveFollowupModal\n    request={activeRequest}\n    actorRole={actorRole}\n    actorId={actorId}\n    onClose={() => setActiveRequest(null)}\n    onSuccess={() => { setActiveRequest(null); onUpdated?.(); }}\n  />\n)}",
+   "acceptance_criteria": [
+    "Kolom aksi muncul pada baris pengajuan cuti yang memiliki status REJECTED.",
+    "Tombol aksi berlabel 'Jadwalkan' untuk manajer dan 'Tanggapi' untuk karyawan.",
+    "Mengklik tombol membuka modal tindak lanjut dengan request yang sesuai."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Operkan role dan aksi reload ke LeaveList dari LeaveWorkspace",
+   "description": "Perbarui pemanggilan `LeaveList` di `LeaveWorkspace` agar meneruskan prop `actorRole={manager ? 'manager' : 'employee'}`, `actorId={actor.id}`, dan `onUpdated={reload}` sehingga aksi penjadwalan pembicaraan dan penulisan tanggapan dapat memperbarui data pada workspace setelah submit.",
+   "rationale": "Komponen workspace memegang state aktif aktor dan fungsi reload data cuti, yang dibutuhkan oleh komponen `LeaveList` untuk mengaitkan aksi LV-029 dan LV-031.",
+   "evidence": [
+    "E43",
+    "NOTE-LV-007"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// In LeaveWorkspace inside return:\n<LeaveList\n  title={manager ? \"Semua permintaan\" : \"Permintaan saya\"}\n  requests={requests}\n  showEmployee={manager}\n  actorRole={manager ? \"manager\" : \"employee\"}\n  actorId={actor.id}\n  onUpdated={reload}\n/>",
+   "acceptance_criteria": [
+    "LeaveList menerima `actorRole`, `actorId`, dan `onUpdated` yang valid.",
+    "Setelah atasan menjadwalkan pembicaraan atau karyawan menanggapi penolakan, daftar permintaan cuti direfresh secara otomatis."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya CSS untuk modal tindak lanjut dan tombol ukuran kecil",
+   "description": "Tambahkan aturan CSS pada `leave.css` untuk kelas `.leave-modal-backdrop`, `.leave-modal`, `.leave-modal__actions`, `.leave-button--secondary`, dan `.leave-button--small`. Pastikan modal memiliki backdrop transparan gelap, terpusat, dengan padding dan radius yang konsisten dengan tema desain Simple Cuti.",
+   "rationale": "Dibutuhkan styling untuk modal input tindak lanjut penolakan cuti (LV-029 & LV-031) serta tombol pemicu aksi pada tabel agar sesuai dengan panduan desain UI aplikasi.",
+   "evidence": [
+    "E3",
+    "E35",
+    "E36"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-modal-backdrop {\n  position: fixed;\n  inset: 0;\n  background: rgba(0, 0, 0, 0.45);\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  z-index: 100;\n  padding: var(--space);\n}\n\n.leave-modal {\n  width: 100%;\n  max-width: 480px;\n  background: var(--color-surface);\n  border-radius: var(--radius);\n  padding: 24px;\n  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.15);\n}\n\n.leave-modal__actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 12px;\n  margin-top: 16px;\n}\n\n.leave-button--secondary {\n  background: var(--color-page);\n  color: var(--color-ink);\n  border: 1px solid var(--color-line);\n}\n\n.leave-button--secondary:hover {\n  background: var(--color-line);\n}\n\n.leave-button--small {\n  padding: 4px 12px;\n  font-size: 0.8125rem;\n}",
+   "acceptance_criteria": [
+    "Modal dialog tampil di tengah layar dengan backdrop gelap yang memblokir interaksi di belakangnya.",
+    "Tombol kecil pada baris tabel tampil proporsional tanpa merusak layout tabel pengajuan cuti."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestValidateMeetingSchedule"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan unit test domain untuk validasi penjadwalan pembicaraan dan tanggapan penolakan",
+   "description": "Menambahkan pengujian unit di paket domain untuk fungsi `ValidateMeetingSchedule` dan `ValidateRejectionResponse`. Kasus uji meliputi penjadwalan pembicaraan oleh non-manajer (harus gagal ErrForbidden), status bukan REJECTED (ErrNotRejected), tanggal melebihi 7 hari setelah penolakan (ErrMeetingTooLate), dan tanggal valid. Untuk tanggapan penolakan, uji aktor bukan pemilik (ErrForbidden), status bukan REJECTED (ErrNotRejected), teks kosong (ErrResponseEmpty), teks melebihi 500 karakter (ErrResponseTooLong), serta teks valid yang di-trim.",
+   "rationale": "Perubahan BPMN menambahkan task LV-029 dan LV-031 dengan aturan bisnis 7 hari untuk pembicaraan dan batas 500 karakter untuk tanggapan penolakan. Validasi domain harus diverifikasi dengan unit test.",
+   "evidence": [
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestValidateMeetingSchedule(t *testing.T) {\n\treviewed := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)\n\treq := LeaveRequest{ID: \"r1\", EmployeeID: \"e-rina\", Status: StatusRejected, ReviewedAt: &reviewed}\n\tif err := ValidateMeetingSchedule(req, rina, reviewed.AddDate(0, 0, 1)); !errors.Is(err, ErrForbidden) {\n\t\tt.Fatalf(\"want ErrForbidden, got %v\", err)\n\t}\n\tif err := ValidateMeetingSchedule(req, budi, reviewed.AddDate(0, 0, 8)); !errors.Is(err, ErrMeetingTooLate) {\n\t\tt.Fatalf(\"want ErrMeetingTooLate, got %v\", err)\n\t}\n\tif err := ValidateMeetingSchedule(req, budi, reviewed.AddDate(0, 0, 5)); err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n}\n\nfunc TestValidateRejectionResponse(t *testing.T) {\n\treviewed := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)\n\treq := LeaveRequest{ID: \"r1\", EmployeeID: \"e-rina\", Status: StatusRejected, ReviewedAt: &reviewed}\n\tif _, err := ValidateRejectionResponse(req, budi, \"Halo\"); !errors.Is(err, ErrForbidden) {\n\t\tt.Fatalf(\"want ErrForbidden, got %v\", err)\n\t}\n\tif _, err := ValidateRejectionResponse(req, rina, \"  \"); !errors.Is(err, ErrResponseEmpty) {\n\t\tt.Fatalf(\"want ErrResponseEmpty, got %v\", err)\n\t}\n\tlong := strings.Repeat(\"a\", MaxResponseLength+1)\n\tif _, err := ValidateRejectionResponse(req, rina, long); !errors.Is(err, ErrResponseTooLong) {\n\t\tt.Fatalf(\"want ErrResponseTooLong, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "go test ./backend/internal/leave/domain/... lolos pengujian tanpa kegagalan.",
+    "Kasus error batas 7 hari (ErrMeetingTooLate) dan batas 500 karakter (ErrResponseTooLong) teruji secara tepat."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "Store"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui test double Store leavetest dengan implementasi method follow-up penolakan",
+   "description": "Menambahkan method `SaveMeetingSchedule` dan `SaveRejectionResponse` pada in-memory mock `Store` di `backend/internal/leave/leavetest/store.go` untuk memenuhi interface `Store` dari application layer. Menyimpan entri event ke dalam `s.Log` dengan trace masing-masing (`LV-029` dan `LV-031`).",
+   "rationale": "Interface Store di package application diperluas dengan SaveMeetingSchedule dan SaveRejectionResponse. Test double harus mengimplementasikan method ini agar unit test service dan http handler dapat berjalan.",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s *Store) SaveMeetingSchedule(_ context.Context, reqID string, managerID string, meetingDate time.Time, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\ts.Log = append(s.Log, Event{RequestID: reqID, Trace: trace})\n\treturn nil\n}\n\nfunc (s *Store) SaveRejectionResponse(_ context.Context, reqID string, empID string, response string, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\ts.Log = append(s.Log, Event{RequestID: reqID, Trace: trace})\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "leavetest.Store mengimplementasikan method SaveMeetingSchedule dan SaveRejectionResponse.",
+    "Event dengan trace LV-029 dan LV-031 tersimpan pada slice s.Log saat dipanggil."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestScheduleMeetingAndSubmitResponseTraces"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian usecase Service untuk ScheduleMeeting dan SubmitResponse",
+   "description": "Menambahkan test case di `service_test.go` yang memastikan method `ScheduleMeeting` menyimpan log event dengan trace `domain.TraceScheduleMeeting` (\"LV-029\") dan `SubmitResponse` menyimpan log event dengan trace `domain.TraceRespond` (\"LV-031\"). Pastikan juga penolakan input tanggal tidak valid me-return `ErrBadDate`.",
+   "rationale": "Service layer bertanggung jawab mengorkestrasi validasi domain dan memanggil store dengan trace LV-029 dan LV-031.",
+   "evidence": [
+    "E11",
+    "E12"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestScheduleMeetingAndSubmitResponseTraces(t *testing.T) {\n\tstore := leavetest.NewStore()\n\treviewed := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)\n\tstore.Saved[\"r1\"] = domain.LeaveRequest{\n\t\tID: \"r1\", EmployeeID: \"e-rina\", Status: domain.StatusRejected, ReviewedAt: &reviewed,\n\t}\n\tsvc := service(store)\n\n\terr := svc.ScheduleMeeting(context.Background(), \"e-budi\", \"r1\", ScheduleMeetingInput{MeetingDate: \"2026-11-15\"})\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\terr = svc.SubmitResponse(context.Background(), \"e-rina\", \"r1\", SubmitResponseInput{Response: \"Mengerti, terima kasih.\"})\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif len(store.Log) != 2 || store.Log[0].Trace != domain.TraceScheduleMeeting || store.Log[1].Trace != domain.TraceRespond {\n\t\tt.Fatalf(\"unexpected trace log: %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "go test ./backend/internal/leave/application/... berjalan sukses tanpa error.",
+    "Event LV-029 dan LV-031 tercatat pada store.Log setelah pemanggilan fungsi masing-masing."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestScheduleMeetingAndRespondEndpoints"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian HTTP handler endpoint schedule-meeting dan respond",
+   "description": "Menambahkan test case pada `handler_test.go` untuk menguji endpoint `POST /api/v1/leave-requests/{id}/schedule-meeting` dan `POST /api/v1/leave-requests/{id}/respond`. Verifikasi bahwa status HTTP 200 OK dikembalikan saat request valid, dan error domain dipetakan ke status HTTP yang sesuai (422 Unprocessable Entity atau 403 Forbidden).",
+   "rationale": "Endpoint baru perlu diuji integrasinya dengan handler, parsing JSON input, dan pemetaan response error.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestScheduleMeetingAndRespondEndpoints(t *testing.T) {\n\tstore := leavetest.NewStore()\n\treviewed := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)\n\tstore.Saved[\"r1\"] = domain.LeaveRequest{\n\t\tID: \"r1\", EmployeeID: \"e-rina\", Status: domain.StatusRejected, ReviewedAt: &reviewed,\n\t}\n\th := server(store)\n\n\tcode, _ := call(t, h, \"POST\", \"/api/v1/leave-requests/r1/schedule-meeting\", \"e-budi\", `{\"meeting_date\":\"2026-11-15\"}`)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"schedule meeting: want 200, got %d\", code)\n\t}\n\n\tcode, _ = call(t, h, \"POST\", \"/api/v1/leave-requests/r1/respond\", \"e-rina\", `{\"response\":\"Baik, saya terima.\"}`)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"respond: want 200, got %d\", code)\n\t}\n}",
+   "acceptance_criteria": [
+    "go test ./backend/internal/leave/adapter/http/... berhasil dieksekusi tanpa error.",
+    "Endpoint mengembalikan HTTP 200 untuk payload yang valid."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "frontend/features/leave/leave-followup-modal.test.tsx",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "CREATE",
+   "title": "Buat unit test komponen LeaveFollowupModal",
+   "description": "Membuat file tes Vitest baru `leave-followup-modal.test.tsx` untuk menguji fungsionalitas `LeaveFollowupModal`. Tes mencakup: mode manager merender input tanggal dan memanggil `scheduleMeeting` dari `@/lib/api`; mode employee merender textarea tanggapan dan memanggil `submitRejectionResponse` dari `@/lib/api`; serta validasi field kosong pada tanggapan karyawan.",
+   "rationale": "Komponen modal baru LV-029 dan LV-031 membutuhkan pengujian interaksi pengguna dan interaksi dengan API client.",
+   "evidence": [
+    "E16",
+    "E37",
+    "E50"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveFollowupModal } from \"./leave-followup-modal\";\n\nconst rejectedReq = {\n  id: \"r1\",\n  employeeId: \"e-rina\",\n  employeeName: \"Rina\",\n  status: \"REJECTED\" as const,\n  reviewedAt: \"2026-11-10T10:00:00Z\",\n} as any;\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveFollowupModal\", () => {\n  it(\"calls scheduleMeeting when manager submits a date\", async () => {\n    const mockSchedule = vi.spyOn(api, \"scheduleMeeting\").mockResolvedValue();\n    const onSuccess = vi.fn();\n    render(<LeaveFollowupModal request={rejectedReq} actorRole=\"manager\" actorId=\"e-budi\" onClose={vi.fn()} onSuccess={onSuccess} />);\n    await userEvent.type(screen.getByLabelText(/Tanggal Pembicaraan/i), \"2026-11-15\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /Jadwalkan|Simpan/i }));\n    expect(mockSchedule).toHaveBeenCalledWith(\"r1\", \"2026-11-15\", \"e-budi\");\n    expect(onSuccess).toHaveBeenCalled();\n  });\n\n  it(\"calls submitRejectionResponse when employee submits response\", async () => {\n    const mockSubmit = vi.spyOn(api, \"submitRejectionResponse\").mockResolvedValue();\n    render(<LeaveFollowupModal request={rejectedReq} actorRole=\"employee\" actorId=\"e-rina\" onClose={vi.fn()} onSuccess={vi.fn()} />);\n    await userEvent.type(screen.getByLabelText(/Tanggapan/i), \"Catatan saya\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /Kirim|Tanggapi/i }));\n    expect(mockSubmit).toHaveBeenCalledWith(\"r1\", \"Catatan saya\", \"e-rina\");\n  });\n});",
+   "acceptance_criteria": [
+    "npm test atau vitest run frontend/features/leave/leave-followup-modal.test.tsx lolos pengujian.",
+    "Pemanggilan API scheduleMeeting dan submitRejectionResponse terverifikasi dengan parameter yang tepat."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "Apakah kedua cabang paralel (LV-029 dan LV-031) wajib selesai keduanya sebelum status pengajuan cuti dianggap selesai di LV-007, ataukah salah satu dapat bersifat opsional?",
+  "BPMN mendefinisikan parallel gateway (GW-LV-LANJUTAN-SPLIT dan GW-LV-LANJUTAN-JOIN) setelah penolakan cuti. Perlu konfirmasi apakah karyawan diwajibkan memberikan tanggapan dan apakah atasan diwajibkan menjadwalkan pembicaraan sebelum proses dianggap selesai (join selesai), atau kedua aktivitas tersebut bersifat opsional/independen.",
+  "BPMN tidak menentukan apakah satu pengajuan yang ditolak dapat dijadwalkan ulang atau ditanggapi berulang kali, ataukah dibatasi hanya satu kali pengisian.",
+  "Apakah penjadwalan pembicaraan oleh atasan dan pengiriman tanggapan oleh karyawan harus diselesaikan keduanya (join) sebelum pengajuan cuti resmi selesai, atau dapat berjalan secara independen tanpa saling menunggu?",
+  "Apakah tanggal pembicaraan boleh dijadwalkan pada hari libur atau akhir pekan dalam batas 7 hari tersebut?"
+ ],
+ "failed_groups": [],
+ "tokens": 75852,
+ "seconds": 99.8
+}

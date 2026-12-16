@@ -1,0 +1,421 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_rejection_followups.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema tabel untuk penjadwalan pembicaraan dan tanggapan penolakan cuti",
+   "description": "Menambahkan kolom dan/atau tabel baru untuk menampung data tindak lanjut penolakan cuti: jadwal pembicaraan (oleh atasan, LV-029) dengan validasi tanggal pembicaraan tidak boleh lebih dari 7 hari setelah penolakan, serta tanggapan penolakan (oleh karyawan, LV-031) maksimal 500 karakter.",
+   "rationale": "BPMN menambahkan cabang paralel setelah penolakan cuti (LV-004): LV-029 ('Jadwalkan pembicaraan') dan LV-031 ('Tanggapi penolakan'). Data jadwal pembicaraan (meeting_date) dan tanggapan (rejection_response) perlu disimpan dengan batasan integritas basis data sesuai teks catatan NOTE-LV-029 dan NOTE-LV-031.",
+   "evidence": [
+    "E9",
+    "E8",
+    "E24"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN meeting_date TIMESTAMPTZ,\n    ADD COLUMN meeting_scheduled_at TIMESTAMPTZ,\n    ADD COLUMN rejection_response TEXT NOT NULL DEFAULT '',\n    ADD COLUMN rejection_responded_at TIMESTAMPTZ;\n\nALTER TABLE leave_requests\n    ADD CONSTRAINT leave_requests_rejection_response_length\n    CHECK (char_length(rejection_response) <= 500);\n",
+   "acceptance_criteria": [
+    "Migrasi 000003_rejection_followups.up.sql berhasil dieksekusi tanpa error.",
+    "Kolom meeting_date, meeting_scheduled_at, rejection_response, dan rejection_responded_at tersedia pada tabel leave_requests.",
+    "Constraint panjang karakter rejection_response menolak string lebih dari 500 karakter."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_rejection_followups.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk tindak lanjut penolakan cuti",
+   "description": "Menghapus constraint dan kolom yang ditambahkan pada migrasi 000003_rejection_followups.up.sql.",
+   "rationale": "Menjaga konsistensi pola migrasi database yang selalu menyediakan file .down.sql.",
+   "evidence": [
+    "E39",
+    "E40"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS leave_requests_rejection_response_length;\n\nALTER TABLE leave_requests\n    DROP COLUMN IF EXISTS rejection_responded_at,\n    DROP COLUMN IF EXISTS rejection_response,\n    DROP COLUMN IF EXISTS meeting_scheduled_at,\n    DROP COLUMN IF EXISTS meeting_date;\n",
+   "acceptance_criteria": [
+    "Migrasi 000003_rejection_followups.down.sql berhasil dijalankan dan mengembalikan skema leave_requests ke kondisi sebelumnya."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui kueri selectRequest dan fungsi Store di Postgres adapter",
+   "description": "Menambahkan kolom meeting_date, meeting_scheduled_at, rejection_response, dan rejection_responded_at ke kueri selectRequest dan pemindaian (Scan) domain model. Menambahkan metode ScheduleMeeting dan RespondRejection pada Store yang mengeksekusi pembaruan baris dan mencatat event di tabel leave_events dalam satu transaksi.",
+   "rationale": "Agar data tindak lanjut LV-029 dan LV-031 dapat dibaca kembali pada 'Lihat keputusan cuti' (LV-007) dan riwayat leave_events mencatat siapa yang menjadwalkan atau menanggapi beserta jejak trace audit.",
+   "evidence": [
+    "E7",
+    "E8",
+    "E23"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       r.meeting_date, r.meeting_scheduled_at, r.rejection_response, r.rejection_responded_at\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\nfunc (s Store) ScheduleMeeting(ctx context.Context, id, actorID, trace string, meetingDate time.Time, now time.Time) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\tcmd, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET meeting_date = $2, meeting_scheduled_at = $3\nWHERE id = $1 AND status = 'REJECTED' AND meeting_date IS NULL`,\n\t\t\tid, meetingDate, now)\n\t\tif err != nil { return err }\n\t\tif cmd.RowsAffected() == 0 { return domain.ErrNotFoundOrInvalidState }\n\t\treturn event(ctx, tx, id, actorID, trace, \"MEETING_SCHEDULED\", map[string]any{\"meeting_date\": meetingDate})\n\t})\n}\n\nfunc (s Store) RespondRejection(ctx context.Context, id, actorID, trace, response string, now time.Time) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\tcmd, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET rejection_response = $2, rejection_responded_at = $3\nWHERE id = $1 AND status = 'REJECTED' AND rejection_response = ''`,\n\t\t\tid, response, now)\n\t\tif err != nil { return err }\n\t\tif cmd.RowsAffected() == 0 { return domain.ErrNotFoundOrInvalidState }\n\t\treturn event(ctx, tx, id, actorID, trace, \"REJECTION_RESPONDED\", map[string]any{\"response\": response})\n\t})\n}\n",
+   "acceptance_criteria": [
+    "selectRequest menyertakan kolom meeting_date, meeting_scheduled_at, rejection_response, dan rejection_responded_at.",
+    "ScheduleMeeting memperbarui field meeting_date dan memasukkan baris baru ke leave_events dalam satu transaksi.",
+    "RespondRejection memperbarui rejection_response dan mencatat riwayat leave_events dalam satu transaksi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "LeaveRequest"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui domain model LeaveRequest dan aturan validasi LV-029 serta LV-031",
+   "description": "Menambahkan field MeetingDate (*time.Time), MeetingScheduledAt (*time.Time), RejectionResponse (string), dan RejectionRespondedAt (*time.Time) ke struct LeaveRequest. Menambahkan konstanta trace BPMN TraceScheduleMeeting = \"LV-029\" dan TraceRespondRejection = \"LV-031\". Menambahkan konstanta MaxRejectionResponseLength = 500 dan MaxMeetingNoticeDays = 7, serta error domain ErrMeetingTooLate, ErrMeetingDatePast, ErrResponseTooLong, ErrResponseRequired, ErrNotFoundOrInvalidState. Menambahkan method validasi ScheduleMeeting(actor Employee, meetingDate time.Time, now time.Time) error dan RespondRejection(actor Employee, response string, now time.Time) error pada LeaveRequest sesuai aturan BPMN (hanya manager yang bisa jadwalkan pembicaraan paling lambat 7 hari setelah penolakan; karyawan merespons alasan penolakan max 500 karakter).",
+   "rationale": "BPMN menambahkan task LV-029 (Jadwalkan pembicaraan oleh Atasan dengan batas waktu paling lambat 7 hari setelah penolakan) dan LV-031 (Tanggapi penolakan oleh Karyawan dengan batas 500 karakter). Logika domain dan trace audit harus berada di domain package.",
+   "evidence": [
+    "E29",
+    "E30",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tTraceScheduleMeeting = \"LV-029\"\n\tTraceRespondRejection = \"LV-031\"\n\tMaxRejectionResponseLength = 500\n\tMaxMeetingNoticeDays = 7\n)\n\nvar (\n\tErrMeetingTooLate       = errors.New(\"meeting date must be within 7 days of rejection\")\n\tErrMeetingDatePast      = errors.New(\"meeting date cannot be in the past\")\n\tErrResponseTooLong      = errors.New(\"rejection response exceeds 500 characters\")\n\tErrResponseRequired     = errors.New(\"rejection response is required\")\n\tErrNotFoundOrInvalidState = errors.New(\"request not found or invalid state\")\n)\n\ntype LeaveRequest struct {\n\t// ... existing fields ...\n\tMeetingDate          *time.Time `json:\"meeting_date\"`\n\tMeetingScheduledAt   *time.Time `json:\"meeting_scheduled_at\"`\n\tRejectionResponse    string     `json:\"rejection_response\"`\n\tRejectionRespondedAt *time.Time `json:\"rejection_responded_at\"`\n}\n\nfunc (r LeaveRequest) CanScheduleMeeting(actor Employee, meetingDate, now time.Time) error {\n\tif actor.Role != RoleManager || r.ReviewerID != actor.ID {\n\t\treturn ErrForbidden\n\t}\n\tif r.Status != StatusRejected || r.DecidedAt == nil {\n\t\treturn ErrNotFoundOrInvalidState\n\t}\n\tif meetingDate.Before(now) {\n\t\treturn ErrMeetingDatePast\n\t}\n\tif meetingDate.After(r.DecidedAt.AddDate(0, 0, MaxMeetingNoticeDays)) {\n\t\treturn ErrMeetingTooLate\n\t}\n\treturn nil\n}\n\nfunc (r LeaveRequest) CanRespondRejection(actor Employee, response string) error {\n\tif actor.Role != RoleEmployee || r.EmployeeID != actor.ID {\n\t\treturn ErrForbidden\n\t}\n\tif r.Status != StatusRejected {\n\t\treturn ErrNotFoundOrInvalidState\n\t}\n\tresponse = strings.TrimSpace(response)\n\tif response == \"\" {\n\t\treturn ErrResponseRequired\n\t}\n\tif len([]rune(response)) > MaxRejectionResponseLength {\n\t\treturn ErrResponseTooLong\n\t}\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "LeaveRequest memiliki field MeetingDate, MeetingScheduledAt, RejectionResponse, RejectionRespondedAt",
+    "TraceScheduleMeeting bernilai 'LV-029' dan TraceRespondRejection bernilai 'LV-031'",
+    "CanScheduleMeeting menolak jika actor bukan manager peninjau, status bukan REJECTED, atau meetingDate lebih dari 7 hari setelah DecidedAt",
+    "CanRespondRejection menolak jika actor bukan karyawan pemilik cuti, status bukan REJECTED, response kosong, atau panjang karakter > 500"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan usecase ScheduleMeeting dan RespondRejection pada Service",
+   "description": "Menambahkan struct ScheduleMeetingInput{ MeetingDate string `json:\"meeting_date\"` } dan RespondRejectionInput{ Response string `json:\"response\"` }. Menambahkan method ScheduleMeeting(ctx context.Context, actorID, requestID string, in ScheduleMeetingInput) error dan RespondRejection(ctx context.Context, actorID, requestID string, in RespondRejectionInput) error pada struct Service. Interface Store diperbarui untuk memuat ScheduleMeeting dan RespondRejection sesuai kontrak adapter postgres. Implementasikan pemanggilan s.Store.Get(ctx, requestID) untuk memvalidasi state domain sebelum memanggil store.ScheduleMeeting atau store.RespondRejection.",
+   "rationale": "Service mengoordinasikan eksekusi bisnis task LV-029 dan LV-031, memeriksa data aktor dan tanggal sebelum memanggil Store untuk persistensi data.",
+   "evidence": [
+    "E5",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type ScheduleMeetingInput struct {\n\tMeetingDate string `json:\"meeting_date\"`\n}\n\ntype RespondRejectionInput struct {\n\tResponse string `json:\"response\"`\n}\n\nfunc (s Service) ScheduleMeeting(ctx context.Context, actorID, requestID string, in ScheduleMeetingInput) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil { return err }\n\tmeetingDate, err := time.Parse(time.RFC3339, in.MeetingDate)\n\tif err != nil {\n\t\tmeetingDate, err = time.Parse(time.DateOnly, in.MeetingDate)\n\t\tif err != nil { return ErrBadDate }\n\t}\n\treq, err := s.Store.Get(ctx, requestID)\n\tif err != nil { return err }\n\tnow := s.Now()\n\tif err := req.CanScheduleMeeting(actor, meetingDate, now); err != nil {\n\t\treturn err\n\t}\n\treturn s.Store.ScheduleMeeting(ctx, requestID, actorID, domain.TraceScheduleMeeting, meetingDate, now)\n}\n\nfunc (s Service) RespondRejection(ctx context.Context, actorID, requestID string, in RespondRejectionInput) error {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil { return err }\n\treq, err := s.Store.Get(ctx, requestID)\n\tif err != nil { return err }\n\tif err := req.CanRespondRejection(actor, in.Response); err != nil {\n\t\treturn err\n\t}\n\treturn s.Store.RespondRejection(ctx, requestID, actorID, domain.TraceRespondRejection, strings.TrimSpace(in.Response), s.Now())\n}",
+   "acceptance_criteria": [
+    "ScheduleMeeting memvalidasi actor, parsing meeting_date, memeriksa batas 7 hari dari penolakan, lalu memanggil s.Store.ScheduleMeeting dengan trace 'LV-029'",
+    "RespondRejection memvalidasi actor, batas karakter tanggapan, lalu memanggil s.Store.RespondRejection dengan trace 'LV-031'",
+    "Mengembalikan error yang sesuai jika tanggal tidak valid atau format request keliru"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan route HTTP dan handler untuk LV-029 dan LV-031",
+   "description": "Menambahkan route di Register: 'POST /api/v1/leave-requests/{id}/schedule-meeting' (LV-029) dan 'POST /api/v1/leave-requests/{id}/respond-rejection' (LV-031). Menambahkan method scheduleMeeting dan respondRejection pada Handler. Menambahkan mapping error domain (ErrMeetingTooLate, ErrMeetingDatePast, ErrResponseTooLong, ErrResponseRequired, ErrNotFoundOrInvalidState) ke daftar failures di package http agar mengembalikan status HTTP 400 atau 404/409 dengan format problem JSON standar.",
+   "rationale": "API HTTP harus mengekspos endpoint baru bagi Atasan untuk menjadwalkan pembicaraan dan bagi Karyawan untuk menanggapi penolakan sesuai model BPMN.",
+   "evidence": [
+    "E4",
+    "E26",
+    "E27",
+    "E28"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (h Handler) Register(mux *http.ServeMux) {\n\tmux.HandleFunc(\"GET /api/v1/employees\", h.employees)\n\tmux.HandleFunc(\"GET /api/v1/leave-requests\", h.list)\n\tmux.HandleFunc(\"POST /api/v1/leave-requests\", h.submit)               // LV-001\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/approve\", h.approve) // LV-002 -> LV-003\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/reject\", h.reject)   // LV-002 -> LV-004\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/schedule-meeting\", h.scheduleMeeting) // LV-029\n\tmux.HandleFunc(\"POST /api/v1/leave-requests/{id}/respond-rejection\", h.respondRejection) // LV-031\n}\n\nfunc (h Handler) scheduleMeeting(w http.ResponseWriter, r *http.Request) {\n\tvar in application.ScheduleMeetingInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tif err := h.Service.ScheduleMeeting(r.Context(), actor(r), r.PathValue(\"id\"), in); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"message\": \"meeting scheduled\"})\n}\n\nfunc (h Handler) respondRejection(w http.ResponseWriter, r *http.Request) {\n\tvar in application.RespondRejectionInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tif err := h.Service.RespondRejection(r.Context(), actor(r), r.PathValue(\"id\"), in); err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"message\": \"rejection responded\"})\n}",
+   "acceptance_criteria": [
+    "POST /api/v1/leave-requests/{id}/schedule-meeting memproses payload JSON ScheduleMeetingInput dan memanggil Service.ScheduleMeeting",
+    "POST /api/v1/leave-requests/{id}/respond-rejection memproses payload JSON RespondRejectionInput dan memanggil Service.RespondRejection",
+    "Request gagal jika header X-Actor-Id tidak valid atau payload melanggar validasi domain dan mengembalikan respons HTTP problem JSON"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": null
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui tipe TypeScript LeaveRequest dan tambahkan fungsi API client",
+   "description": "Menambahkan field meeting_date, meeting_scheduled_at, rejection_response, dan rejection_responded_at pada interface LeaveRequest. Menambahkan fungsi scheduleMeeting(actorId: string, requestId: string, meetingDate: string): Promise<void> dan respondRejection(actorId: string, requestId: string, response: string): Promise<void> yang memanggil endpoint backend yang baru dengan menyertakan header X-Actor-Id.",
+   "rationale": "Lapisan API frontend di frontend/lib/api.ts perlu menyediakan fungsi wrapper dan tipe data yang sesuai untuk digunakan oleh komponen UI.",
+   "evidence": [
+    "E26"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface LeaveRequest {\n  id: string;\n  employee_id: string;\n  employee_name: string;\n  start_date: string;\n  end_date: string;\n  days: number;\n  reason: string;\n  status: 'SUBMITTED' | 'APPROVED' | 'REJECTED';\n  reviewer_id?: string;\n  review_note?: string;\n  created_at: string;\n  decided_at?: string;\n  meeting_date?: string | null;\n  meeting_scheduled_at?: string | null;\n  rejection_response?: string;\n  rejection_responded_at?: string | null;\n}\n\nexport async function scheduleMeeting(actorId: string, requestId: string, meetingDate: string): Promise<void> {\n  return request(`/api/v1/leave-requests/${requestId}/schedule-meeting`, {\n    method: 'POST',\n    headers: { 'X-Actor-Id': actorId },\n    body: JSON.stringify({ meeting_date: meetingDate }),\n  });\n}\n\nexport async function respondRejection(actorId: string, requestId: string, responseText: string): Promise<void> {\n  return request(`/api/v1/leave-requests/${requestId}/respond-rejection`, {\n    method: 'POST',\n    headers: { 'X-Actor-Id': actorId },\n    body: JSON.stringify({ response: responseText }),\n  });\n}",
+   "acceptance_criteria": [
+    "Interface LeaveRequest memiliki properti opsional meeting_date, meeting_scheduled_at, rejection_response, rejection_responded_at",
+    "Fungsi scheduleMeeting melakukan POST ke /api/v1/leave-requests/{id}/schedule-meeting dengan header X-Actor-Id",
+    "Fungsi respondRejection melakukan POST ke /api/v1/leave-requests/{id}/respond-rejection dengan header X-Actor-Id"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan informasi tindak lanjut penolakan dan aksi LV-029 serta LV-031 pada daftar cuti",
+   "description": "Perbarui komponen LeaveList dan baris tabel untuk menampilkan status penolakan beserta informasi pertemuan (meeting_date) dan tanggapan karyawan (rejection_response). Tambahkan tombol dan form interaktif untuk menjalankan LV-029 ('Jadwalkan pembicaraan' bagi Atasan jika permintaan REJECTED belum memiliki meeting_date, dengan batas maksimal 7 hari dari penolakan) dan LV-031 ('Tanggapi penolakan' bagi Karyawan pemohon jika permintaan REJECTED belum memiliki tanggapan, dibatasi 500 karakter). Callback onActionSuccess diberikan untuk memicu pemuatan ulang data via reload().",
+   "rationale": "Sesuai perubahan BPMN pada task LV-029 (Jadwalkan pembicaraan oleh Atasan paling lambat 7 hari setelah penolakan) dan LV-031 (Tanggapi penolakan oleh Karyawan max 500 karakter), pengguna harus dapat melihat data tersebut dan melakukan input langsung dari tampilan antarmuka.",
+   "evidence": [
+    "E32",
+    "E33",
+    "E43"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface LeaveListProps {\n  title: string;\n  requests: LeaveRequest[];\n  showEmployee: boolean;\n  actorId?: string;\n  isManager?: boolean;\n  onActionSuccess?: () => void;\n}\n\n// Di dalam pemetaan tbody baris LeaveList:\n<td className=\"leave-muted\">\n  <div>{r.reviewNote || \"—\"}</div>\n  {r.meeting_date && (\n    <div className=\"leave-followup-meta\">Pertemuan: {formatDate(r.meeting_date)}</div>\n  )}\n  {r.rejection_response && (\n    <div className=\"leave-followup-meta\">Tanggapan: {r.rejection_response}</div>\n  )}\n  {isManager && r.status === \"REJECTED\" && !r.meeting_date && (\n    <ScheduleMeetingForm requestId={r.id} actorId={actorId!} decidedAt={r.decided_at} onDone={onActionSuccess} />\n  )}\n  {!isManager && r.status === \"REJECTED\" && !r.rejection_response && (\n    <RespondRejectionForm requestId={r.id} actorId={actorId!} onDone={onActionSuccess} />\n  )}\n</td>",
+   "acceptance_criteria": [
+    "Kolom pada baris cuti yang berstatus REJECTED menampilkan tanggal pembicaraan jika sudah dijadwalkan.",
+    "Kolom pada baris cuti yang berstatus REJECTED menampilkan respons karyawan jika sudah diisi.",
+    "Atasan melihat opsi/form penjadwalan pembicaraan pada permintaan cuti yang ditolak dan belum memiliki jadwal.",
+    "Karyawan melihat opsi/form tanggapan pada permintaan cuti miliknya yang ditolak dan belum memiliki tanggapan.",
+    "Setelah jadwal berhasil dibuat atau tanggapan terkirim, onActionSuccess dipanggil dan data dimuat ulang."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Teruskan prop actorId, isManager, dan reload ke LeaveList",
+   "description": "Perbarui pemanggilan komponen LeaveList di dalam LeaveWorkspace agar menyertakan actorId={actor.id}, isManager={manager}, dan onActionSuccess={reload}. Hal ini memungkinkan LeaveList mengeksekusi usecase LV-029 dan LV-031 dengan identitas actor yang sedang aktif.",
+   "rationale": "LeaveList memerlukan informasi role dan ID pengguna yang sedang login untuk menampilkan aksi interaktif LV-029 (hanya atasan) dan LV-031 (hanya karyawan pemilik permintaan).",
+   "evidence": [
+    "E43"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<LeaveList\n  title={manager ? \"Semua permintaan\" : \"Permintaan saya\"}\n  requests={requests}\n  showEmployee={manager}\n  actorId={actor.id}\n  isManager={manager}\n  onActionSuccess={reload}\n/>",
+   "acceptance_criteria": [
+    "LeaveList menerima props actorId, isManager, dan onActionSuccess tanpa error TypeScript.",
+    "Ketika pengguna berganti antara Karyawan dan Atasan melalui dropdown 'Masuk sebagai', form interaktif di LeaveList menyesuaikan perannya."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya CSS untuk form dan elemen tindak lanjut penolakan cuti",
+   "description": "Tambahkan selector styling untuk komponen tindak lanjut penolakan di dalam tabel: .leave-followup-form, .leave-followup-input, .leave-followup-meta, dan .leave-char-count agar form interaktif jadwal pertemuan (LV-029) dan tanggapan karyawan (LV-031) tampil rapi dan selaras dengan tema Simple Cuti.",
+   "rationale": "Memastikan elemen input tanggal dan textarea tanggapan yang ditambahkan ke dalam cell tabel tidak merusak tata letak responsif dan konsisten dengan variabel warna globals.css.",
+   "evidence": [
+    "E3",
+    "E35",
+    "E36",
+    "E47"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-followup-form {\n  display: grid;\n  gap: 6px;\n  margin-top: 8px;\n  font-size: 0.8125rem;\n}\n\n.leave-followup-meta {\n  margin-top: 4px;\n  font-size: 0.8125rem;\n  color: var(--color-ink-muted);\n}\n\n.leave-char-count {\n  font-size: 0.75rem;\n  color: var(--color-ink-muted);\n  text-align: right;\n}\n\n.leave-button--sm {\n  padding: 4px 12px;\n  font-size: 0.8125rem;\n}",
+   "acceptance_criteria": [
+    "Form tindak lanjut penolakan tertata rapi di dalam baris catatan tabel.",
+    "Input tanggal dan textarea tidak melebihi lebar kontainer kolom catatan.",
+    "Hitungan karakter tanggapan penolakan tampil jelas."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "Store"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui mock Store untuk mendukung ScheduleMeeting dan RespondRejection",
+   "description": "Tambahkan implementasi metode ScheduleMeeting(ctx context.Context, id, actorID, trace string, meetingDate time.Time, now time.Time) error dan RespondRejection(ctx context.Context, id, actorID, trace, response string, now time.Time) error pada struct leavetest.Store. Metode harus memvalidasi keberadaan id dan status REJECTED pada map Saved, memperbarui field MeetingDate, MeetingScheduledAt, RejectionResponse, RejectionRespondedAt, serta menambahkan event ke slice Log.",
+   "rationale": "Usecase dan HTTP test menggunakan leavetest.Store sebagai test double. Dengan adanya metode baru di interface Store application service, mock Store perlu mengimplementasikannya agar pengujian dapat berjalan.",
+   "evidence": [
+    "E49"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (s *Store) ScheduleMeeting(_ context.Context, id, actorID, trace string, meetingDate, now time.Time) error {\n\tr, ok := s.Saved[id]\n\tif !ok || r.Status != domain.StatusRejected || r.MeetingDate != nil {\n\t\treturn domain.ErrNotFoundOrInvalidState\n\t}\n\tr.MeetingDate = &meetingDate\n\tr.MeetingScheduledAt = &now\n\ts.Saved[id] = r\n\ts.Log = append(s.Log, Event{id, trace})\n\treturn nil\n}\n\nfunc (s *Store) RespondRejection(_ context.Context, id, actorID, trace, response string, now time.Time) error {\n\tr, ok := s.Saved[id]\n\tif !ok || r.Status != domain.StatusRejected || r.RejectionResponse != \"\" {\n\t\treturn domain.ErrNotFoundOrInvalidState\n\t}\n\tr.RejectionResponse = response\n\tr.RejectionRespondedAt = &now\n\ts.Saved[id] = r\n\ts.Log = append(s.Log, Event{id, trace})\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "Metode ScheduleMeeting dan RespondRejection pada leavetest.Store memenuhi interface Store di package application.",
+    "Pemanggilan ScheduleMeeting dan RespondRejection memperbarui field permintaan di Saved dan mencatat log event dengan trace yang sesuai ('LV-029' dan 'LV-031')."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test validasi domain CanScheduleMeeting dan CanRespondRejection",
+   "description": "Tambahkan fungsi uji TestCanScheduleMeeting dan TestCanRespondRejection untuk menguji validasi aturan bisnis LV-029 (hanya manajer peninjau yang dapat menjadwalkan pembicaraan, tanggal pembicaraan tidak boleh masa lalu, dan maksimal 7 hari setelah penolakan) serta LV-031 (hanya karyawan pemohon yang dapat menanggapi, tidak boleh kosong, dan maksimal 500 karakter).",
+   "rationale": "Memastikan logika domain baru terkait aturan validasi BPMN untuk LV-029 (NOTE-LV-029) dan LV-031 (NOTE-LV-031) teruji dengan cakupan kondisi sukses maupun gagal.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestCanScheduleMeeting(t *testing.T) {\n\treq := LeaveRequest{\n\t\tID: \"r1\", Status: StatusRejected, EmployeeID: \"e-rina\", ReviewerID: \"e-budi\",\n\t\tDecidedAt: &now,\n\t}\n\tt.Run(\"success within 7 days\", func(t *testing.T) {\n\t\terr := req.CanScheduleMeeting(budi, now.AddDate(0, 0, 5), now)\n\t\tif err != nil { t.Fatalf(\"unexpected error: %v\", err) }\n\t})\n\tt.Run(\"rejects if past now\", func(t *testing.T) {\n\t\terr := req.CanScheduleMeeting(budi, now.Add(-time.Hour), now)\n\t\tif !errors.Is(err, ErrMeetingDatePast) { t.Fatalf(\"want ErrMeetingDatePast, got %v\", err) }\n\t})\n\tt.Run(\"rejects after 7 days\", func(t *testing.T) {\n\t\terr := req.CanScheduleMeeting(budi, now.AddDate(0, 0, 8), now)\n\t\tif !errors.Is(err, ErrMeetingTooLate) { t.Fatalf(\"want ErrMeetingTooLate, got %v\", err) }\n\t})\n}\n\nfunc TestCanRespondRejection(t *testing.T) {\n\treq := LeaveRequest{ID: \"r1\", Status: StatusRejected, EmployeeID: \"e-rina\"}\n\tt.Run(\"success\", func(t *testing.T) {\n\t\terr := req.CanRespondRejection(rina, \"Baik, saya mengerti.\")\n\t\tif err != nil { t.Fatalf(\"unexpected error: %v\", err) }\n\t})\n\tt.Run(\"too long\", func(t *testing.T) {\n\t\tlong := strings.Repeat(\"a\", MaxRejectionResponseLength+1)\n\t\terr := req.CanRespondRejection(rina, long)\n\t\tif !errors.Is(err, ErrResponseTooLong) { t.Fatalf(\"want ErrResponseTooLong, got %v\", err) }\n\t})\n}",
+   "acceptance_criteria": [
+    "TestCanScheduleMeeting memvalidasi keberhasilan tanggal dalam 7 hari dan kegagalan jika tanggal lampau atau melebihi 7 hari.",
+    "TestCanRespondRejection memvalidasi keberhasilan respons valid dan penolakan jika kosong atau melebihi 500 karakter."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test service ScheduleMeeting dan RespondRejection",
+   "description": "Tambahkan unit test TestScheduleMeeting dan TestRespondRejection pada service_test.go. Uji bahwa ScheduleMeeting dan RespondRejection berhasil mencatat event trace masing-masing 'LV-029' dan 'LV-031' ke dalam store.Log serta memperbarui state permintaan.",
+   "rationale": "Memverifikasi layer application service mengeksekusi alur usecase tindak lanjut penolakan cuti dan menyimpan jejak audit trace yang sesuai dengan spesifikasi proses BPMN.",
+   "evidence": [
+    "E11",
+    "E12"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestScheduleMeetingAndRespondRejection(t *testing.T) {\n\tstore := leavetest.NewStore()\n\ts := service(store)\n\tdecidedAt := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)\n\tstore.Saved[\"r1\"] = domain.LeaveRequest{\n\t\tID: \"r1\", Status: domain.StatusRejected, EmployeeID: \"e-rina\", ReviewerID: \"e-budi\",\n\t\tDecidedAt: &decidedAt,\n\t}\n\n\terr := s.ScheduleMeeting(context.Background(), \"e-budi\", \"r1\", ScheduleMeetingInput{\n\t\tMeetingDate: \"2026-11-15T10:00:00Z\",\n\t})\n\tif err != nil { t.Fatalf(\"schedule meeting: %v\", err) }\n\n\terr = s.RespondRejection(context.Background(), \"e-rina\", \"r1\", RespondRejectionInput{\n\t\tResponse: \"Terima kasih atas infonya.\",\n\t})\n\tif err != nil { t.Fatalf(\"respond rejection: %v\", err) }\n\n\tif len(store.Log) != 2 || store.Log[0].Trace != domain.TraceScheduleMeeting || store.Log[1].Trace != domain.TraceRespondRejection {\n\t\tt.Fatalf(\"unexpected store events log: %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "Panggilan s.ScheduleMeeting berhasil dan menambahkan log dengan trace 'LV-029'.",
+    "Panggilan s.RespondRejection berhasil dan menambahkan log dengan trace 'LV-031'."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah endpoint test untuk schedule-meeting dan respond-rejection",
+   "description": "Tambahkan fungsi test TestScheduleMeetingHTTP dan TestRespondRejectionHTTP di handler_test.go. Uji pemanggilan HTTP POST ke endpoint /api/v1/leave-requests/{id}/schedule-meeting (LV-029) dan /api/v1/leave-requests/{id}/respond-rejection (LV-031), memastikan response code 200 OK dan format JSON yang valid.",
+   "rationale": "Memastikan rute HTTP baru pada Handler terhubung dengan benar dan dapat diakses sesuai kontrak API.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestScheduleMeetingAndRespondRejectionHTTP(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\tnow := time.Now().UTC()\n\tstore.Saved[\"r1\"] = domain.LeaveRequest{\n\t\tID: \"r1\", Status: domain.StatusRejected, EmployeeID: \"e-rina\", ReviewerID: \"e-budi\",\n\t\tDecidedAt: &now,\n\t}\n\n\tmeetingPayload := `{\"meeting_date\":\"` + now.AddDate(0, 0, 3).Format(time.RFC3339) + `\"}`\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests/r1/schedule-meeting\", \"e-budi\", meetingPayload)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"schedule-meeting: %d %v\", code, body)\n\t}\n\n\trespPayload := `{\"response\":\"Baik, saya terima keputusannya.\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/r1/respond-rejection\", \"e-rina\", respPayload)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"respond-rejection: %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "Request POST ke /api/v1/leave-requests/{id}/schedule-meeting dengan payload valid menghasilkan HTTP 200.",
+    "Request POST ke /api/v1/leave-requests/{id}/respond-rejection dengan payload valid menghasilkan HTTP 200."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah integrasi database test untuk ScheduleMeeting dan RespondRejection",
+   "description": "Tambahkan pengujian fungsi TestScheduleMeetingAndRespondRejection di store_test.go. Uji bahwa metode ScheduleMeeting dan RespondRejection pada adapter postgres berhasil menyimpan data ke kolom meeting_date, meeting_scheduled_at, rejection_response, rejection_responded_at, dan menulis event 'LV-029' serta 'LV-031' ke tabel leave_events.",
+   "rationale": "Memverifikasi integrasi PostgreSQL adapter bekerja terhadap migrasi skema tabel baru 000003_rejection_followups.up.sql.",
+   "evidence": [
+    "E48"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestScheduleMeetingAndRespondRejectionStore(t *testing.T) {\n\tpool := connect(t)\n\tctx := context.Background()\n\tstore := Store{Pool: pool}\n\tnow := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)\n\trina, _ := store.Employee(ctx, \"e-rina\")\n\tbudi, _ := store.Employee(ctx, \"e-budi\")\n\n\treq, _ := domain.NewRequest(rina, now.AddDate(0, 0, 7), now.AddDate(0, 0, 9), \"Cuti\", now)\n\tcreated, _ := store.Create(ctx, req, domain.TraceSubmit)\n\trejected, _ := domain.Decide(created, budi, domain.DecisionReject, \"Tidak bisa\", now.Add(time.Hour))\n\t_ = store.SaveDecision(ctx, rejected, domain.TraceReject)\n\n\tmeetingTime := now.AddDate(0, 0, 3)\n\tif err := store.ScheduleMeeting(ctx, created.ID, budi.ID, domain.TraceScheduleMeeting, meetingTime, now.Add(2*time.Hour)); err != nil {\n\t\tt.Fatalf(\"ScheduleMeeting: %v\", err)\n\t}\n\tif err := store.RespondRejection(ctx, created.ID, rina.ID, domain.TraceRespondRejection, \"Siap rapat\", now.Add(3*time.Hour)); err != nil {\n\t\tt.Fatalf(\"RespondRejection: %v\", err)\n\t}\n\n\tupdated, _ := store.Request(ctx, created.ID)\n\tif updated.MeetingDate == nil || updated.RejectionResponse != \"Siap rapat\" {\n\t\tt.Fatalf(\"data not persisted properly: %+v\", updated)\n\t}\n}",
+   "acceptance_criteria": [
+    "ScheduleMeeting dan RespondRejection berhasil mengeksekusi update dan menyimpan catatan di tabel leave_events.",
+    "Store.Request memuat kembali data meeting_date dan rejection_response yang baru disimpan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "frontend/lib/api.test.ts",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambah unit test untuk pemanggilan API scheduleMeeting dan respondRejection",
+   "description": "Tambahkan test suite di api.test.ts untuk menguji pemanggilan fungsi scheduleMeeting dan respondRejection. Verifikasi bahwa request dikirim ke endpoint URL yang benar, menggunakan metode POST, menyertakan header X-Actor-Id, dan payload JSON yang sesuai.",
+   "rationale": "Memastikan client-side API helper teruji perilakunya saat melakukan request ke backend.",
+   "evidence": [
+    "E38"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { scheduleMeeting, respondRejection } from \"./api\";\n\nit(\"calls scheduleMeeting with correct endpoint, headers, and body\", async () => {\n  const fetchMock = reply(200, { message: \"meeting scheduled\" });\n  await scheduleMeeting(\"e-budi\", \"r1\", \"2026-11-15T10:00:00Z\");\n\n  const [url, init] = fetchMock.mock.calls[0];\n  expect(url).toBe(\"/api/v1/leave-requests/r1/schedule-meeting\");\n  expect(init.method).toBe(\"POST\");\n  expect(init.headers[\"X-Actor-Id\"]).toBe(\"e-budi\");\n  expect(JSON.parse(init.body as string)).toEqual({ meeting_date: \"2026-11-15T10:00:00Z\" });\n});\n\nit(\"calls respondRejection with correct endpoint, headers, and body\", async () => {\n  const fetchMock = reply(200, { message: \"rejection responded\" });\n  await respondRejection(\"e-rina\", \"r1\", \"Tanggapan saya\");\n\n  const [url, init] = fetchMock.mock.calls[0];\n  expect(url).toBe(\"/api/v1/leave-requests/r1/respond-rejection\");\n  expect(init.method).toBe(\"POST\");\n  expect(init.headers[\"X-Actor-Id\"]).toBe(\"e-rina\");\n  expect(JSON.parse(init.body as string)).toEqual({ response: \"Tanggapan saya\" });\n});",
+   "acceptance_criteria": [
+    "Fungsi scheduleMeeting memanggil endpoint /api/v1/leave-requests/{id}/schedule-meeting dengan POST dan header X-Actor-Id.",
+    "Fungsi respondRejection memanggil endpoint /api/v1/leave-requests/{id}/respond-rejection dengan POST dan header X-Actor-Id."
+   ],
+   "confidence": 1.0
+  },
+  {
+   "id": "S17",
+   "target": {
+    "path": "frontend/features/leave/leave-followup.test.tsx",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "CREATE",
+   "title": "Tambah unit test interaksi UI untuk ScheduleMeetingForm dan RespondRejectionForm",
+   "description": "Buat file pengujian baru frontend/features/leave/leave-followup.test.tsx untuk memvalidasi interaksi formulir tindak lanjut pada LeaveList. Uji bahwa form jadwal pertemuan (LV-029) memanggil api.scheduleMeeting dan form tanggapan penolakan (LV-031) memvalidasi batas teks serta memanggil api.respondRejection.",
+   "rationale": "Komponen UI interaktif baru untuk LV-029 dan LV-031 telah ditambahkan pada leave-list.tsx, sehingga pengujian level komponen diperlukan untuk memastikan interaksi tombol dan input form berfungsi sebagaimana mestinya.",
+   "evidence": [
+    "E16",
+    "E37",
+    "E50"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveList } from \"./leave-list\";\n\nconst rejectedReq: api.LeaveRequest = {\n  id: \"r1\",\n  employee_id: \"e-rina\",\n  employee_name: \"Rina\",\n  start_date: \"2026-11-17\",\n  end_date: \"2026-11-19\",\n  days: 3,\n  reason: \"Cuti\",\n  status: \"REJECTED\",\n  review_note: \"Beban kerja tinggi\",\n  created_at: \"2026-11-10T09:00:00Z\",\n  decided_at: \"2026-11-10T10:00:00Z\",\n};\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveList followup forms\", () => {\n  it(\"renders schedule meeting form for manager and submits date\", async () => {\n    const spy = vi.spyOn(api, \"scheduleMeeting\").mockResolvedValue();\n    render(<LeaveList title=\"Semua\" requests={[rejectedReq]} showEmployee isManager actorId=\"e-budi\" onActionSuccess={vi.fn()} />);\n\n    const dateInput = screen.getByLabelText(/pembicaraan/i);\n    await userEvent.type(dateInput, \"2026-11-14\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /jadwalkan/i }));\n\n    expect(spy).toHaveBeenCalledWith(\"e-budi\", \"r1\", expect.stringContaining(\"2026-11-14\"));\n  });\n\n  it(\"renders respond rejection form for employee and submits response\", async () => {\n    const spy = vi.spyOn(api, \"respondRejection\").mockResolvedValue();\n    render(<LeaveList title=\"Permintaan saya\" requests={[rejectedReq]} showEmployee={false} isManager={false} actorId=\"e-rina\" onActionSuccess={vi.fn()} />);\n\n    const textInput = screen.getByPlaceholderText(/tulis tanggapan/i);\n    await userEvent.type(textInput, \"Baik pak, saya pahami.\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /kirim tanggapan/i }));\n\n    expect(spy).toHaveBeenCalledWith(\"e-rina\", \"r1\", \"Baik pak, saya pahami.\");\n  });\n});",
+   "acceptance_criteria": [
+    "LeaveList menampilkan formulir penjadwalan pembicaraan untuk akun manajer dan memanggil api.scheduleMeeting saat disimpan.",
+    "LeaveList menampilkan formulir tanggapan penolakan untuk karyawan pemohon dan memanggil api.respondRejection saat disimpan."
+   ],
+   "confidence": 0.95
+  }
+ ],
+ "risks": [
+  "Apakah proses join GW-LV-LANJUTAN-JOIN memblokir status akhir jika karyawan memilih untuk tidak memberikan tanggapan atau atasan tidak menjadwalkan pembicaraan?",
+  "Apakah jadwal pembicaraan (LV-029) dan tanggapan penolakan (LV-031) memiliki batasan urutan eksekusi satu sama lain?",
+  "BPMN memiliki join gateway paralel (GW-LV-LANJUTAN-JOIN) setelah penolakan, namun tidak mendefinisikan batas waktu (deadline/timeout) jika salah satu pihak (misal karyawan atau atasan) tidak pernah menjadwalkan pembicaraan atau merespons penolakan.",
+  "BPMN tidak menjelaskan apakah penjadwalan pembicaraan atau pengisian tanggapan penolakan bersifat wajib sebelum pengajuan cuti dianggap selesai (LV-END) atau status tetap REJECTED.",
+  "BPMN mendefinisikan parallel gateway (GW-LV-LANJUTAN-SPLIT) yang menjalankan LV-004, LV-029, dan LV-031 secara simultan, namun tidak merinci apakah status pengajuan cuti secara keseluruhan tetap 'REJECTED' atau ada sub-state baru sebelum penggabungan ke GW-LV-LANJUTAN-JOIN.",
+  "Diagram BPMN memiliki parallel gateway join (GW-LV-LANJUTAN-JOIN) setelah penolakan, namun tidak merinci apakah status akhir pengajuan cuti harus tetap 'REJECTED' atau berubah menjadi status lain setelah pembicaraan dijadwalkan dan tanggapan dikirim."
+ ],
+ "failed_groups": [],
+ "tokens": 77146,
+ "seconds": 85.2
+}

@@ -1,0 +1,344 @@
+{
+ "mode": "text",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_add_substitute_and_team_note.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi skema untuk menambahkan pengganti dan catatan tim pada leave_requests",
+   "description": "Menambahkan kolom `substitute_id` (merujuk ke tabel `employees`) dan `team_note` pada tabel `leave_requests`. Menambahkan CHECK constraint yang memastikan bahwa jika status disetujui ('APPROVED'), minimal salah satu dari `substitute_id` (tidak null) atau `team_note` (tidak kosong) harus terisi, serta memastikan `substitute_id` tidak sama dengan `employee_id`.",
+   "rationale": "Sesuai perubahan BPMN (GW-LV-PILIH-SPLIT, LV-021, LV-022, NOTE-GW-LV-PILIH-SPLIT, dan NOTE-LV-021), persetujuan cuti mewajibkan atasan menunjuk pengganti tugas, menulis catatan untuk tim, atau keduanya, serta pengganti tidak boleh merupakan pemohon sendiri.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    ADD COLUMN substitute_id TEXT REFERENCES employees (id),\n    ADD COLUMN team_note TEXT NOT NULL DEFAULT '',\n    ADD CONSTRAINT check_substitute_not_self\n        CHECK (substitute_id IS NULL OR substitute_id <> employee_id),\n    ADD CONSTRAINT check_approval_details\n        CHECK (status <> 'APPROVED' OR (substitute_id IS NOT NULL OR team_note <> ''));",
+   "acceptance_criteria": [
+    "Kolom substitute_id dan team_note berhasil ditambahkan ke tabel leave_requests.",
+    "Percobaan menyimpan permintaan berstatus APPROVED tanpa substitute_id dan tanpa team_note akan memicu pelanggaran check constraint.",
+    "Percobaan memasukkan substitute_id yang sama dengan employee_id akan memicu pelanggaran check_substitute_not_self."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_add_substitute_and_team_note.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat migrasi rollback untuk menghapus kolom pengganti dan catatan tim",
+   "description": "Menghapus kolom `substitute_id` dan `team_note` beserta constraint yang dibuat pada migrasi skema `000003`.",
+   "rationale": "Setiap file migrasi PostgreSQL up harus memiliki padanan down.sql untuk mendukung skenario rollback migrasi skema database.",
+   "evidence": [
+    "E24"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_approval_details,\n    DROP CONSTRAINT IF EXISTS check_substitute_not_self,\n    DROP COLUMN IF EXISTS team_note,\n    DROP COLUMN IF EXISTS substitute_id;",
+   "acceptance_criteria": [
+    "Migrasi rollback dapat dijalankan dan mengembalikan struktur tabel leave_requests seperti semula tanpa kolom substitute_id dan team_note."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "Store.Update"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui pemetaan kolom substitute_id dan team_note pada query PostgreSQL Store",
+   "description": "Perbarui operasi query database pada store (seperti SELECT dan UPDATE saat peninjauan/persetujuan cuti) agar menyertakan dan memetakan field `substitute_id` dan `team_note` dari struct domain.",
+   "rationale": "Ketika atasan menyetujui permintaan cuti dengan pengganti atau catatan tim (LV-021 & LV-022), data tersebut perlu disimpan ke tabel leave_requests dan dibaca kembali dalam query permintaan cuti.",
+   "evidence": [
+    "E7",
+    "E9"
+   ],
+   "code_language": "go",
+   "code_sketch": "// In store update/query methods:\n`UPDATE leave_requests\nSET status = $1, reviewer_id = $2, review_note = $3, substitute_id = $4, team_note = $5, decided_at = $6\nWHERE id = $7`,\nreq.Status, req.ReviewerID, req.ReviewNote, req.SubstituteID, req.TeamNote, req.DecidedAt, req.ID",
+   "acceptance_criteria": [
+    "Nilai substitute_id dan team_note tersimpan dan terambil dengan benar dari database saat meninjau dan membaca data permohonan cuti."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "Approve"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui domain model dan validasi persetujuan cuti dengan penunjukan pengganti dan catatan tim",
+   "description": "Tambahkan error sentinel untuk validasi kondisi split/join (misalnya ErrApprovalIncomplete saat tidak memilih pengganti maupun catatan tim, dan ErrInvalidSubstitute jika pengganti adalah pemohon). Perbarui struct LeaveRequest dan signature/logika Approve untuk menerima delegateID (LV-021) dan teamNotes (LV-022), serta memastikan paling sedikit salah satu diisi dan pengganti bukan pemohon.",
+   "rationale": "Sesuai BPMN baru dengan inclusive gateway GW-LV-PILIH-SPLIT (NOTE-GW-LV-PILIH-SPLIT) dan user task LV-021/LV-022, saat menyetujui permintaan cuti atasan harus menunjuk pengganti tugas, menulis catatan untuk tim, atau keduanya, dan pengganti tidak boleh pemohon sendiri.",
+   "evidence": [
+    "NOTE-LV-021",
+    "NOTE-GW-LV-PILIH-SPLIT",
+    "E29",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "var (\n\tErrApprovalIncomplete = errors.New(\"approval requires a substitute or team notes\")\n\tErrInvalidSubstitute  = errors.New(\"substitute cannot be the requester\")\n)\n\nfunc (r LeaveRequest) Approve(manager Employee, substituteID, notes string) (LeaveRequest, error) {\n\tif manager.Role != RoleManager {\n\t\treturn LeaveRequest{}, ErrForbidden\n\t}\n\tif manager.ID == r.EmployeeID {\n\t\treturn LeaveRequest{}, ErrSelfReview\n\t}\n\tsubstituteID = strings.TrimSpace(substituteID)\n\tnotes = strings.TrimSpace(notes)\n\tif substituteID == \"\" && notes == \"\" {\n\t\treturn LeaveRequest{}, ErrApprovalIncomplete\n\t}\n\tif substituteID != \"\" && substituteID == r.EmployeeID {\n\t\treturn LeaveRequest{}, ErrInvalidSubstitute\n\t}\n\tr.Status = StatusApproved\n\tr.SubstituteID = substituteID\n\tr.TeamNotes = notes\n\treturn r, nil\n}",
+   "acceptance_criteria": [
+    "Persetujuan ditolak jika substituteID kosong dan notes kosong",
+    "Persetujuan ditolak jika substituteID sama dengan r.EmployeeID",
+    "Persetujuan berhasil jika salah satu atau keduanya diisi dengan benar"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Review"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Sesuaikan application service Review untuk mendukung payload persetujuan baru",
+   "description": "Perbarui ApproveInput / ReviewInput pada application layer untuk menyertakan SubstituteID dan TeamNotes, lalu validasi keberadaan substitute employee (jika diisi) sebelum memanggil domain logic Approve.",
+   "rationale": "Perubahan domain Approve membutuhkan input delegate/substitute dan catatan tim dari layer aplikasi.",
+   "evidence": [
+    "E5",
+    "E30"
+   ],
+   "code_language": "go",
+   "code_sketch": "type ApproveInput struct {\n\tSubstituteID string `json:\"substitute_id\"`\n\tTeamNotes    string `json:\"team_notes\"`\n}\n\nfunc (s Service) Approve(ctx context.Context, actorID, requestID string, in ApproveInput) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treq, err := s.Store.Get(ctx, requestID)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\tupdated, err := req.Approve(actor, in.SubstituteID, in.TeamNotes)\n\tif err != nil {\n\t\treturn domain.LeaveRequest{}, err\n\t}\n\treturn s.Store.Update(ctx, updated, domain.TraceApprove)\n}",
+   "acceptance_criteria": [
+    "Service.Approve menerima actorID, requestID, dan ApproveInput berisi SubstituteID serta TeamNotes",
+    "Mengembalikan error jika validasi domain pada Approve gagal"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "approve"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui HTTP handler POST /approve untuk mendekode input penunjukan pengganti dan catatan tim",
+   "description": "Ubah method `approve` agar mendekode payload body `application.ApproveInput` menggunakan fungsi `decode`, memanggil `h.Service.Approve`, dan mendaftarkan pemetaan error baru pada `failures` mapping (misalnya pemetaan ErrApprovalIncomplete dan ErrInvalidSubstitute ke status HTTP 400).",
+   "rationale": "Endpoint approve sekarang menerima data dari tugas LV-021 dan LV-022 yang dikirim oleh Atasan.",
+   "evidence": [
+    "E4",
+    "E21",
+    "E26",
+    "E27",
+    "E28"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (h Handler) approve(w http.ResponseWriter, r *http.Request) { \n\tid := r.PathValue(\"id\")\n\tvar in application.ApproveInput\n\tif !decode(w, r, &in) {\n\t\treturn\n\t}\n\tres, err := h.Service.Approve(r.Context(), actor(r), id, in)\n\tif err != nil {\n\t\tfail(w, r, err)\n\t\treturn\n\t}\n\trespond(w, http.StatusOK, map[string]any{\"data\": res})\n}",
+   "acceptance_criteria": [
+    "Request POST ke /api/v1/leave-requests/{id}/approve mendekode body json ke ApproveInput",
+    "Jika body kosong atau keduanya kosong, mengembalikan respons status 400 Bad Request",
+    "Jika pengganti sama dengan pemohon, mengembalikan respons status 400 Bad Request"
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "approveLeaveRequest"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Perbarui klien API frontend untuk mengirim pengganti dan catatan tim saat persetujuan",
+   "description": "Perbarui fungsi `approveLeaveRequest` (atau fungsi approve yang setara di api.ts) agar menerima parameter `substituteId?: string` dan `teamNotes?: string` dan mengirimkannya pada body HTTP POST.",
+   "rationale": "Klien frontend perlu meneruskan data penunjukan pengganti dan/atau catatan tim ke endpoint approve backend sesuai alur BPMN baru.",
+   "evidence": [
+    "E21",
+    "E27"
+   ],
+   "code_language": "ts",
+   "code_sketch": "export interface ApprovePayload {\n  substituteId?: string;\n  teamNotes?: string;\n}\n\nexport async function approveLeaveRequest(id: string, payload: ApprovePayload): Promise<LeaveRequest> {\n  return request<LeaveRequest>(`/api/v1/leave-requests/${id}/approve`, {\n    method: 'POST',\n    body: JSON.stringify({\n      substitute_id: payload.substituteId,\n      team_notes: payload.teamNotes,\n    }),\n  });\n}",
+   "acceptance_criteria": [
+    "approveLeaveRequest mengirimkan substitute_id dan team_notes di dalam payload request body POST",
+    "Tipe ApprovePayload terdefinisi dengan baik pada file api.ts"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Kirim daftar karyawan ke LeaveReviewPanel",
+   "description": "Perbarui pemanggilan `LeaveReviewPanel` di dalam `LeaveWorkspace` agar mengoper daftar `employees` sehingga panel peninjauan dapat menampilkan pilihan pengganti tugas.",
+   "rationale": "BPMN menambahkan tugas LV-021 (Tunjuk pengganti tugas) di mana pengganti adalah karyawan lain dan bukan pemohon. Komponen review membutuhkan daftar karyawan untuk pemilihan pengganti.",
+   "evidence": [
+    "E17",
+    "E34"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<LeaveReviewPanel\n  actorId={actorId}\n  requests={requests}\n  employees={employees}\n  onDecided={reload}\n/>",
+   "acceptance_criteria": [
+    "LeaveReviewPanel menerima prop `employees` berisi daftar Employee.",
+    "Komponen LeaveWorkspace berhasil dirender tanpa error tipe TypeScript."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-review-panel.tsx",
+    "symbol": "ReviewItem"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tambahkan input pemilihan pengganti tugas dan catatan tim pada persetujuan cuti",
+   "description": "Modifikasi `LeaveReviewPanel` dan `ReviewItem` untuk mendukung pemilihan pengganti (LV-021) dan penulisan catatan tim (LV-022) saat menyetujui permohonan. Validasi bahwa saat disetujui, setidaknya salah satu dari pengganti atau catatan tim diisi (NOTE-GW-LV-PILIH-SPLIT), dan pengganti bukan pemohon sendiri (NOTE-LV-021). Hubungkan pengiriman ke fungsi persetujuan cuti.",
+   "rationale": "Sesuai perubahan BPMN pada gateway inklusif GW-LV-PILIH-SPLIT serta user task LV-021 dan LV-022, saat menyetujui, atasan harus menunjuk pengganti tugas, menulis catatan tim, atau keduanya (minimal satu).",
+   "evidence": [
+    "E17",
+    "E18",
+    "E19",
+    "E20"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "interface ReviewItemProps {\n  actorId: string;\n  request: LeaveRequest;\n  employees: Employee[];\n  onDecided: (request: LeaveRequest) => void;\n}\n\n// di dalam ReviewItem:\nconst [substituteId, setSubstituteId] = useState(\"\");\nconst [teamNote, setTeamNote] = useState(\"\");\nconst eligibleSubstitutes = employees.filter((e) => e.id !== request.employeeId);\n\nasync function decide(decision: \"approve\" | \"reject\") {\n  setError(null);\n  if (decision === \"reject\" && note.trim() === \"\") {\n    setError(\"Tuliskan alasan penolakan.\");\n    return;\n  }\n  if (decision === \"approve\" && !substituteId && teamNote.trim() === \"\") {\n    setError(\"Tunjuk pengganti tugas atau tulis catatan untuk tim (minimal salah satu).\");\n    return;\n  }\n  setBusy(true);\n  try {\n    const decided = decision === \"approve\"\n      ? await approveLeaveRequest(actorId, request.id, { substituteId: substituteId || undefined, teamNote: teamNote.trim() || undefined })\n      : await rejectLeaveRequest(actorId, request.id, note);\n    onDecided(decided);\n  } catch (e) {\n    setError(e instanceof APIError ? e.message : \"Keputusan gagal disimpan. Coba lagi.\");\n  } finally {\n    setBusy(false);\n  }\n}",
+   "acceptance_criteria": [
+    "Form review menampilkan pilihan dropdown pengganti tugas dari daftar karyawan selain pemohon.",
+    "Form review menampilkan input textarea/field untuk catatan tim.",
+    "Saat tombol Setujui ditekan tanpa memilih pengganti dan tanpa catatan tim, muncul pesan error validasi.",
+    "Saat disetujui dengan setidaknya salah satu input terisi, data dikirim ke endpoint persetujuan."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Tampilkan pengganti tugas dan catatan tim pada daftar permintaan cuti",
+   "description": "Perbarui tabel pada komponen `LeaveList` untuk menampilkan kolom atau info pengganti tugas (`substituteName`) dan catatan tim (`teamNote`) bila tersedia.",
+   "rationale": "Sesuai NOTE-LV-007 dan aliran proses baru, informasi pengganti tugas (LV-021) dan catatan tim (LV-022) perlu dapat dilihat pada daftar permintaan.",
+   "evidence": [
+    "E32",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "<th scope=\"col\">Pengganti</th>\n<th scope=\"col\">Catatan Tim</th>\n{/* di dalam tr tbody */}\n<td className=\"leave-muted\">{r.substituteName || \"—\"}</td>\n<td className=\"leave-muted\">{r.teamNote || \"—\"}</td>",
+   "acceptance_criteria": [
+    "Tabel daftar cuti memiliki kolom/tampilan untuk pengganti dan catatan tim.",
+    "Menampilkan '—' jika pengganti atau catatan tim tidak diisi."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan style tata letak untuk form pengganti dan catatan tim pada review card",
+   "description": "Tambahkan aturan CSS untuk tata letak input pengganti tugas dan catatan tim di dalam `.leave-review__item`, termasuk grid form kontrol tambahan.",
+   "rationale": "Input tambahan untuk pemilihan pengganti tugas dan catatan tim membutuhkan penataan layout yang konsisten dengan styling form yang sudah ada.",
+   "evidence": [
+    "E3",
+    "E36",
+    "E37"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-review__approval-fields {\n  display: grid;\n  gap: 12px;\n  margin-top: 8px;\n}\n\n.leave-review__field {\n  display: grid;\n  gap: 4px;\n  font-size: 0.875rem;\n}",
+   "acceptance_criteria": [
+    "Field pengganti tugas dan catatan tim tampil rapi dengan margin dan gap yang sesuai panduan desain.",
+    "Tampilan form review responsif dan konsisten dengan elemen `.leave-review__item` lainnya."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestApproveConditions"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui unit test domain untuk aturan persetujuan cuti",
+   "description": "Tambahkan pengujian fungsi persetujuan cuti (Decide atau Approve) yang memverifikasi validasi: pengganti tidak boleh pemohon sendiri, harus memilih minimal salah satu antara pengganti atau catatan tim, serta pencatatan atribut pengganti dan catatan tim saat disetujui.",
+   "rationale": "Sesuai perubahan BPMN pada GW-LV-PILIH-SPLIT, LV-021, dan LV-022 serta anotasi NOTE-GW-LV-PILIH-SPLIT dan NOTE-LV-021, persetujuan kini memerlukan penunjukan pengganti atau catatan tim atau keduanya, dan pengganti tidak boleh pemohon.",
+   "evidence": [
+    "E14",
+    "E38"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestApproveRequiresDelegateOrTeamNote(t *testing.T) {\n\t// Pengganti tidak boleh sama dengan pemohon\n\t_, err := Decide(pending, budi, DecisionApprove, ApprovalDetails{DelegateID: rina.ID}, now)\n\tif !errors.Is(err, ErrInvalidDelegate) {\n\t\tt.Fatalf(\"want ErrInvalidDelegate, got %v\", err)\n\t}\n\t// Minimal salah satu: pengganti atau catatan tim\n\t_, err = Decide(pending, budi, DecisionApprove, ApprovalDetails{}, now)\n\tif !errors.Is(err, ErrDelegateOrNoteRequired) {\n\t\tt.Fatalf(\"want ErrDelegateOrNoteRequired, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/domain/...` lolos dan memverifikasi kegagalan jika delegate == requester atau jika keduanya (pengganti dan catatan tim) kosong."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": "TestReviewRecordsTheBranchTask"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui service unit test untuk mencatat trace persetujuan dan rincian penunjukan",
+   "description": "Sesuaikan input review/approve pada service_test.go untuk menyertakan delegateID atau teamNote pada keputusan disetujui, serta verifikasi bahwa pemanggilan Approve/Review menyimpan data baru.",
+   "rationale": "Perubahan BPMN mengganti flow persetujuan melalui inclusive gateway GW-LV-PILIH-SPLIT (LV-021 / LV-022) sebelum ke LV-003, sehingga data input persetujuan berubah.",
+   "evidence": [
+    "E12",
+    "E39"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestApproveWithDelegateAndNote(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\tcreated, _ := svc.Submit(context.Background(), \"e-rina\", input)\n\n\tgot, err := svc.Approve(context.Background(), \"e-budi\", created.ID, ApproveInput{\n\t\tDelegateID: \"e-siti\",\n\t\tTeamNote:   \"Tolong backup project alpha\",\n\t})\n\tif err != nil {\n\t\tt.Fatalf(\"unexpected error: %v\", err)\n\t}\n\tif got.Status != domain.StatusApproved || got.DelegateID != \"e-siti\" {\n\t\tt.Fatalf(\"unexpected approval state: %+v\", got)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/application/...` berhasil dan memvalidasi alur approval baru di service layer."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": "TestSubmitThenApprove"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui integration test endpoint POST /approve pada handler",
+   "description": "Ubah payload approval pada TestSubmitThenApprove agar mengirim delegate_id dan/atau team_note valid, dan verifikasi status 200 OK serta status APPROVED.",
+   "rationale": "Handler /approve kini memvalidasi payload berisi delegate_id atau team_note sesuai anotasi NOTE-GW-LV-PILIH-SPLIT.",
+   "evidence": [
+    "E10"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestSubmitThenApprove(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-rina\", valid)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit: %d %v\", code, body)\n\t}\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\tapprovePayload := `{\"delegate_id\":\"e-siti\",\"team_note\":\"Delegasi tugas operasional\"}`\n\tcode, body = call(t, h, \"POST\", \"/api/v1/leave-requests/\"+id+\"/approve\", \"e-budi\", approvePayload)\n\tif code != http.StatusOK || body[\"data\"].(map[string]any)[\"status\"] != \"APPROVED\" {\n\t\tt.Fatalf(\"approve: %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/adapter/http/...` lulus dengan payload approval yang diperbarui."
+   ],
+   "confidence": 0.9
+  }
+ ],
+ "risks": [
+  "Apakah pengganti (substitute_id) harus memiliki role atau departemen tertentu, ataukah semua employee selain pemohon valid?",
+  "BPMN tidak menjelaskan apakah pengganti tugas harus berada di departemen/tim yang sama dengan pemohon, atau apakah pengganti tugas harus memberikan konfirmasi terlebih dahulu sebelum persetujuan cuti sah.",
+  "Apakah catatan penolakan dan catatan tim menggunakan kolom penyimpanan yang berbeda atau digabung di backend?",
+  "Apakah atasan sendiri boleh menjadi pengganti tugas pemohon jika atasan juga merupakan karyawan?",
+  "Apakah identitas delegate_id harus divalidasi ke daftar karyawan aktif dalam database atau cukup memastikan delegate_id bukan pemohon?",
+  "Apakah trace log untuk task inclusive gateway (LV-021 dan LV-022) harus disimpan terpisah di tabel audit log saat approval dieksekusi?"
+ ],
+ "failed_groups": [],
+ "tokens": 51452,
+ "seconds": 21.0
+}

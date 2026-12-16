@@ -1,0 +1,410 @@
+{
+ "mode": "elements",
+ "steps": [
+  {
+   "id": "S1",
+   "target": {
+    "path": "backend/migrations/000003_manager_leave_flow.up.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Tambah kolom dan constraint untuk alur cuti atasan serta peran HRD",
+   "description": "Buat migrasi skema database baru untuk mendukung penunjukan atasan pengganti (LV-034) dan verifikasi HRD (LV-035). Perbarui check constraint role pada tabel `employees` agar mencakup peran 'hrd'. Tambahkan kolom `replacement_manager_id` (merujuk ke employees, tidak boleh sama dengan employee_id), `hr_reviewer_id` (merujuk ke employees), `hr_review_note` (maksimal 300 karakter), dan `hr_verified_at` ke tabel `leave_requests`. Perbarui CHECK constraint status pada `leave_requests` jika diperlukan status baru (atau tetap simpan status transisi sesuai domain).",
+   "rationale": "Sesuai BPMN, terdapat peran baru HRD (LV-035) dan tugas penunjukan atasan pengganti oleh pemohon atasan (LV-034, bukan dirinya sendiri). Catatan verifikasi HRD dibatasi maksimal 300 karakter.",
+   "evidence": [
+    "E9",
+    "E22"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager', 'hrd'));\n\nALTER TABLE leave_requests\n    ADD COLUMN replacement_manager_id TEXT REFERENCES employees (id),\n    ADD COLUMN hr_reviewer_id TEXT REFERENCES employees (id),\n    ADD COLUMN hr_review_note TEXT NOT NULL DEFAULT '',\n    ADD COLUMN hr_verified_at TIMESTAMPTZ,\n    ADD CONSTRAINT check_replacement_not_self CHECK (replacement_manager_id IS NULL OR replacement_manager_id <> employee_id),\n    ADD CONSTRAINT check_hr_review_note_len CHECK (char_length(hr_review_note) <= 300);",
+   "acceptance_criteria": [
+    "Migrasi 000003_manager_leave_flow.up.sql dapat dieksekusi tanpa error.",
+    "Constraint check_replacement_not_self menolak nilai replacement_manager_id yang sama dengan employee_id.",
+    "Constraint check_hr_review_note_len menolak hr_review_note dengan panjang lebih dari 300 karakter.",
+    "Tabel employees menerima role 'hrd'."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S2",
+   "target": {
+    "path": "backend/migrations/000003_manager_leave_flow.down.sql",
+    "symbol": null
+   },
+   "layer": "db",
+   "action": "CREATE",
+   "title": "Buat script rollback migrasi alur cuti atasan",
+   "description": "Menghapus constraint dan kolom yang ditambahkan pada migrasi 000003_manager_leave_flow.up.sql serta mengembalikan CHECK constraint role pada tabel employees.",
+   "rationale": "Setiap file migrasi PostgreSQL up harus memiliki berkas down yang bersesuaian sesuai konvensi project.",
+   "evidence": [
+    "E40",
+    "E41"
+   ],
+   "code_language": "sql",
+   "code_sketch": "ALTER TABLE leave_requests\n    DROP CONSTRAINT IF EXISTS check_hr_review_note_len,\n    DROP CONSTRAINT IF EXISTS check_replacement_not_self,\n    DROP COLUMN IF EXISTS hr_verified_at,\n    DROP COLUMN IF EXISTS hr_review_note,\n    DROP COLUMN IF EXISTS hr_reviewer_id,\n    DROP COLUMN IF EXISTS replacement_manager_id;\n\nALTER TABLE employees DROP CONSTRAINT IF EXISTS employees_role_check;\nALTER TABLE employees ADD CONSTRAINT employees_role_check CHECK (role IN ('employee', 'manager'));",
+   "acceptance_criteria": [
+    "Migrasi 000003_manager_leave_flow.down.sql dapat dieksekusi tanpa error dan mengembalikan skema seperti semula."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S3",
+   "target": {
+    "path": "backend/internal/leave/adapter/postgres/store.go",
+    "symbol": "selectRequest"
+   },
+   "layer": "db",
+   "action": "MODIFY",
+   "title": "Perbarui query selectRequest dan tambahkan method simpan penunjukan pengganti serta verifikasi HRD",
+   "description": "Perbarui konstanta query `selectRequest` untuk membaca `replacement_manager_id`, `hr_reviewer_id`, `hr_review_note`, dan `hr_verified_at`. Tambahkan method `SaveReplacementManager` untuk menyelesaikan LV-034 dan `SaveHRVerification` untuk menyelesaikan LV-035 dengan pencatatan audit log `event` dalam satu transaksi database.",
+   "rationale": "BPMN menambahkan langkah LV-034 (atasan menunjuk pengganti) dan LV-035 (HRD melakukan verifikasi). Data ini perlu dibaca dari dan disimpan ke database bersamaan dengan event audit trail.",
+   "evidence": [
+    "E7",
+    "E8",
+    "E23",
+    "E24"
+   ],
+   "code_language": "go",
+   "code_sketch": "const selectRequest = `\nSELECT r.id::text, r.employee_id, e.name, r.start_date, r.end_date, r.days, r.reason, r.status,\n       COALESCE(r.reviewer_id, ''), r.review_note, r.created_at, r.decided_at,\n       COALESCE(r.replacement_manager_id, ''), COALESCE(r.hr_reviewer_id, ''), r.hr_review_note, r.hr_verified_at\nFROM leave_requests r JOIN employees e ON e.id = r.employee_id`\n\nfunc (s Store) SaveHRVerification(ctx context.Context, id, hrID, note string, verifiedAt time.Time, trace string) error {\n\treturn pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {\n\t\ttag, err := tx.Exec(ctx, `\nUPDATE leave_requests\nSET hr_reviewer_id = $2, hr_review_note = $3, hr_verified_at = $4\nWHERE id::text = $1 AND hr_reviewer_id IS NULL`,\n\t\t\tid, hrID, note, verifiedAt)\n\t\tif err != nil { return fmt.Errorf(\"save hr verification: %w\", err) }\n\t\tif tag.RowsAffected() == 0 { return domain.ErrConflict }\n\t\treturn event(ctx, tx, id, hrID, trace, \"HR_VERIFIED\", note)\n\t})\n}",
+   "acceptance_criteria": [
+    "Query selectRequest membaca 4 field baru tanpa error scan.",
+    "Method SaveHRVerification mengupdate hr_reviewer_id, hr_review_note, dan hr_verified_at serta menuliskan ke leave_events dalam satu transaksi.",
+    "Conflict (ErrConflict) dikembalikan jika verifikasi HRD sudah pernah dilakukan sebelumnya."
+   ],
+   "confidence": 0.9
+  },
+  {
+   "id": "S4",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request.go",
+    "symbol": "RoleHRD"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Perbarui model domain LeaveRequest dan validasi aturan bisnis alur atasan & HRD",
+   "description": "Tambahkan konstanta RoleHRD = \"hrd\" ke tipe Role. Pada struct LeaveRequest, tambahkan field ReplacementManagerID string, HRReviewerID string, HRReviewNote string, dan HRVerifiedAt *time.Time. Tambahkan error domain ErrSelfReplacement, ErrNotManager, ErrInvalidRole, ErrHRNoteTooLong. Ubah NewRequest agar memperbolehkan pemohon dengan RoleEmployee atau RoleManager (sesuai GW-LV-PEMOHON). Buat fungsi AssignReplacementManager (LV-034) untuk memvalidasi bahwa pemohon adalah atasan, pengganti adalah atasan lain dan bukan diri sendiri. Buat fungsi VerifyByHR (LV-035) untuk memvalidasi bahwa reviewer adalah HRD dan catatan verifikasi maksimal 300 karakter.",
+   "rationale": "BPMN GW-LV-PEMOHON memperbolehkan atasan mengajukan cuti. LV-034 mensyaratkan atasan cuti menunjuk atasan pengganti bukan dirinya. LV-035 mensyaratkan verifikasi dilakukan oleh HRD dengan catatan maksimal 300 karakter.",
+   "evidence": [
+    "E6",
+    "E29"
+   ],
+   "code_language": "go",
+   "code_sketch": "const (\n\tRoleEmployee Role = \"employee\"\n\tRoleManager  Role = \"manager\"\n\tRoleHRD      Role = \"hrd\"\n)\n\nvar (\n\tErrSelfReplacement = errors.New(\"replacement manager cannot be self\")\n\tErrNotManager      = errors.New(\"employee is not a manager\")\n\tErrHRNoteTooLong   = errors.New(\"hr note exceeds 300 characters\")\n)\n\nfunc AssignReplacement(req LeaveRequest, actor Employee, replacement Employee) (LeaveRequest, error) {\n\tif actor.ID != req.EmployeeID || actor.Role != RoleManager {\n\t\treturn req, ErrForbidden\n\t}\n\tif replacement.ID == actor.ID || replacement.Role != RoleManager {\n\t\treturn req, ErrSelfReplacement\n\t}\n\treq.ReplacementManagerID = replacement.ID\n\treturn req, nil\n}\n\nfunc VerifyHR(req LeaveRequest, hr Employee, note string, now time.Time) (LeaveRequest, error) {\n\tif hr.Role != RoleHRD {\n\t\treturn req, ErrForbidden\n\t}\n\tif len([]rune(note)) > 300 {\n\t\treturn req, ErrHRNoteTooLong\n\t}\n\treq.HRReviewerID = hr.ID\n\treq.HRReviewNote = note\n\treq.HRVerifiedAt = &now\n\treturn req, nil\n}",
+   "acceptance_criteria": [
+    "NewRequest berhasil dibuat oleh karyawan atau manajer (RoleEmployee & RoleManager).",
+    "AssignReplacement menolak jika pengganti sama dengan pemohon atau bukan berstatus RoleManager.",
+    "VerifyHR menolak jika actor bukan RoleHRD atau panjang catatan > 300 karakter."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S5",
+   "target": {
+    "path": "backend/internal/leave/application/service.go",
+    "symbol": "Service"
+   },
+   "layer": "usecase",
+   "action": "MODIFY",
+   "title": "Tambahkan method AssignReplacement dan VerifyHR pada application Service serta interface Store",
+   "description": "Perbarui interface Store pada application layer agar menyertakan SaveReplacementManager(ctx, id, replacementID, trace) dan SaveHRVerification(ctx, id, hrID, note, verifiedAt, trace). Tambahkan method AssignReplacement(ctx context.Context, actorID, requestID, replacementID string) (domain.LeaveRequest, error) untuk menjalankan LV-034. Tambahkan method VerifyHR(ctx context.Context, actorID, requestID, note string) (domain.LeaveRequest, error) untuk menjalankan LV-035.",
+   "rationale": "Menjembatani alur proses penunjukan pengganti (LV-034) dan verifikasi cuti atasan oleh HRD (LV-035) dari HTTP handler ke adapter database.",
+   "evidence": [
+    "E5",
+    "E30",
+    "E31"
+   ],
+   "code_language": "go",
+   "code_sketch": "type Store interface {\n\t// ... existing methods\n\tSaveReplacementManager(ctx context.Context, id, replacementID, trace string) error\n\tSaveHRVerification(ctx context.Context, id, hrID, note string, verifiedAt time.Time, trace string) error\n}\n\nfunc (s Service) AssignReplacement(ctx context.Context, actorID, reqID, repID string) (domain.LeaveRequest, error) {\n\tactor, err := s.actor(ctx, actorID)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\treplacement, err := s.actor(ctx, repID)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\treq, err := s.Store.Request(ctx, reqID)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\tupdated, err := domain.AssignReplacement(req, actor, replacement)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\terr = s.Store.SaveReplacementManager(ctx, req.ID, replacement.ID, \"LV-034\")\n\treturn updated, err\n}\n\nfunc (s Service) VerifyHR(ctx context.Context, actorID, reqID, note string) (domain.LeaveRequest, error) {\n\thr, err := s.actor(ctx, actorID)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\treq, err := s.Store.Request(ctx, reqID)\n\tif err != nil { return domain.LeaveRequest{}, err }\n\tupdated, err := domain.VerifyHR(req, hr, note, s.Now())\n\tif err != nil { return domain.LeaveRequest{}, err }\n\terr = s.Store.SaveHRVerification(ctx, req.ID, hr.ID, note, *updated.HRVerifiedAt, \"LV-035\")\n\treturn updated, err\n}",
+   "acceptance_criteria": [
+    "Service.AssignReplacement memanggil SaveReplacementManager pada Store dengan trace penunjukan atasan pengganti.",
+    "Service.VerifyHR memanggil SaveHRVerification pada Store dengan trace verifikasi HRD dan mencatat timestamp verifikasi."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S6",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler.go",
+    "symbol": "Handler"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Daftarkan endpoint HTTP untuk penunjukan pengganti dan verifikasi HRD",
+   "description": "Pada Handler.Register, tambahkan routing POST /leave-requests/{id}/assign-replacement dan POST /leave-requests/{id}/verify-hr. Implementasikan method assignReplacement yang mendekode body JSON `{\"replacement_manager_id\": string}` dan memanggil Service.AssignReplacement. Implementasikan method verifyHR yang mendekode body JSON `{\"note\": string}` dan memanggil Service.VerifyHR. Tangani error domain (ErrSelfReplacement, ErrHRNoteTooLong) dengan status HTTP 400 Bad Request atau 403 Forbidden.",
+   "rationale": "Menyediakan API HTTP bagi frontend untuk mengeksekusi user task LV-034 dan LV-035.",
+   "evidence": [
+    "E4",
+    "E21"
+   ],
+   "code_language": "go",
+   "code_sketch": "func (h Handler) Register(mux *http.ServeMux) {\n\t// ... existing routes\n\tmux.HandleFunc(\"POST /leave-requests/{id}/assign-replacement\", h.assignReplacement)\n\tmux.HandleFunc(\"POST /leave-requests/{id}/verify-hr\", h.verifyHR)\n}\n\nfunc (h Handler) assignReplacement(w http.ResponseWriter, r *http.Request) {\n\tvar in struct { ReplacementManagerID string `json:\"replacement_manager_id\"` }\n\tif !decode(w, r, &in) { return }\n\tid := r.PathValue(\"id\")\n\tres, err := h.Service.AssignReplacement(r.Context(), actor(r), id, in.ReplacementManagerID)\n\tif err != nil { fail(w, r, err); return }\n\trespond(w, http.StatusOK, map[string]any{\"data\": res})\n}\n\nfunc (h Handler) verifyHR(w http.ResponseWriter, r *http.Request) {\n\tvar in struct { Note string `json:\"note\"` }\n\tif !decode(w, r, &in) { return }\n\tid := r.PathValue(\"id\")\n\tres, err := h.Service.VerifyHR(r.Context(), actor(r), id, in.Note)\n\tif err != nil { fail(w, r, err); return }\n\trespond(w, http.StatusOK, map[string]any{\"data\": res})\n}",
+   "acceptance_criteria": [
+    "POST /leave-requests/{id}/assign-replacement mengembalikan status 200 dengan payload data permintaan cuti yang telah diperbarui.",
+    "POST /leave-requests/{id}/verify-hr mengembalikan status 200 dan menyimpan catatan verifikasi.",
+    "Request gagal mengembalikan status HTTP 400 jika catatan HRD > 300 karakter atau jika atasan menunjuk dirinya sendiri."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S7",
+   "target": {
+    "path": "frontend/lib/api.ts",
+    "symbol": "assignReplacementManager"
+   },
+   "layer": "api",
+   "action": "MODIFY",
+   "title": "Tambahkan fungsi client API frontend untuk penunjukan atasan pengganti dan verifikasi HRD",
+   "description": "Perbarui type LeaveRequest untuk menyertakan field replacement_manager_id, hr_reviewer_id, hr_review_note, dan hr_verified_at. Tambahkan fungsi client `assignReplacementManager(actorId: string, id: string, replacementManagerId: string)` untuk memanggil POST /leave-requests/{id}/assign-replacement (LV-034). Tambahkan fungsi client `verifyHRLeaveRequest(actorId: string, id: string, note: string)` untuk memanggil POST /leave-requests/{id}/verify-hr (LV-035).",
+   "rationale": "Menyediakan fungsi klien TypeScript untuk lapisan UI agar dapat memicu task LV-034 dan LV-035 sesuai antarmuka backend HTTP.",
+   "evidence": [
+    "E26",
+    "E27",
+    "E28"
+   ],
+   "code_language": "ts",
+   "code_sketch": "/** LV-034 Tunjuk atasan pengganti */\nexport function assignReplacementManager(actorId: string, id: string, replacementManagerId: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/assign-replacement`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify({ replacement_manager_id: replacementManagerId }),\n  });\n}\n\n/** LV-035 Verifikasi cuti atasan */\nexport function verifyHRLeaveRequest(actorId: string, id: string, note: string): Promise<LeaveRequest> {\n  return api<LeaveRequest>(`/leave-requests/${id}/verify-hr`, actorId, {\n    method: \"POST\",\n    body: JSON.stringify({ note }),\n  });\n}",
+   "acceptance_criteria": [
+    "assignReplacementManager memanggil POST ke endpoint /leave-requests/:id/assign-replacement dengan payload replacement_manager_id.",
+    "verifyHRLeaveRequest memanggil POST ke endpoint /leave-requests/:id/verify-hr dengan payload note."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S8",
+   "target": {
+    "path": "frontend/features/leave/leave.css",
+    "symbol": null
+   },
+   "layer": "style",
+   "action": "MODIFY",
+   "title": "Tambahkan gaya kartu dan form untuk aksi penunjukan atasan pengganti dan verifikasi HRD",
+   "description": "Tambahkan selector CSS untuk komponen form penunjukan atasan pengganti dan panel verifikasi HRD, termasuk badge status verifikasi HR, counter karakter catatan verifikasi (maks 300), dan styling layout tambahan pada panel review.",
+   "rationale": "Mendukung tampilan elemen antarmuka baru untuk LV-034 (penunjukan atasan pengganti) dan LV-035 (verifikasi HRD) dengan konsistensi visual pada leave.css.",
+   "evidence": [
+    "E3",
+    "E35",
+    "E36"
+   ],
+   "code_language": "css",
+   "code_sketch": ".leave-action-card {\n  display: grid;\n  gap: 12px;\n  padding: 16px;\n  border: 1px solid var(--color-line);\n  border-radius: var(--radius);\n  background: var(--color-surface);\n  margin-top: 12px;\n}\n\n.leave-char-count {\n  font-size: 0.75rem;\n  color: var(--color-ink-muted);\n  text-align: right;\n  margin-top: -4px;\n}\n\n.leave-badge-info {\n  display: inline-block;\n  font-size: 0.8125rem;\n  padding: 2px 8px;\n  border-radius: 999px;\n  background: var(--color-line);\n  color: var(--color-ink);\n}",
+   "acceptance_criteria": [
+    "Class .leave-action-card, .leave-char-count, dan .leave-badge-info tersedia di leave.css",
+    "Komponen form penunjukan pengganti dan verifikasi HR tampil rapi sesuai desain desain Simple Cuti"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S9",
+   "target": {
+    "path": "frontend/features/leave/leave-hr-panel.tsx",
+    "symbol": "LeaveHRPanel"
+   },
+   "layer": "ui",
+   "action": "CREATE",
+   "title": "Buat komponen panel verifikasi cuti atasan untuk HRD (LV-035)",
+   "description": "Implementasikan komponen `LeaveHRPanel` khusus untuk pengguna dengan peran HRD (`RoleHRD = 'hrd'`). Panel ini menampilkan daftar permohonan cuti dari atasan yang belum diverifikasi HR (`!request.hr_verified_at`). Pengguna HRD dapat mengisi catatan opsional/wajib maksimal 300 karakter dan menekan tombol verifikasi yang memanggil fungsi client API `verifyHRLeaveRequest(actorId, request.id, note)`.",
+   "rationale": "Memenuhi user task LV-035 'Verifikasi cuti atasan' dalam lane HRD dan catatan bisnis bahwa HRD boleh menulis catatan paling banyak 300 karakter.",
+   "evidence": [
+    "E17",
+    "E18",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "\"use client\";\n\nimport { useState } from \"react\";\nimport { type LeaveRequest, verifyHRLeaveRequest } from \"@/lib/api\";\n\ninterface LeaveHRPanelProps {\n  actorId: string;\n  requests: LeaveRequest[];\n  onVerified: () => void;\n}\n\nexport function LeaveHRPanel({ actorId, requests, onVerified }: LeaveHRPanelProps) {\n  const pending = requests.filter((r) => !r.hr_verified_at && r.status === \"SUBMITTED\");\n  const [note, setNote] = useState<Record<string, string>>({});\n  const [submitting, setSubmitting] = useState<string | null>(null);\n  const [error, setError] = useState<string | null>(null);\n\n  async function handleVerify(id: string) {\n    setError(null);\n    setSubmitting(id);\n    try {\n      await verifyHRLeaveRequest(actorId, id, note[id] || \"\");\n      onVerified();\n    } catch (e: any) {\n      setError(e.message || \"Gagal memverifikasi permintaan cuti.\");\n    } finally {\n      setSubmitting(null);\n    }\n  }\n\n  return (\n    <section className=\"leave-card\" aria-labelledby=\"hr-verify-title\">\n      <h2 id=\"hr-verify-title\">Verifikasi Cuti Atasan</h2>\n      {error && <p role=\"alert\" className=\"leave-error\">{error}</p>}\n      {pending.length === 0 ? (\n        <p className=\"leave-muted\">Tidak ada cuti atasan yang menunggu verifikasi HR.</p>\n      ) : (\n        <ul className=\"leave-review\">\n          {pending.map((req) => (\n            <li key={req.id} className=\"leave-review__item\">\n              <p className=\"leave-review__who\">{req.employeeName} · {req.days} hari</p>\n              <p>{req.reason}</p>\n              <textarea\n                maxLength={300}\n                rows={2}\n                placeholder=\"Catatan verifikasi (maks 300 karakter)\"\n                value={note[req.id] || \"\"}\n                onChange={(e) => setNote({ ...note, [req.id]: e.target.value })}\n              />\n              <p className=\"leave-char-count\">{(note[req.id] || \"\").length}/300</p>\n              <button\n                type=\"button\"\n                className=\"leave-button\"\n                disabled={submitting === req.id}\n                onClick={() => handleVerify(req.id)}\n              >\n                {submitting === req.id ? \"Memproses...\" : \"Verifikasi Cuti\"}\n              </button>\n            </li>\n          ))}\n        </ul>\n      )}\n    </section>\n  );\n}",
+   "acceptance_criteria": [
+    "Komponen hanya menampilkan permohonan yang belum diverifikasi HR (`!hr_verified_at`)",
+    "Field catatan membatasi input maksimal 300 karakter dengan atribut maxLength={300}",
+    "Menekan tombol 'Verifikasi Cuti' memanggil `verifyHRLeaveRequest` dan menjalankan `onVerified`"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S10",
+   "target": {
+    "path": "frontend/features/leave/leave-list.tsx",
+    "symbol": "LeaveList"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Perbarui LeaveList untuk menampilkan info pengganti atasan, verifikasi HR, dan form tunjuk pengganti (LV-034)",
+   "description": "Perbarui `LeaveList` agar menampilkan status penunjukan atasan pengganti (`replacement_manager_id`) dan status verifikasi HR (`hr_verified_at`, `hr_review_note`). Untuk atasan yang sedang melihat permintaannya sendiri (`actor.role === 'manager' && r.employeeId === actor.id`), jika belum menunjuk atasan pengganti (`!r.replacement_manager_id`), tampilkan dropdown pemilihan atasan lain (bukan dirinya) dan tombol 'Tunjuk Pengganti' yang memanggil API `assignReplacementManager`.",
+   "rationale": "Memenuhi LV-034 'Tunjuk atasan pengganti' di mana atasan yang mengajukan cuti menunjuk atasan lain sebagai pengganti, dan memberikan visibilitas status HRD pada tabel daftar cuti.",
+   "evidence": [
+    "E34",
+    "E44"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "// In LeaveList props and rows:\ninterface LeaveListProps {\n  title: string;\n  requests: LeaveRequest[];\n  showEmployee?: boolean;\n  actor?: Employee;\n  managers?: Employee[];\n  onUpdated?: () => void;\n}\n\n// Inside table headers:\n<th scope=\"col\">Pengganti</th>\n<th scope=\"col\">Verifikasi HR</th>\n\n// Inside row render:\n<td>\n  {r.replacement_manager_id ? (\n    managers?.find((m) => m.id === r.replacement_manager_id)?.name || r.replacement_manager_id\n  ) : actor?.id === r.employeeId && actor.role === \"manager\" ? (\n    <ReplacementSelector request={r} actorId={actor.id} managers={managers?.filter((m) => m.id !== actor.id) || []} onAssigned={onUpdated} />\n  ) : (\n    <span className=\"leave-muted\">—</span>\n  )}\n</td>\n<td>\n  {r.hr_verified_at ? (\n    <span className=\"leave-badge-info\" title={r.hr_review_note || \"Terverifikasi\"}>Terverifikasi</span>\n  ) : (\n    <span className=\"leave-muted\">Belum</span>\n  )}\n</td>",
+   "acceptance_criteria": [
+    "Kolom 'Pengganti' dan 'Verifikasi HR' tampil di tabel permintaan cuti",
+    "Atasan pemohon yang belum memilih pengganti dapat memilih dari daftar atasan lain dan menyimpannya via `assignReplacementManager`",
+    "Atasan tidak dapat memilih dirinya sendiri sebagai pengganti"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S11",
+   "target": {
+    "path": "frontend/features/leave/leave-workspace.tsx",
+    "symbol": "LeaveWorkspace"
+   },
+   "layer": "ui",
+   "action": "MODIFY",
+   "title": "Integrasikan peran HRD dan alur cuti atasan pada LeaveWorkspace",
+   "description": "Perbarui `LeaveWorkspace` agar mengenali peran 'hrd' pada dropdown ganti aktor (menampilkan label 'HRD' jika role 'hrd'). Jika aktor yang dipilih adalah HRD, tampilkan komponen `LeaveHRPanel`. Izinkan atasan (`manager`) untuk mengajukan cuti dengan menampilkan `LeaveRequestForm` selain `LeaveReviewPanel` (sesuai gateway GW-LV-PEMOHON). Teruskan daftar atasan ke `LeaveList` untuk mendukung pemilihan atasan pengganti.",
+   "rationale": "Sesuai gateway GW-LV-PEMOHON yang memperbolehkan atasan mengajukan cuti, dan penambahan lane HRD untuk tugas LV-035.",
+   "evidence": [
+    "E44",
+    "E1",
+    "E33"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "const isManager = actor?.role === \"manager\";\nconst isHRD = actor?.role === \"hrd\";\nconst managers = employees.filter((e) => e.role === \"manager\");\n\n// In actor select option:\n<option key={e.id} value={e.id}>\n  {e.name} ({e.role === \"manager\" ? \"Atasan\" : e.role === \"hrd\" ? \"HRD\" : \"Karyawan\"})\n</option>\n\n// In grid body:\n{actor && (\n  <div className=\"leave-grid\">\n    <div>\n      {isHRD && <LeaveHRPanel actorId={actor.id} requests={requests} onVerified={reload} />}\n      {isManager && <LeaveReviewPanel actorId={actor.id} requests={requests} onDecided={reload} />}\n      {!isHRD && <LeaveRequestForm actorId={actor.id} onSubmitted={reload} />}\n    </div>\n    <LeaveList\n      title={isHRD || isManager ? \"Semua permintaan\" : \"Permintaan saya\"}\n      requests={requests}\n      showEmployee={isHRD || isManager}\n      actor={actor}\n      managers={managers}\n      onUpdated={reload}\n    />\n  </div>\n)}",
+   "acceptance_criteria": [
+    "Dropdown 'Masuk sebagai' memuat karyawan berstatus HRD dengan label '(HRD)'",
+    "Atasan dapat melihat form pengajuan cuti (`LeaveRequestForm`) sekaligus panel review (`LeaveReviewPanel`)",
+    "Pengguna HRD melihat panel verifikasi cuti (`LeaveHRPanel`) dan daftar semua cuti"
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S12",
+   "target": {
+    "path": "backend/internal/leave/domain/leave_request_test.go",
+    "symbol": "TestOnlyEmployeesSubmit"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Perbarui pengujian domain NewRequest agar mengizinkan atasan mengajukan cuti dan tambahkan pengujian penunjukan pengganti serta verifikasi HRD",
+   "description": "Sesuaikan pengujian lama TestOnlyEmployeesSubmit karena berdasarkan GW-LV-PEMOHON sekarang atasan (RoleManager) diizinkan mengajukan cuti, sedangkan role di luar employee/manager (misal RoleHRD) tetap ditolak dengan ErrForbidden. Tambahkan test case baru untuk validasi AssignReplacement (LV-034): hanya pemohon yang berstatus manager yang dapat menunjuk, tidak boleh menunjuk diri sendiri (ErrSelfReplacement), dan pengganti harus berstatus manager. Tambahkan test case baru untuk VerifyHR (LV-035): hanya pengguna berstatus HRD (RoleHRD) yang dapat memverifikasi, dan catatan tidak boleh melebihi 300 karakter (ErrHRNoteTooLong).",
+   "rationale": "Perubahan BPMN menambahkan gateway GW-LV-PEMOHON yang mengizinkan atasan mengajukan cuti, LV-034 untuk penunjukan atasan pengganti, dan LV-035 untuk verifikasi HRD dengan batas catatan 300 karakter. Unit test domain pada leave_request_test.go harus memverifikasi aturan-aturan bisnis ini secara ketat.",
+   "evidence": [
+    "E13",
+    "E14",
+    "E15",
+    "E37"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestNewRequestAllowsManager(t *testing.T) {\n\treq, err := NewRequest(budi, day(17), day(19), \"Cuti tahunan\", now)\n\tif err != nil {\n\t\tt.Fatalf(\"manager should be allowed to submit: %v\", err)\n\t}\n\tif req.EmployeeID != budi.ID {\n\t\tt.Fatalf(\"expected employee id %s, got %s\", budi.ID, req.EmployeeID)\n\t}\n}\n\nfunc TestAssignReplacementGuards(t *testing.T) {\n\tm2 := Employee{ID: \"e-siti\", Name: \"Siti\", Role: RoleManager}\n\treq := LeaveRequest{ID: \"r1\", EmployeeID: budi.ID, Status: StatusSubmitted}\n\t// Self replacement rejected\n\tif _, err := AssignReplacement(req, budi, budi); !errors.Is(err, ErrSelfReplacement) {\n\t\tt.Fatalf(\"want ErrSelfReplacement, got %v\", err)\n\t}\n\t// Replacement must be manager\n\tif _, err := AssignReplacement(req, budi, rina); !errors.Is(err, ErrSelfReplacement) {\n\t\tt.Fatalf(\"want ErrSelfReplacement for non-manager, got %v\", err)\n\t}\n\t// Success\n\tupdated, err := AssignReplacement(req, budi, m2)\n\tif err != nil || updated.ReplacementManagerID != m2.ID {\n\t\tt.Fatalf(\"unexpected assign result: %v %+v\", err, updated)\n\t}\n}\n\nfunc TestVerifyHRGuards(t *testing.T) {\n\thrd := Employee{ID: \"e-hr\", Name: \"HR Admin\", Role: RoleHRD}\n\treq := LeaveRequest{ID: \"r1\", EmployeeID: budi.ID, Status: StatusSubmitted}\n\tif _, err := VerifyHR(req, budi, \"ok\", now); !errors.Is(err, ErrForbidden) {\n\t\tt.Fatalf(\"want ErrForbidden for non-hrd, got %v\", err)\n\t}\n\tlongNote := strings.Repeat(\"a\", 301)\n\tif _, err := VerifyHR(req, hrd, longNote, now); !errors.Is(err, ErrHRNoteTooLong) {\n\t\tt.Fatalf(\"want ErrHRNoteTooLong, got %v\", err)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/domain/...` berjalan sukses tanpa kegagalan.",
+    "Pemohon dengan peran RoleManager berhasil membuat LeaveRequest baru.",
+    "Pemohon selain karyawan/atasan ditolak saat mengajukan cuti.",
+    "`AssignReplacement` menolak penunjukan diri sendiri atau non-manager dengan `ErrSelfReplacement`.",
+    "`VerifyHR` menolak aktor non-HRD dengan `ErrForbidden` dan menolak catatan > 300 karakter dengan `ErrHRNoteTooLong`."
+   ],
+   "confidence": 0.98
+  },
+  {
+   "id": "S13",
+   "target": {
+    "path": "backend/internal/leave/leavetest/store.go",
+    "symbol": "Store"
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan method mock SaveReplacementManager dan SaveHRVerification serta data HRD pada leavetest.Store",
+   "description": "Perbarui `leavetest.Store` agar mengimplementasikan interface `application.Store` yang baru. Tambahkan karyawan berstatus HRD (misal `e-dewi` dengan role `domain.RoleHRD`) dan atasan kedua (misal `e-siti` dengan role `domain.RoleManager`) ke dalam inisialisasi `NewStore`. Tambahkan method `SaveReplacementManager(ctx context.Context, id, replacementID, trace string) error` dan `SaveHRVerification(ctx context.Context, id, hrID, note string, verifiedAt time.Time, trace string) error` yang memperbarui data memori `Saved` dan mencatat event ke `Log`.",
+   "rationale": "Pengujian application layer dan http handler bergantung pada `leavetest.Store`. Interface Store pada usecase telah diperluas dengan `SaveReplacementManager` dan `SaveHRVerification`, sehingga fake store ini harus diimplementasikan agar suite pengujian dapat terkompilasi dan berjalan.",
+   "evidence": [
+    "E10",
+    "E12",
+    "E38",
+    "E50"
+   ],
+   "code_language": "go",
+   "code_sketch": "// In NewStore People map:\n\"e-siti\": {ID: \"e-siti\", Name: \"Siti\", Role: domain.RoleManager},\n\"e-dewi\": {ID: \"e-dewi\", Name: \"Dewi\", Role: domain.RoleHRD},\n\nfunc (s *Store) SaveReplacementManager(_ context.Context, id, replacementID, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\tr, ok := s.Saved[id]\n\tif !ok {\n\t\treturn domain.ErrNotFound\n\t}\n\tr.ReplacementManagerID = replacementID\n\ts.Saved[id] = r\n\ts.Log = append(s.Log, Event{id, trace})\n\treturn nil\n}\n\nfunc (s *Store) SaveHRVerification(_ context.Context, id, hrID, note string, verifiedAt time.Time, trace string) error {\n\tif s.FailWithConflict {\n\t\treturn domain.ErrConflict\n\t}\n\tr, ok := s.Saved[id]\n\tif !ok {\n\t\treturn domain.ErrNotFound\n\t}\n\tr.HRReviewerID = hrID\n\tr.HRReviewNote = note\n\tr.HRVerifiedAt = &verifiedAt\n\ts.Saved[id] = r\n\ts.Log = append(s.Log, Event{id, trace})\n\treturn nil\n}",
+   "acceptance_criteria": [
+    "`leavetest.Store` mengimplementasikan seluruh method pada `application.Store` tanpa error kompilasi.",
+    "`SaveReplacementManager` memperbarui `ReplacementManagerID` dan mencatat trace `LV-034` ke `Log`.",
+    "`SaveHRVerification` memperbarui atribut HR dan mencatat trace `LV-035` ke `Log`."
+   ],
+   "confidence": 0.99
+  },
+  {
+   "id": "S14",
+   "target": {
+    "path": "backend/internal/leave/application/service_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian usecase AssignReplacement dan VerifyHR pada Service",
+   "description": "Tambahkan fungsi uji `TestAssignReplacement` dan `TestVerifyHR` pada application package. Pada `TestAssignReplacement`, verifikasi bahwa atasan dapat menunjuk manajer lain sebagai pengganti, data tersimpan, dan trace event tercatat sebagai `LV-034`. Pada `TestVerifyHR`, verifikasi bahwa HRD dapat memverifikasi permintaan, menyimpan catatan verifikasi, dan mencatat trace event `LV-035`.",
+   "rationale": "Memastikan usecase `AssignReplacement` dan `VerifyHR` memanggil domain validation dan store adapter dengan trace BPMN yang tepat (`LV-034` dan `LV-035`).",
+   "evidence": [
+    "E12",
+    "E38",
+    "E50"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestAssignReplacement(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\t// Manager submits leave request\n\treq, err := svc.Submit(context.Background(), \"e-budi\", input)\n\tif err != nil {\n\t\tt.Fatalf(\"submit: %v\", err)\n\t}\n\tupdated, err := svc.AssignReplacement(context.Background(), \"e-budi\", req.ID, \"e-siti\")\n\tif err != nil {\n\t\tt.Fatalf(\"assign replacement: %v\", err)\n\t}\n\tif updated.ReplacementManagerID != \"e-siti\" {\n\t\tt.Fatalf(\"want e-siti, got %s\", updated.ReplacementManagerID)\n\t}\n\tif len(store.Log) < 2 || store.Log[len(store.Log)-1].Trace != \"LV-034\" {\n\t\tt.Fatalf(\"want LV-034 trace, got %+v\", store.Log)\n\t}\n}\n\nfunc TestVerifyHR(t *testing.T) {\n\tstore := leavetest.NewStore()\n\tsvc := service(store)\n\treq, err := svc.Submit(context.Background(), \"e-budi\", input)\n\tif err != nil {\n\t\tt.Fatalf(\"submit: %v\", err)\n\t}\n\tupdated, err := svc.VerifyHR(context.Background(), \"e-dewi\", req.ID, \"Disetujui HRD\")\n\tif err != nil {\n\t\tt.Fatalf(\"verify hr: %v\", err)\n\t}\n\tif updated.HRReviewNote != \"Disetujui HRD\" || updated.HRReviewerID != \"e-dewi\" {\n\t\tt.Fatalf(\"unexpected hr verification data: %+v\", updated)\n\t}\n\tif len(store.Log) < 2 || store.Log[len(store.Log)-1].Trace != \"LV-035\" {\n\t\tt.Fatalf(\"want LV-035 trace, got %+v\", store.Log)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/application/...` berjalan sukses.",
+    "`AssignReplacement` berhasil memvalidasi aktor atasan pengganti dan mencatat event trace `LV-034`.",
+    "`VerifyHR` berhasil memvalidasi peran HRD dan mencatat event trace `LV-035`."
+   ],
+   "confidence": 0.97
+  },
+  {
+   "id": "S15",
+   "target": {
+    "path": "backend/internal/leave/adapter/http/handler_test.go",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "MODIFY",
+   "title": "Tambahkan pengujian HTTP handler untuk endpoint assign replacement dan verify HR",
+   "description": "Tambahkan pengujian HTTP untuk rute `POST /leave-requests/{id}/assign-replacement` dan `POST /leave-requests/{id}/verify-hr`. Uji alur sukses: aktor manager menunjuk manager lain mengembalikan HTTP 200 OK dengan field `replacement_manager_id`, aktor HRD memverifikasi dengan catatan mengembalikan HTTP 200 OK. Uji juga skenario gagal: aktor menunjuk diri sendiri mengembalikan HTTP 400 Bad Request, aktor non-HR memverifikasi cuti mengembalikan HTTP 403 Forbidden.",
+   "rationale": "Memastikan integrasi HTTP handler memetakan header otorisasi X-Actor-Id, body request JSON, pemanggilan usecase, serta kode status respons HTTP dengan benar sesuai spesifikasi REST API.",
+   "evidence": [
+    "E10",
+    "E39"
+   ],
+   "code_language": "go",
+   "code_sketch": "func TestAssignReplacementAndVerifyHREndpoints(t *testing.T) {\n\tstore := leavetest.NewStore()\n\th := server(store)\n\n\tcode, body := call(t, h, \"POST\", \"/api/v1/leave-requests\", \"e-budi\", valid)\n\tif code != http.StatusCreated {\n\t\tt.Fatalf(\"submit: %d %v\", code, body)\n\t}\n\tid := body[\"data\"].(map[string]any)[\"id\"].(string)\n\n\t// Assign replacement to self -> fail\n\tcode, _ = call(t, h, \"POST\", \"/leave-requests/\"+id+\"/assign-replacement\", \"e-budi\", `{\"replacement_manager_id\":\"e-budi\"}`)\n\tif code != http.StatusBadRequest {\n\t\tt.Fatalf(\"want 400 for self replacement, got %d\", code)\n\t}\n\n\t// Assign replacement to Siti -> ok\n\tcode, body = call(t, h, \"POST\", \"/leave-requests/\"+id+\"/assign-replacement\", \"e-budi\", `{\"replacement_manager_id\":\"e-siti\"}`)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"want 200, got %d %v\", code, body)\n\t}\n\n\t// Verify by non-HR -> fail\n\tcode, _ = call(t, h, \"POST\", \"/leave-requests/\"+id+\"/verify-hr\", \"e-rina\", `{\"note\":\"ok\"}`)\n\tif code != http.StatusForbidden {\n\t\tt.Fatalf(\"want 403 for non-hr, got %d\", code)\n\t}\n\n\t// Verify by HR -> ok\n\tcode, body = call(t, h, \"POST\", \"/leave-requests/\"+id+\"/verify-hr\", \"e-dewi\", `{\"note\":\"Disetujui HRD\"}`)\n\tif code != http.StatusOK {\n\t\tt.Fatalf(\"want 200, got %d %v\", code, body)\n\t}\n}",
+   "acceptance_criteria": [
+    "`go test ./backend/internal/leave/adapter/http/...` lulus semua pengujian.",
+    "Pemanggilan endpoint `POST /leave-requests/{id}/assign-replacement` merespons 200 OK jika valid dan 400 jika menunjuk diri sendiri.",
+    "Pemanggilan endpoint `POST /leave-requests/{id}/verify-hr` merespons 403 Forbidden jika bukan HRD dan 200 OK jika verifikasi valid."
+   ],
+   "confidence": 0.95
+  },
+  {
+   "id": "S16",
+   "target": {
+    "path": "frontend/features/leave/leave-hr-panel.test.tsx",
+    "symbol": null
+   },
+   "layer": "test",
+   "action": "CREATE",
+   "title": "Buat unit test untuk komponen LeaveHRPanel (LV-035)",
+   "description": "Buat file pengujian untuk komponen `LeaveHRPanel` menggunakan Vitest dan React Testing Library. Uji bahwa panel hanya menampilkan daftar permintaan berstatus SUBMITTED yang belum diverifikasi HR (`!r.hr_verified_at`). Uji pemanggilan API `verifyHRLeaveRequest` saat tombol verifikasi diklik bersama catatan (maksimal 300 karakter), dan verifikasi bahwa callback `onVerified` dipanggil.",
+   "rationale": "Memastikan fungsionalitas UI untuk task LV-035 (Verifikasi cuti atasan) bekerja sesuai spesifikasi, mengizinkan input catatan hingga 300 karakter, dan menangani submit verifikasi secara benar.",
+   "evidence": [
+    "E51"
+   ],
+   "code_language": "tsx",
+   "code_sketch": "import { render, screen } from \"@testing-library/react\";\nimport userEvent from \"@testing-library/user-event\";\nimport { afterEach, describe, expect, it, vi } from \"vitest\";\nimport * as api from \"@/lib/api\";\nimport { LeaveHRPanel } from \"./leave-hr-panel\";\n\nconst sample: api.LeaveRequest = {\n  id: \"r-mgr\",\n  employeeId: \"e-budi\",\n  employeeName: \"Budi\",\n  startDate: \"2026-11-17T00:00:00Z\",\n  endDate: \"2026-11-19T00:00:00Z\",\n  days: 3,\n  reason: \"Cuti atasan\",\n  status: \"SUBMITTED\",\n  createdAt: \"2026-11-10T09:00:00Z\",\n};\n\nafterEach(() => vi.restoreAllMocks());\n\ndescribe(\"LeaveHRPanel\", () => {\n  it(\"renders unverified requests and submits verification with note\", async () => {\n    const verifySpy = vi.spyOn(api, \"verifyHRLeaveRequest\").mockResolvedValue({ ...sample, hr_review_note: \"Catatan HR\" });\n    const onVerified = vi.fn();\n    render(<LeaveHRPanel actorId=\"e-dewi\" requests={[sample]} onVerified={onVerified} />);\n\n    expect(screen.getByText(\"Budi · 3 hari\")).toBeInTheDocument();\n    const textarea = screen.getByPlaceholderText(\"Catatan verifikasi (maks 300 karakter)\");\n    await userEvent.type(textarea, \"Catatan HR\");\n    await userEvent.click(screen.getByRole(\"button\", { name: /verifikasi/i }));\n\n    expect(verifySpy).toHaveBeenCalledWith(\"e-dewi\", \"r-mgr\", \"Catatan HR\");\n    expect(onVerified).toHaveBeenCalled();\n  });\n});",
+   "acceptance_criteria": [
+    "Pengujian pada `leave-hr-panel.test.tsx` berjalan sukses dengan Vitest.",
+    "Daftar hanya menampilkan cuti atasan yang belum diverifikasi HR (`!hr_verified_at`).",
+    "`verifyHRLeaveRequest` dipanggil dengan parameter `actorId`, `id`, dan `note` yang sesuai."
+   ],
+   "confidence": 0.96
+  }
+ ],
+ "risks": [
+  "Apakah verifikasi HRD (LV-035) dapat menolak/mereject pengajuan atau hanya bersifat catatan verifikasi tanpa mengubah status akhir menjadi REJECTED?",
+  "Apakah penunjukan atasan pengganti (LV-034) memerlukan persetujuan/konfirmasi dari atasan pengganti yang ditunjuk sebelum cuti dapat disetujui?",
+  "BPMN memodelkan parallelGateway GW-LV-SIAP-SPLIT dan GW-LV-SIAP-JOIN antara penunjukan pengganti dan verifikasi cuti oleh HRD, namun BPMN tidak menyebutkan secara spesifik apakah tinjauan manajer utama (LV-002) harus diblokir hingga kedua task ini selesai atau apakah ada urutan tertentu antara LV-034 dan LV-035.",
+  "Apakah atasan pengganti yang ditunjuk pada LV-034 harus memberikan konfirmasi/persetujuan khusus sebelum cuti atasan diajukan ke tahap berikutnya?",
+  "Apakah verifikasi HRD (LV-035) harus selesai sebelum atau sesudah atasan menunjuk atasan pengganti (LV-034), mengingat keduanya berada dalam parallel split GW-LV-SIAP-SPLIT?",
+  "Apakah verifikasi HRD (LV-035) dan penunjukan atasan pengganti (LV-034) harus diselesaikan sebelum persetujuan akhir cuti atasan (LV-003) diizinkan, atau dapat dieksekusi secara independen?",
+  "Apakah atasan pengganti yang ditunjuk harus memberikan konfirmasi penerimaan penunjukan sebelum permohonan cuti diproses lebih lanjut?"
+ ],
+ "failed_groups": [],
+ "tokens": 42698,
+ "seconds": 72.6
+}
