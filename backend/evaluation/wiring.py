@@ -1,5 +1,6 @@
 """The app's services, built the way the API builds them, for experiments that run in-process."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.agents.planner.graph import Models
@@ -17,7 +18,8 @@ from app.graphstore.targets import Neo4jCodeLookup
 from app.jobs.runner import JobRunner
 from app.llm.registry import LLMRegistry
 from app.mapping.service import MappingService
-from app.plans.service import PlanService, PlanSettings
+from app.plans.evidence import Inventory
+from app.plans.service import IndexReader, PlanService, PlanSettings
 from app.processes.service import ProcessService
 from app.projects.service import ProjectService
 
@@ -26,6 +28,25 @@ from app.projects.service import ProjectService
 class Services:
     processes: ProcessService
     plans: PlanService
+    # The parts the plans made without the graph use directly (evaluation/e3s_plain.py).
+    mapping: MappingService
+    code: Neo4jCodeRepository
+    reader: IndexReader
+    models: Callable[[], Models]
+
+
+def inventory(files: dict[str, str]) -> dict[str, list[str]]:
+    """The folders per layer with their latest file names, as the planner lists them."""
+    known = Inventory(files, frozenset())
+    layers = sorted(set(files.values()))
+    out: dict[str, list[str]] = {}
+    for layer in layers:
+        folders = []
+        for folder in known.folders(layer):
+            latest = known.latest_files(folder)
+            folders.append(f"{folder} (latest: {', '.join(latest)})" if latest else folder)
+        out[layer] = folders
+    return out
 
 
 def build(settings: Settings, graph: GraphStore) -> Services:
@@ -46,16 +67,21 @@ def build(settings: Settings, graph: GraphStore) -> Services:
         processes, Neo4jMappingRepository(graph), Neo4jCodeLookup(graph), KeyedLocks()
     )
     llms = LLMRegistry(settings)
+    code = Neo4jCodeRepository(graph)
+
+    def models() -> Models:
+        return Models(
+            analyst=llms.get("planner"), planner=llms.get("planner"), reviewer=llms.get("reviewer")
+        )
+
     plans = PlanService(
         processes,
         mapping,
-        Neo4jCodeRepository(graph),
+        code,
         code_embedder,
         Neo4jPlanRepository(graph),
         JobRunner(),
         PlanSettings(language=settings.plan_language, token_budget=settings.plan_token_budget),
-        lambda: Models(
-            analyst=llms.get("fast"), planner=llms.get("planner"), reviewer=llms.get("reviewer")
-        ),
+        models,
     )
-    return Services(processes, plans)
+    return Services(processes, plans, mapping, code, IndexReader(code, code_embedder), models)

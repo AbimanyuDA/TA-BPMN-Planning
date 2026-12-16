@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,22 @@ def small_case(root: Path) -> Path:
     return root
 
 
+def with_later_iterations(root: Path) -> Path:
+    """Iteration 5 on the development scenario and on one of its held-out scenarios."""
+    key = json.loads((root / "e3s" / "12-e3s-uji" / "kunci.json").read_text(encoding="utf-8"))
+    held_out = root / "e3s" / "19-e3s-persiapan-berangkat"
+    _write(held_out / "kunci.json", key)
+    runs = {"full-1": ["1", "1"], "generic-1": ["1", "0"], "text-1": ["0", "0"]}
+    for scenario in (root / "e3s" / "12-e3s-uji", held_out):
+        for run, scores in runs.items():
+            _write(scenario / "penilaian" / "v5" / f"{run}.json", _judgement(scores, ["sesuai"]))
+            _write(
+                scenario / "plans" / "v5" / f"{run}.json",
+                {"steps": [{"id": "S1", "layer": "db", "title": f"Baru {scenario.name[:2]}"}]},
+            )
+    return root
+
+
 def test_plan_quality_aggregates_each_iteration(tmp_path: Path) -> None:
     quality = plan_quality(small_case(tmp_path))
 
@@ -146,6 +163,40 @@ def test_plan_quality_aggregates_each_iteration(tmp_path: Path) -> None:
     assert [r.run for r in scenario.runs] == ["full-1", "full-2", "generic-1", "generic-2"]
     assert scenario.runs[2].precision == 0.5
     assert v1.plans_per_mode == {"full": 1}
+    assert (v2.part, v1.part) == ("all", "all")
+
+
+def test_later_iterations_come_first_and_keep_held_out_apart(tmp_path: Path) -> None:
+    quality = plan_quality(with_later_iterations(small_case(tmp_path)))
+
+    assert [(i.id, i.part) for i in quality.iterations] == [
+        ("v5", "held_out"),
+        ("v5", "development"),
+        ("v2", "all"),
+        ("v1", "all"),
+    ]
+    held_out, development = quality.iterations[:2]
+    assert [s.id for s in held_out.scenarios] == ["19-e3s-persiapan-berangkat"]
+    assert [s.id for s in development.scenarios] == ["12-e3s-uji"]
+    assert held_out.plans_per_mode == {"full": 1, "generic": 1}  # text plans belong to another page
+    stack = next(m for m in held_out.metrics if m.metric == "recall_stack")
+    assert (stack.full.mean, stack.generic.mean) == (1.0, 0.0)
+
+
+def test_the_extra_test_is_its_own_part_not_development(tmp_path: Path) -> None:
+    root = with_later_iterations(small_case(tmp_path))
+    extra = root / "e3s" / "21-e3s-peninjau-pengganti"
+    shutil.copytree(root / "e3s" / "19-e3s-persiapan-berangkat", extra)
+
+    quality = plan_quality(root)
+
+    parts = {i.part: [s.id for s in i.scenarios] for i in quality.iterations if i.id == "v5"}
+    assert list(parts) == ["held_out", "extra", "development"]
+    assert parts == {
+        "held_out": ["19-e3s-persiapan-berangkat"],
+        "extra": ["21-e3s-peninjau-pengganti"],
+        "development": ["12-e3s-uji"],
+    }
 
 
 def test_a_run_shows_points_and_steps_with_the_judges_reasons(tmp_path: Path) -> None:
@@ -157,11 +208,19 @@ def test_a_run_shows_points_and_steps_with_the_judges_reasons(tmp_path: Path) ->
         ("S2", "Langkah 2", "keliru"),
     ]
     assert load_run(tmp_path, "v1", "12-e3s-uji", "full-1").steps[0].title == "Lama"
+    with_later_iterations(tmp_path)
+    later = load_run(tmp_path, "v5", "19-e3s-persiapan-berangkat", "full-1")
+    assert (later.iteration, later.steps[0].title) == ("v5", "Baru 19")
 
 
 @pytest.mark.parametrize(
     ("iteration", "scenario", "run"),
-    [("v3", "12-e3s-uji", "full-1"), ("v2", "../x", "full-1"), ("v2", "12-e3s-uji", "full-x")],
+    [
+        ("v9", "12-e3s-uji", "full-1"),
+        ("v2", "../x", "full-1"),
+        ("v2", "12-e3s-uji", "full-x"),
+        ("v5", "12-e3s-uji", "text-1"),
+    ],
 )
 def test_run_ids_are_checked_before_any_path(
     tmp_path: Path, iteration: str, scenario: str, run: str
@@ -193,7 +252,21 @@ def test_report_on_the_case_study() -> None:
     assert report.e2s.summary["generic"].recall == 0.0
     control = next(s for s in report.e2s.scenarios if s.id == "11-ganti-nama-saja")
     assert (control.expected, control.full_found) == (0, 0)
-    v2 = report.e3s.iterations[0]
+    assert [(i.id, i.part) for i in report.e3s.iterations] == [
+        ("v5", "held_out"),
+        ("v5", "extra"),
+        ("v5", "development"),
+        ("v4", "held_out"),
+        ("v4", "development"),
+        ("v3", "all"),
+        ("v2", "all"),
+        ("v1", "all"),
+    ]
+    final = report.e3s.iterations[0]
+    assert final.plans_per_mode == {"full": 10, "generic": 10}
+    f1 = next(m for m in final.metrics if m.metric == "f1")
+    assert (round(f1.full.mean, 3), round(f1.generic.mean, 3)) == (0.905, 0.684)
+    v2 = next(i for i in report.e3s.iterations if i.id == "v2")
     assert v2.plans_per_mode == {"full": 15, "generic": 15}
     stack = next(m for m in v2.metrics if m.metric == "recall_stack")
     assert stack.p is not None and stack.p < 0.001

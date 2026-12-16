@@ -3,8 +3,12 @@
     eval/ground_truth/<project>/studi-kasus-stack/
         kunci.json                    models, scenarios, τ and stack changes (E1-S, E2-S)
         e3s/<scenario>/kunci.json     key points of the reference implementation
-        e3s/<scenario>/plans/         plans per run, <mode>-<n>.json; v1/ for the first iteration
+        e3s/<scenario>/plans/         plans per run, <mode>-<n>.json: iteration 2 at the top,
+                                      every other iteration in its own folder (v1/, v3/, ...)
         e3s/<scenario>/penilaian/     the judge's verdicts per run, same names
+
+From iteration 4 on, each iteration has scenarios its rules were never revised on. Those are
+reported apart from the development scenarios, the same split as the graph comparison page.
 
 E1-S and E2-S run the experiment code itself (`evaluation.stacks`): deterministic, about 0.1 s.
 E3-S scores the stored judgements with `evaluation.e3s_judge.plan_scores`, the same function the
@@ -29,11 +33,13 @@ MODES = ("full", "generic")
 KINDS = ("XOR-OR", "AND-OR", "XOR-AND")
 LAYERS = ("db", "state", "usecase", "api", "ui", "style", "test")
 METRICS = ("recall_stack", "f1", "recall", "precision", "recall_core", "recall_strict", "f1_strict")
-ITERATIONS = {"v2": "penilaian", "v1": "penilaian/v1"}
+ITERATIONS = ("v5", "v4", "v3", "v2", "v1")  # newest first: the first one is the main result
+_TOP_LEVEL = "v2"  # iteration 2 was written before iterations had folders
 _SCENARIO_ID = re.compile(r"^\d{2}-e3s-[a-z0-9-]{1,60}$")
 _RUN_ID = re.compile(r"^(full|generic)-\d{1,2}$")
 
-Iteration = Literal["v2", "v1"]
+Iteration = Literal["v5", "v4", "v3", "v2", "v1"]
+Part = Literal["all", "held_out", "extra", "development"]
 
 
 class StackEvalMissing(NotFound):
@@ -149,6 +155,7 @@ class ScenarioQuality(BaseModel):
 
 class IterationQuality(BaseModel):
     id: Iteration
+    part: Part  # held_out: scenarios locked before the iteration and never used to revise it
     judge: str
     plans_per_mode: dict[str, int]
     metrics: list[MetricCompare]
@@ -360,8 +367,38 @@ def _task(scenario: Path) -> str:
     return path.read_text(encoding="utf-8").split("---", 1)[-1].strip()
 
 
+def _folder(scenario: Path, kind: str, iteration: str) -> Path:
+    return scenario / kind if iteration == _TOP_LEVEL else scenario / kind / iteration
+
+
+def _held_out(iteration: str) -> tuple[str, ...]:
+    from evaluation.e3s import HELD_OUT_BY_ITERATION
+
+    return HELD_OUT_BY_ITERATION.get(iteration, ())
+
+
+def _extra(iteration: str) -> tuple[str, ...]:
+    from evaluation.e3s import EXTRA_BY_ITERATION
+
+    return EXTRA_BY_ITERATION.get(iteration, ())
+
+
+def _parts(scenarios: list[Path], iteration: str) -> list[tuple[Part, list[Path]]]:
+    """Iteration 3 was revised on every scenario it ran on, so it has no held-out part. The extra
+    test (docs/plans/m26-uji-tambahan.md) is held out too but reported on its own."""
+    held_out = _held_out(iteration) if iteration not in ("v1", "v2", "v3") else ()
+    if not held_out:
+        return [("all", scenarios)]
+    extra = _extra(iteration)
+    return [
+        ("held_out", [s for s in scenarios if s.name in held_out]),
+        ("extra", [s for s in scenarios if s.name in extra]),
+        ("development", [s for s in scenarios if s.name not in held_out + extra]),
+    ]
+
+
 def _runs(scenario: Path, iteration: Iteration) -> list[tuple[str, dict[str, Any]]]:
-    folder = scenario / ITERATIONS[iteration]
+    folder = _folder(scenario, "penilaian", iteration)
     paths = (
         sorted(p for p in folder.glob("*.json") if _RUN_ID.match(p.stem)) if folder.is_dir() else []
     )
@@ -385,62 +422,78 @@ def _scenario_runs(
 
 
 def plan_quality(folder: Path) -> PlanQuality:
-    key = _json(folder / "kunci.json")
-    titles = {s["id"]: s["judul"] for s in key["skenario"]}
-    changed = {s["id"]: s["perubahan"] for s in key["skenario"]}
-    stack_at = _stack_at(key)
     root = folder / "e3s"
     scenarios = (
         sorted(p for p in root.iterdir() if _SCENARIO_ID.match(p.name)) if root.is_dir() else []
     )
-    iterations = []
-    for iteration in ITERATIONS:
-        every: list[dict[str, Any]] = []
-        all_points: list[dict[str, Any]] = []
-        judges: list[str] = []
-        per_scenario = []
-        for scenario in scenarios:
-            points = _key_points(scenario)
-            rows, judge = _scenario_runs(scenario, iteration, points)  # type: ignore[arg-type]
-            if not rows:
-                continue
-            judges.append(judge)
-            every += rows
-            all_points += points
-            gateways = [c["gateway"] for c in changed.get(scenario.name, [])]
-            per_scenario.append(
-                ScenarioQuality(
-                    id=scenario.name,
-                    title=titles.get(scenario.name, scenario.name),
-                    stack=next((stack_at[g] for g in gateways if g in stack_at), None),
-                    task=_task(scenario),
-                    points=len(points),
-                    stack_points=sum(1 for p in points if p.get("stack")),
-                    core_points=sum(1 for p in points if p["jenis"] == "inti"),
-                    metrics=_metrics(rows),
-                    runs=[
-                        RunScore(**{k: v for k, v in r.items() if k != "recall_layer"})
-                        for r in rows
-                    ],
-                )
-            )
-        if not every:
-            continue
-        iterations.append(
-            IterationQuality(
-                id=iteration,
-                judge=next((j for j in judges if j), ""),
-                plans_per_mode={
-                    m: sum(1 for r in every if r["mode"] == m)
-                    for m in MODES
-                    if any(r["mode"] == m for r in every)
-                },
-                metrics=_metrics(every),
-                layers=_layers(every, all_points),
-                scenarios=per_scenario,
-            )
-        )
+    context = _Context(folder)
+    iterations = [
+        quality
+        for iteration in ITERATIONS
+        for part, members in _parts(scenarios, iteration)
+        if (quality := _iteration(context, members, iteration, part)) is not None  # type: ignore[arg-type]
+    ]
     return PlanQuality(iterations=iterations)
+
+
+class _Context:
+    """What the case study's key says about each scenario, read once."""
+
+    def __init__(self, folder: Path) -> None:
+        key = _json(folder / "kunci.json")
+        self.titles = {s["id"]: s["judul"] for s in key["skenario"]}
+        self.changed = {s["id"]: s["perubahan"] for s in key["skenario"]}
+        self.stack_at = _stack_at(key)
+
+
+def _iteration(
+    context: _Context, scenarios: list[Path], iteration: Iteration, part: Part
+) -> IterationQuality | None:
+    every: list[dict[str, Any]] = []
+    all_points: list[dict[str, Any]] = []
+    judges: list[str] = []
+    per_scenario = []
+    for scenario in scenarios:
+        points = _key_points(scenario)
+        rows, judge = _scenario_runs(scenario, iteration, points)
+        if not rows:
+            continue
+        judges.append(judge)
+        every += rows
+        all_points += points
+        per_scenario.append(_scenario_quality(context, scenario, points, rows))
+    if not every:
+        return None
+    return IterationQuality(
+        id=iteration,
+        part=part,
+        judge=next((j for j in judges if j), ""),
+        plans_per_mode={
+            m: sum(1 for r in every if r["mode"] == m)
+            for m in MODES
+            if any(r["mode"] == m for r in every)
+        },
+        metrics=_metrics(every),
+        layers=_layers(every, all_points),
+        scenarios=per_scenario,
+    )
+
+
+def _scenario_quality(
+    context: _Context, scenario: Path, points: list[dict[str, Any]], rows: list[dict[str, Any]]
+) -> ScenarioQuality:
+    gateways = [c["gateway"] for c in context.changed.get(scenario.name, [])]
+    return ScenarioQuality(
+        id=scenario.name,
+        title=context.titles.get(scenario.name, scenario.name),
+        stack=next((context.stack_at[g] for g in gateways if g in context.stack_at), None),
+        task=_task(scenario),
+        points=len(points),
+        stack_points=sum(1 for p in points if p.get("stack")),
+        core_points=sum(1 for p in points if p["jenis"] == "inti"),
+        metrics=_metrics(rows),
+        runs=[RunScore(**{k: v for k, v in r.items() if k != "recall_layer"}) for r in rows],
+    )
 
 
 def _layers(rows: list[dict[str, Any]], points: list[dict[str, Any]]) -> list[LayerCompare]:
@@ -459,9 +512,8 @@ def load_run(folder: Path, iteration: str, scenario: str, run: str) -> RunDetail
     if iteration not in ITERATIONS or not _SCENARIO_ID.match(scenario) or not _RUN_ID.match(run):
         raise InvalidInput("Unknown iteration, scenario or run.", code="STACK_EVAL_RUN_INVALID")
     base = folder / "e3s" / scenario
-    plans = "plans" if iteration == "v2" else "plans/v1"
-    judgement_path = base / ITERATIONS[iteration] / f"{run}.json"
-    plan_path = base / plans / f"{run}.json"
+    judgement_path = _folder(base, "penilaian", iteration) / f"{run}.json"
+    plan_path = _folder(base, "plans", iteration) / f"{run}.json"
     if not judgement_path.is_file() or not plan_path.is_file():
         raise NotFound(
             f"No judged plan {iteration}/{scenario}/{run}.", code="STACK_EVAL_RUN_MISSING"

@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.core.errors import NotFound
 from app.plans.service import PlanService
 from app.projects.service import ProjectService
-from app.reports import stack_eval
+from app.reports import graph_compare, stack_eval
 from app.reports.llm_reference import (
     EvalReference,
     LlmReferenceReport,
@@ -94,7 +94,7 @@ async def project_eval_references(
 
 @router.get(
     "/projects/{project_id}/stack-eval",
-    summary="E1-S, E2-S and E3-S: the stack case study, full method against the ablation",
+    summary="E1-S, E2-S and E3-S: the stack case study, full mode against generic mode",
 )
 async def project_stack_eval(
     project_id: str, projects: Projects, settings: AppSettings
@@ -102,6 +102,19 @@ async def project_stack_eval(
     project = await projects.get(project_id)
     return await to_thread.run_sync(
         stack_eval.report_for_project, settings.eval_root, project.root_path
+    )
+
+
+@router.get(
+    "/projects/{project_id}/graph-comparison",
+    summary="With the graph against without it: stack changes found, and the plans that follow",
+)
+async def project_graph_comparison(
+    project_id: str, projects: Projects, settings: AppSettings
+) -> graph_compare.GraphComparison:
+    project = await projects.get(project_id)
+    return await to_thread.run_sync(
+        graph_compare.comparison_for_project, settings.eval_root, project.root_path
     )
 
 

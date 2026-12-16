@@ -54,3 +54,14 @@ def total(scores: Iterable[Score]) -> Score:
 
 def _round(value: float | None) -> float | None:
     return None if value is None else round(value, 4)
+
+
+def holm(p_values: dict[str, float | None]) -> dict[str, float | None]:
+    """Holm's step-down correction. A test without a p-value stays None and is not counted."""
+    ranked = sorted((p, name) for name, p in p_values.items() if p is not None)
+    adjusted: dict[str, float] = {}
+    floor = 0.0
+    for i, (p, name) in enumerate(ranked):
+        floor = max(floor, min(1.0, p * (len(ranked) - i)))
+        adjusted[name] = floor
+    return {name: adjusted.get(name) for name in p_values}

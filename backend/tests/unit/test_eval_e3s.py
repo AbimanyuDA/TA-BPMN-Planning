@@ -156,23 +156,33 @@ def test_scores_of_an_iteration_that_has_no_judgements_yet_are_empty() -> None:
 
 
 def test_held_out_scenarios_read_their_draft_from_their_own_folder() -> None:
-    from evaluation.e3s import HELD_OUT, ROOT, _draft
+    from evaluation.e3s import ALL, HELD_OUT, HELD_OUT_BY_ITERATION, ROOT, SCENARIOS, _draft
 
-    assert HELD_OUT == ("15-e3s-serah-terima", "16-e3s-pengganti-atau-catatan")
-    for scenario in HELD_OUT:
+    assert HELD_OUT_BY_ITERATION == {
+        "v3": ("15-e3s-serah-terima", "16-e3s-pengganti-atau-catatan"),
+        "v4": ("17-e3s-cuti-mendadak", "18-e3s-tindak-lanjut-keputusan"),
+        "v5": ("19-e3s-persiapan-berangkat", "20-e3s-tindak-penolakan"),
+    }
+    assert HELD_OUT_BY_ITERATION["v5"] == HELD_OUT
+    assert [s[:2] for s in ALL] == [str(n) for n in range(12, 24)]
+    for scenario in ALL[len(SCENARIOS) :]:
         own = (ROOT / scenario / "l2-permintaan-cuti.bpmn").read_text(encoding="utf-8")
         assert _draft(scenario) == own
 
 
 def test_held_out_scenarios_have_a_task_text_and_a_key_the_judge_can_read() -> None:
-    from evaluation.e3s import HELD_OUT
+    from evaluation.e3s import HELD_OUT, HELD_OUT_V3, HELD_OUT_V4
     from evaluation.e3s_judge import _key_points, _task
 
-    for scenario in HELD_OUT:
+    for scenario in HELD_OUT_V3 + HELD_OUT_V4 + HELD_OUT:
         points = _key_points(scenario)
         assert points and all(not p["id"].startswith("S") for p in points)
-        assert "Isi rencana serah terima" in _task(HELD_OUT[0])
-        assert "Tunjuk pengganti tugas" in _task(HELD_OUT[1])
+    assert "Isi rencana serah terima" in _task(HELD_OUT_V3[0])
+    assert "Tunjuk pengganti tugas" in _task(HELD_OUT_V3[1])
+    assert "Tunjuk rekan cadangan" in _task(HELD_OUT_V4[0])
+    assert "Usulkan tanggal lain" in _task(HELD_OUT_V4[1])
+    assert "Alihkan surel kantor" in _task(HELD_OUT[0])
+    assert "Jadwalkan pembicaraan" in _task(HELD_OUT[1])
 
 
 def test_the_development_scenarios_still_read_their_draft_from_the_stack_key() -> None:
@@ -180,3 +190,17 @@ def test_the_development_scenarios_still_read_their_draft_from_the_stack_key() -
 
     assert "GW-LV-SETUJU-SPLIT" in _draft("12-e3s-kalender-tim")
     assert not (ROOT / "12-e3s-kalender-tim" / "l2-permintaan-cuti.bpmn").exists()
+
+
+def test_a_plan_made_from_another_scenarios_draft_is_refused() -> None:
+    import hashlib
+
+    import pytest
+
+    from evaluation.e3s import HELD_OUT, DraftMismatch, _draft, check_draft
+
+    own = hashlib.sha256(_draft(HELD_OUT[0]).encode()).hexdigest()
+    other = hashlib.sha256(_draft(HELD_OUT[1]).encode()).hexdigest()
+    check_draft(HELD_OUT[0], own)
+    with pytest.raises(DraftMismatch, match=HELD_OUT[0]):
+        check_draft(HELD_OUT[0], other)

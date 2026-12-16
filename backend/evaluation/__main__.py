@@ -7,6 +7,7 @@ uv run python -m evaluation e1s           # stack labels on the case study, full
 uv run python -m evaluation e2s           # stack changes on the case study, full vs ablation
 uv run python -m evaluation representations  # text, element list and graph on the same scenarios
 uv run python -m evaluation e3s --process <id>   # plans per stack scenario, full vs ablation
+uv run python -m evaluation e3s-plain --process <id> --iteration v3   # plans without the graph
 uv run python -m evaluation e3s-judge     # judge every new E3-S plan (calls the reviewer model)
 uv run python -m evaluation e3s-score     # E3-S scores from the stored judgements (no network)
 uv run python -m evaluation e3s-score --name uji --iteration v3 \
@@ -27,7 +28,19 @@ from app.diff.similarity import EmbeddingScorer, ExactScorer, JaroWinklerScorer,
 from app.embedding.fastembed_embedder import FastEmbedEmbedder
 from app.graphstore.driver import Neo4jGraphStore
 from app.llm.registry import LLMRegistry
-from evaluation import e1, e2, e3, e3s, e3s_ceiling, e3s_judge, representations, stacks, wiring
+from evaluation import (
+    e1,
+    e2,
+    e3,
+    e3s,
+    e3s_ceiling,
+    e3s_judge,
+    e3s_plain,
+    representations,
+    stacks,
+    wiring,
+)
+from evaluation.metrics import holm
 from evaluation.report import markdown_table, save
 
 
@@ -253,6 +266,26 @@ async def run_e3s(
     print(f"{len(rows)} plans written under {e3s.ROOT}")
 
 
+async def run_e3s_plain(
+    process_id: str, scenarios: list[str], names: list[str], repeats: int, iteration: str
+) -> None:
+    settings = get_settings()
+    graph = Neo4jGraphStore.from_settings(settings)
+    try:
+        rows = await e3s_plain.run(
+            settings,
+            graph,
+            process_id,
+            scenarios,
+            names,  # type: ignore[arg-type]
+            repeats,
+            iteration,
+        )
+    finally:
+        await graph.close()
+    print(f"{len(rows)} plans without the graph written under {e3s.ROOT}")
+
+
 async def run_e3s_judge(again: bool, iteration: str, scenarios: list[str]) -> None:
     folder = e3s_judge.SECOND if again else e3s_judge.FIRST
     written = await e3s_judge.judge(
@@ -336,6 +369,30 @@ def _mean_sd(s: dict[str, float | None]) -> str:
     return "-" if s["mean"] is None else f"{s['mean']:.3f} ± {s['sd']:.3f}"
 
 
+def _tests_table(tests: dict[str, Any], names: dict[str, str]) -> str:
+    """Holm's correction runs over the modes, separately for each metric."""
+    corrected = {key: holm({m: tests[m][key]["p"] for m in tests}) for key in names}
+
+    def cell(value: float | None, digits: int) -> str:
+        return "-" if value is None else f"{value:.{digits}f}"
+
+    return markdown_table(
+        ["Metric", "Against", "p", "p (Holm)", "Cliff's delta", "Plans"],
+        [
+            [
+                label,
+                mode,
+                cell(tests[mode][key]["p"], 4),
+                cell(corrected[key][mode], 4),
+                cell(tests[mode][key]["cliffs_delta"], 2),
+                f"{tests[mode][key]['n_full']} / {tests[mode][key]['n_ablation']}",
+            ]
+            for key, label in names.items()
+            for mode in tests
+        ],
+    )
+
+
 def run_e3s_score(iteration: str, scenarios: list[str], name: str) -> None:
     result = e3s_judge.score(scenarios=tuple(scenarios), iteration=iteration)
     names = {
@@ -373,6 +430,8 @@ def run_e3s_score(iteration: str, scenarios: list[str], name: str) -> None:
             for s, by_mode in result["per_scenario"].items()
         ],
     )
+    table += "\n\nFull against every other mode (Mann-Whitney U, two-sided):\n\n"
+    table += _tests_table(result["tests_against_full"], names)
     path = save("-".join(filter(None, ["e3s", name, iteration])), result, table)
     print(table)
     print(f"\nWritten to {path}")
@@ -406,6 +465,21 @@ def main() -> None:
     e3s_args.add_argument("--repeats", type=int, default=3)
     iteration_help = "a later iteration's folder under plans/ and penilaian/, such as v3"
     e3s_args.add_argument("--iteration", default="", help=iteration_help)
+    plain_args = sub.add_parser(
+        "e3s-plain", help="plans from the BPMN XML or element list, no graph (calls the model)"
+    )
+    plain_args.add_argument(
+        "--process", required=True, help="L2 process id in the stack evaluation project"
+    )
+    plain_args.add_argument("--scenarios", nargs="+", default=list(e3s.ALL), choices=e3s.ALL)
+    plain_args.add_argument(
+        "--representations",
+        nargs="+",
+        default=list(e3s_plain.REPRESENTATIONS),
+        choices=e3s_plain.REPRESENTATIONS,
+    )
+    plain_args.add_argument("--repeats", type=int, default=5)
+    plain_args.add_argument("--iteration", default="v3", help=iteration_help)
     judge_args = sub.add_parser(
         "e3s-judge", help="judge every new E3-S plan (calls the reviewer model)"
     )
@@ -445,6 +519,12 @@ def main() -> None:
         run_e1()
     elif args.experiment == "e3s":
         asyncio.run(run_e3s(args.process, args.scenarios, args.modes, args.repeats, args.iteration))
+    elif args.experiment == "e3s-plain":
+        asyncio.run(
+            run_e3s_plain(
+                args.process, args.scenarios, args.representations, args.repeats, args.iteration
+            )
+        )
     elif args.experiment == "e3s-judge":
         asyncio.run(run_e3s_judge(args.again, args.iteration, args.scenarios))
     elif args.experiment == "e3s-ceiling":

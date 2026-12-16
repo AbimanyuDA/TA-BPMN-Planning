@@ -276,6 +276,15 @@ def compare_modes(
 METRICS = ("recall", "recall_strict", "precision", "f1", "f1_strict", "recall_stack", "recall_core")
 
 
+def against_full(
+    plans: list[dict[str, Any]],
+) -> dict[str, dict[str, dict[str, float | int | None]]]:
+    """Full mode against every other mode: generic, and the plans made without the graph."""
+    full = [p for p in plans if p["mode"] == "full"]
+    others = sorted({p["mode"] for p in plans} - {"full"})
+    return {m: compare_modes(full, [p for p in plans if p["mode"] == m], METRICS) for m in others}
+
+
 def score(
     scenarios: tuple[str, ...] = SCENARIOS, folder: str = FIRST, iteration: str = ""
 ) -> dict[str, Any]:
@@ -308,6 +317,7 @@ def score(
     return {
         "plans": plans,
         "tests": compare_modes(by_mode.get("full", []), by_mode.get("generic", []), METRICS),
+        "tests_against_full": against_full(plans),
         "per_mode": {m: summary([p for p in plans if p["mode"] == m]) for m in modes},
         "per_scenario": {
             s: {
