@@ -134,7 +134,7 @@ def test_notes_for_the_implementer_come_before_the_steps_and_say_each_point_once
     text = render(noted, "Tetapkan jatah")
 
     notes_at = text.index("## Notes for the implementer")
-    assert notes_at < text.index("## Steps by service")
+    assert notes_at < text.index("## Steps by layer")
     assert "check with the user" in text[notes_at:]
     gateway = text.index("**Unclear gateway**: Gateway G1")
     finding = text.index("**Review finding**: The quota table is never read.")
@@ -153,3 +153,40 @@ def test_a_plan_without_notes_says_so() -> None:
 
     assert "## Notes for the implementer" in text
     assert "No notes." in text
+
+
+def test_the_change_map_comes_right_before_the_steps() -> None:
+    named = plan().model_copy(
+        update={
+            "changes": (
+                ChangeRef(
+                    id="INSERT_TASK:X",
+                    type="INSERT_TASK",
+                    summary='Inserted "Check | budget" before "Pay".',
+                    needs_human=False,
+                ),
+            )
+        }
+    )
+
+    text = render(named, "P")
+
+    map_at = text.index("## Steps for each BPMN change")
+    assert text.index("## Notes for the implementer") < map_at < text.index("## Steps by layer")
+    assert (
+        "| BPMN change | Database |\n|---|---|\n| Check \\| budget · `INSERT_TASK` | S1 |" in text
+    )
+
+
+def test_a_plan_without_steps_has_no_change_map() -> None:
+    empty = plan().model_copy(update={"steps": (), "checklist_coverage": ()})
+
+    assert "## Steps for each BPMN change" not in render(empty, "P")
+
+
+def test_the_indonesian_markdown_says_layer() -> None:
+    text = render(plan().model_copy(update={"language": "id"}), "P")
+
+    assert "## Peta perubahan ke langkah" in text
+    assert "| Perubahan BPMN | Database |" in text
+    assert "## Langkah per lapisan" in text

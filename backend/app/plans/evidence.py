@@ -5,8 +5,9 @@ quote code themselves, so every quote in a plan is the indexed text at the state
 """
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import PurePosixPath
 from typing import Literal, Protocol
 
@@ -14,12 +15,15 @@ from app.diff.changes import Change
 from app.graphstore.code import ChunkHit
 from app.mapping.models import LinkView
 from app.plans.context import TaskRef
-from app.plans.models import Evidence
+from app.plans.models import LAYER_ORDER, Evidence
 
 MAX_QUOTE_LINES = 40
 _RANK = {"baseline": 0, "suggested": 1, "graph": 2, "search": 3, "exemplar": 4}
 MAX_LINK_EVIDENCE = 12
 EXEMPLARS_PER_ITEM = 2
+MAX_PROCESS_LINKS = 24
+NEARBY_PER_LAYER = 4
+NEARBY_LINES = 80
 
 
 class CodeReader(Protocol):
@@ -120,8 +124,30 @@ async def gather(
     snapshot_id: str,
     book: EvidenceBook,
 ) -> ChangeContext:
+    found = await linked(links[:MAX_LINK_EVIDENCE], reader, snapshot_id, book)
+
+    # The tables the linked code reads or writes, with every migration that shapes them: a new
+    # status or column has to fit the constraints already there.
+    places = [(link.location.path, link.location.start_line) for link in links if link.location]
+    for hit in await reader.tables(snapshot_id, places):
+        found.append(book.add(_from_hit(hit, "graph")))
+
+    covered = {e.layer for e in found}
+    names = " ".join(t.name for t in tasks)
+    for item in change.checklist:
+        limit = 1 if item.layer in covered else EXEMPLARS_PER_ITEM
+        for hit in await reader.search(snapshot_id, f"{names} {item.text}", item.layer, limit):
+            found.append(book.add(_from_hit(hit, "exemplar")))
+    unique = list({e.id: e for e in found}.values())
+    return ChangeContext(change, tuple(tasks), tuple(unique))
+
+
+async def linked(
+    links: Sequence[LinkView], reader: CodeReader, snapshot_id: str, book: EvidenceBook
+) -> list[Evidence]:
+    """The code the given mapping links point at."""
     found: list[Evidence] = []
-    for link in links[:MAX_LINK_EVIDENCE]:
+    for link in links:
         if link.location is None:
             continue
         loc = link.location
@@ -142,21 +168,55 @@ async def gather(
                 )
             )
         )
+    return found
 
-    # The tables the linked code reads or writes, with every migration that shapes them: a new
-    # status or column has to fit the constraints already there.
-    places = [(link.location.path, link.location.start_line) for link in links if link.location]
-    for hit in await reader.tables(snapshot_id, places):
-        found.append(book.add(_from_hit(hit, "graph")))
 
-    covered = {e.layer for e in found}
-    names = " ".join(t.name for t in tasks)
-    for item in change.checklist:
-        limit = 1 if item.layer in covered else EXEMPLARS_PER_ITEM
-        for hit in await reader.search(snapshot_id, f"{names} {item.text}", item.layer, limit):
-            found.append(book.add(_from_hit(hit, "exemplar")))
-    unique = list({e.id: e for e in found}.values())
-    return ChangeContext(change, tuple(tasks), tuple(unique))
+async def nearby(
+    inventory: Inventory,
+    reader: CodeReader,
+    snapshot_id: str,
+    book: EvidenceBook,
+    per_layer: int = NEARBY_PER_LAYER,
+) -> list[Evidence]:
+    """The start of files nothing has cited yet, closest first to the files already in the book.
+
+    A change often has to touch a small file beside the ones a link or a search finds: the labels
+    of a status, the test double of a store. A planner may only modify files it has seen."""
+    seen = {e.path for e in book.items.values()}
+    found: list[Evidence] = []
+    for layer in LAYER_ORDER:
+        unseen = [p for p, lay in inventory.files.items() if lay == layer and p not in seen]
+        closest = sorted(unseen, key=lambda p: (-_closeness(p, seen), p))[:per_layer]
+        for path in closest:
+            lines = await reader.lines(snapshot_id, path, 1, NEARBY_LINES)
+            if not lines:
+                continue
+            found.append(
+                book.add(
+                    Evidence(
+                        id="",
+                        path=path,
+                        start_line=lines[0][0],
+                        end_line=lines[-1][0],
+                        quote="\n".join(text for _, text in lines),
+                        kind="exemplar",
+                        layer=layer,
+                    )
+                )
+            )
+    return found
+
+
+def _closeness(path: str, others: Collection[str]) -> int:
+    """How many leading folders the path shares with the nearest of the others."""
+    mine = PurePosixPath(path).parent.parts
+
+    def shared(other: str) -> int:
+        theirs = PurePosixPath(other).parent.parts
+        same = takewhile(lambda pair: pair[0] == pair[1], zip(mine, theirs, strict=False))
+        return sum(1 for _ in same)
+
+    return max((shared(o) for o in others), default=0)
 
 
 async def reread(

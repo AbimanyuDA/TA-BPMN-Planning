@@ -89,6 +89,8 @@ def test_the_readme_says_what_to_build_and_what_to_settle_first() -> None:
     readme = service_files(SOURCES, ORIGIN)["README.md"]
 
     assert readme.startswith("# Project plan v2: Simple Cuti")
+    assert "Rencana ini dipecah per lapisan." in readme
+    assert "| Lapisan | File | Isi |" in readme
     assert "Nomor migration 000003 dipakai dua plan." in readme
     assert "[database.md](database.md)" in readme and "1 file" in readme
     assert "[backend.md](backend.md)" in readme

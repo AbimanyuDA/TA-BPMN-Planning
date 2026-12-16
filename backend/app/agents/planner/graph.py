@@ -10,10 +10,12 @@ assembly as they were, and are checked again like new ones.
 
 Models only propose; `assemble` checks everything against the index. Calls run concurrently but
 never more than a few at a time, and a run stops calling models once its token budget is spent,
-leaving a plan marked partial rather than failing.
+leaving a plan marked partial rather than failing. The layer groups are planned one after the
+other, so that each uses the names of the steps written before it.
 """
 
 import asyncio
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,6 +30,7 @@ from app.agents.planner.answers import (
     NotNeeded,
     PlannerAnswer,
     ReviewAnswer,
+    ReviewFinding,
 )
 from app.agents.planner.prompts import analyst_messages, planner_messages, reviewer_messages
 from app.diff.changes import Change
@@ -52,7 +55,7 @@ GROUPS: tuple[tuple[PlanLayer, ...], ...] = (
     ("test",),
 )
 MAX_CONCURRENT_CALLS = 3
-MAX_EVIDENCE_PER_GROUP = 30
+MAX_EVIDENCE_PER_GROUP = 40
 
 # Where each node sits on the job's 0..1 progress. A planner call can take a minute or more, so the
 # bar also moves inside "analyse" and "plan" each time one call comes back.
@@ -108,6 +111,7 @@ class PlanningInputs:
     process_notes: tuple[str, ...] = ()  # the new version's notes on the process itself
     # What other processes planned earlier in the same project run (app.plans.project).
     elsewhere: tuple[str, ...] = ()
+    flow: tuple[str, ...] = ()  # the new version in flow order (app.plans.flow)
 
 
 @dataclass(frozen=True)
@@ -231,6 +235,7 @@ class PlannerAgent:
                 related=[(a, c) for a, c in self._by_alias.items() if a != alias],
                 process_notes=self._in.process_notes,
                 elsewhere=self._in.elsewhere,
+                flow=self._in.flow,
             )
             answer = await self._call(
                 f"analyse {alias}", self._models.analyst, AnalystAnswer, messages
@@ -333,6 +338,11 @@ class PlannerAgent:
             return list(self._groups)
         return [g for g in self._groups if set(g) & set(revision.layers)]
 
+    def _may_fill(self, group: tuple[PlanLayer, ...]) -> bool:
+        """A revision leaves the layers the user did not ask about as they were, gaps included."""
+        revision = self._in.revision
+        return revision is None or group in self._touched(revision)
+
     async def _plan(self, state: _State) -> _State:
         feedback = state.get("feedback", {})
         revision = self._in.revision
@@ -385,9 +395,10 @@ class PlannerAgent:
                 + (f"waiting for {rest}" if waiting else "all groups done"),
             )
 
-        async def one(
-            group: tuple[PlanLayer, ...],
-        ) -> tuple[tuple[PlanLayer, ...], PlannerAnswer | None]:
+        drafts = dict(state.get("drafts", {}))
+        risks = list(state.get("risks", []))
+
+        async def one(group: tuple[PlanLayer, ...]) -> PlannerAnswer | None:
             if feedback and "assembly" in state:
                 previous = [s for s in state["assembly"].steps if s.layer in group]
             elif revision is not None:
@@ -408,17 +419,18 @@ class PlannerAgent:
                 request=self._request,
                 process_notes=self._in.process_notes,
                 elsewhere=self._in.elsewhere,
+                flow=self._in.flow,
+                written=[s for g in self._groups if g != group for s in drafts.get(g, [])],
             )
             answer = await self._call(
                 f"plan {_group_name(group)}", self._models.planner, PlannerAnswer, messages
             )
             finished(group)
-            return group, answer
+            return answer
 
-        results = await asyncio.gather(*(one(g) for g in groups))
-        drafts = dict(state.get("drafts", {}))
-        risks = list(state.get("risks", []))
-        for group, answer in results:
+        # One after the other, in layer order: each group uses the names the ones before it chose.
+        for group in groups:
+            answer = await one(group)
             if answer is not None:
                 drafts[group] = [s for s in answer.steps if s.layer in group]
                 risks += answer.risks
@@ -482,6 +494,8 @@ class PlannerAgent:
             constraints=self._constraints,
             request=self._request,
             ruled_out=ruled_out,
+            flow=self._in.flow,
+            process_notes=self._in.process_notes,
         )
         if not assembly.steps and not missing:
             self.trace.append(
@@ -496,25 +510,29 @@ class PlannerAgent:
         )
         # Checked without a model: values the code writes that the database would refuse.
         contract = unknown_values(assembly.steps, allowed_values(self._in.book.items.values()))
-        contract += _missing_items(assembly)
+        gaps = _missing_items(assembly)
+        contract += gaps
         feedback: dict[tuple[PlanLayer, ...], list[Finding]] = {}
         for finding in contract:
             layer = finding.layer or "db"
             group = next(g for g in GROUPS if layer in g)
+            if finding in gaps and not self._may_fill(group):
+                continue
             feedback.setdefault(group, []).append(finding)
         if review is not None:
             for reported in review.findings:
-                if reported.severity != "high" or reported.layer is None:
+                if reported.severity != "high":
                     continue
-                group = next(g for g in GROUPS if reported.layer in g)
-                feedback.setdefault(group, []).append(
-                    Finding(
-                        severity="high",
-                        message=reported.message,
-                        step_ids=tuple(reported.step_ids),
-                        layer=reported.layer,
+                layers = _finding_layers(reported, assembly)
+                for group in [g for g in GROUPS if set(g) & layers]:
+                    feedback.setdefault(group, []).append(
+                        Finding(
+                            severity="high",
+                            message=reported.message,
+                            step_ids=tuple(reported.step_ids),
+                            layer=next(layer for layer in group if layer in layers),
+                        )
                     )
-                )
         prior = state.get("review")
         if review is None and prior is not None:
             # Keep the first review rather than none; the replanned steps went unreviewed.
@@ -634,6 +652,18 @@ def _missing_items(assembly: Assembly) -> list[Finding]:
         for c in assembly.coverage
         if c.status == "missing"
     ]
+
+
+_ITEM_ID = re.compile(rf"\b({'|'.join(LAYER_ORDER)})\.[a-z_]+\b")
+
+
+def _finding_layers(finding: ReviewFinding, assembly: Assembly) -> set[str]:
+    """Who has to fix a finding: the layer it names, else the layers of its steps, else the layers
+    of the checklist items in its text. A high finding without a layer used to reach nobody."""
+    if finding.layer is not None:
+        return {finding.layer}
+    steps = {s.layer for s in assembly.steps if s.id in finding.step_ids}
+    return set(steps) or set(_ITEM_ID.findall(finding.message))
 
 
 def _with_latest(folder: str, inventory: Inventory) -> str:

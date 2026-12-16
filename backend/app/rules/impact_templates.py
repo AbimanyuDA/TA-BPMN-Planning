@@ -9,21 +9,56 @@ from app.diff.changes import Layer
 
 Item = tuple[Layer, str, str]  # layer, id, text
 
+# The frontend chain (docs/plans/m24-rantai-frontend.md): a step people perform or see reaches the
+# screen through a client function, shows the errors its rules raise, and has component tests.
+# Plans stopped at the backend without these items.
+_CLIENT: Item = (
+    "api",
+    "client",
+    "Frontend client function the screen calls, with its request and response types",
+)
+_COMPONENT_TESTS: Item = (
+    "test",
+    "ui",
+    "Component tests of the screen that changes: what it shows and what it sends",
+)
+_READ: Item = (
+    "api",
+    "read",
+    "Response fields or a read endpoint that return the stored result to the screens showing it",
+)
+
 _USER_STEP: list[Item] = [
     ("ui", "screen", "Screen or form where the actor performs this step"),
     ("style", "screen", "Styles for that screen, reusing existing components and tokens"),
     ("api", "endpoint", "Endpoint that records the step, with input validation"),
+    _CLIENT,
+    (
+        "api",
+        "errors",
+        "Error code and HTTP status for each rule the step can break, as the screen shows them",
+    ),
     ("usecase", "handler", "Use case or service that applies the step's business rules"),
     ("state", "transition", "Status the document enters, and the transitions into and out of it"),
     ("db", "schema", "Columns or tables for data the step captures, plus the new status value"),
+    (
+        "ui",
+        "status_label",
+        "Label of the new status, and the lists and panels that show the step's data",
+    ),
     ("test", "flow", "Tests for the transition, its permission check and the rejected path"),
+    _COMPONENT_TESTS,
 ]
 _SERVICE_STEP: list[Item] = [
     ("usecase", "automation", "Automated handler that performs the step"),
     ("api", "trigger", "What triggers it: a call from the previous step, a job or an event"),
+    ("db", "result", "Table or columns for what the step produces, when someone reads it later"),
     ("state", "transition", "Status the document enters, and the transitions into and out of it"),
     ("ui", "status", "Where users see the outcome or status of the automated step"),
+    _READ,
+    _CLIENT,
     ("test", "flow", "Tests for the automated step and for its failure handling"),
+    _COMPONENT_TESTS,
 ]
 # Like a removed one, an added none event usually marks an outcome another step already records.
 _EVENT: list[Item] = [
@@ -97,11 +132,13 @@ _XOR_AND: list[Item] = [
         "after_block",
         "The step after the block refuses to start while any of its branches is still open",
     ),
+    _CLIENT,
     (
         "test",
         "branches",
         "Tests for the other outcome of the choice, all branches done, and one branch still open",
     ),
+    _COMPONENT_TESTS,
 ]
 # Keeping the choice (multi-choice) and waiting for it (synchronising merge) are two patterns;
 # as one item, plans kept the choice in a table and left the status as it was.
@@ -124,7 +161,9 @@ _XOR_OR: list[Item] = [
     ),
     ("api", "choice", "Request field that carries the chosen branches"),
     ("ui", "choice", "Control that lets a person pick one or more of the branches"),
+    _CLIENT,
     ("test", "combinations", "Tests for one branch, several branches and an empty choice"),
+    _COMPONENT_TESTS,
 ]
 _BLOCKS: list[Item] = [
     ("state", "which_block", "Status that records which block a case is in"),
@@ -163,10 +202,20 @@ _XOR_OR_SYSTEM: list[Item] = [
     ("usecase", "choose", "Rule the system uses to choose the branches, at least one"),
     ("test", "combinations", "Tests for one branch, several branches and no branch chosen"),
 ]
+# Nobody acts in a system block, but people still see what it stored.
+_SYSTEM_RESULT: list[Item] = [
+    _READ,
+    (
+        "ui",
+        "result",
+        "Screen that shows what the block's branches stored, refreshed after the step",
+    ),
+    _COMPONENT_TESTS,
+]
 _STACK_SYSTEM = {
-    "XOR-AND": _XOR_AND_SYSTEM,
-    "XOR-OR": _XOR_OR_SYSTEM,
-    "AND-OR": [*_XOR_AND_SYSTEM, *_XOR_OR_SYSTEM, *_BLOCKS],
+    "XOR-AND": [*_XOR_AND_SYSTEM, *_SYSTEM_RESULT],
+    "XOR-OR": [*_XOR_OR_SYSTEM, *_SYSTEM_RESULT],
+    "AND-OR": [*_XOR_AND_SYSTEM, *_XOR_OR_SYSTEM, *_BLOCKS, *_SYSTEM_RESULT],
 }
 _MIGRATE: Item = (
     "state",

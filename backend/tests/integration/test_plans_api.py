@@ -126,7 +126,7 @@ def test_a_plan_is_made_validated_stored_and_rendered(api: TestClient, tmp_path:
     assert markdown.status_code == 200
     assert markdown.text.startswith("# Rencana perubahan: ")
     assert "Langkah untuk menambah pemeriksaan anggaran." in markdown.text
-    assert "## Langkah per service" in markdown.text and "### Database" in markdown.text
+    assert "## Langkah per lapisan" in markdown.text and "### Database" in markdown.text
 
     archive = api.get(f"/api/v1/plans/{plan['id']}/export.zip")
     assert archive.status_code == 200 and archive.headers["content-type"] == "application/zip"

@@ -16,7 +16,7 @@ def test_an_event_that_only_marks_an_outcome_is_not_treated_as_code() -> None:
 
 
 def test_the_prompt_version_moved_with_the_rules() -> None:
-    assert PROMPT_VERSION == "planner/13"
+    assert PROMPT_VERSION == "planner/15"
 
 
 def test_agents_take_rules_only_from_the_bpmn_and_contracts() -> None:
@@ -276,3 +276,137 @@ def test_state_items_reach_the_use_case_planner_when_the_project_has_no_state_fo
     assert "checklist state.sync_chosen" in without
     assert "no folder of its own for state" in without
     assert "checklist state.sync_chosen" not in with_folder
+
+
+def test_the_note_of_an_added_branch_reaches_the_agents() -> None:
+    # ADD_BRANCH keeps the gateway's notes inside its decision. They were never printed, so the
+    # rule that decides the choice was missing from every prompt (docs/plans/m25-konteks-alur.md).
+    from app.agents.planner.prompts import change_lines
+    from app.diff.changes import Change
+
+    rule = "Mendesak bila barang habis dalam 2 hari."
+    change = Change(
+        id="ADD_BRANCH:x",
+        type="ADD_BRANCH",
+        category="composite",
+        summary="New branch.",
+        details={
+            "type": "XOR",
+            "decision": {
+                "gateway": "x",
+                "name": "Mendesak?",
+                "type": "XOR",
+                "after": "A",
+                "branches": [],
+                "notes": [rule],
+            },
+        },
+    )
+
+    assert "\n".join(change_lines("C1", change)).count(rule) == 1
+
+
+def test_the_note_of_a_decision_is_printed_once() -> None:
+    from app.agents.planner.prompts import change_lines
+    from app.diff.changes import Change
+
+    branch = {"to": "B", "label": "Ya", "condition": None, "default": False}
+    details = {"gateway": "x", "type": "XOR", "after": "A", "branches": [branch], "notes": ["N."]}
+    change = Change(
+        id="ADD_DECISION:x",
+        type="ADD_DECISION",
+        category="composite",
+        summary="New decision.",
+        details=details,
+    )
+
+    assert "\n".join(change_lines("C1", change)).count('"N."') == 1
+
+
+FLOW = ('- "Minta barang" (Staf, user task)', '- "Tulis alasan" (Staf, user task, NEW)')
+
+
+def test_every_agent_reads_the_flow_of_the_new_version() -> None:
+    from app.agents.planner.prompts import analyst_messages, planner_messages, reviewer_messages
+    from tests.unit.test_plan_assemble import INSERT
+
+    analyst = analyst_messages(
+        language="id",
+        process="P",
+        alias="C1",
+        change=INSERT,
+        tasks=[],
+        gateway_notes={},
+        folders={},
+        evidence=[],
+        flow=FLOW,
+    )
+    planner = planner_messages(
+        language="id",
+        process="P",
+        layers=["db"],
+        changes={"C1": INSERT},
+        analyses={},
+        folders={},
+        evidence=[],
+        flow=FLOW,
+    )
+    reviewer = reviewer_messages(
+        language="id",
+        process="P",
+        changes={"C1": INSERT},
+        gateway_notes={},
+        steps=[],
+        missing=[],
+        flow=FLOW,
+        process_notes=["Batas 200 karakter."],
+    )
+
+    for messages in (analyst, planner, reviewer):
+        assert "\n".join(FLOW) in messages[-1].content
+    assert "Batas 200 karakter." in reviewer[-1].content
+
+
+def test_the_reviewer_reads_the_notes_of_the_changes() -> None:
+    from dataclasses import replace
+
+    from app.agents.planner.prompts import reviewer_messages
+    from tests.unit.test_plan_assemble import INSERT
+
+    noted = replace(INSERT, details={**INSERT.details, "notes": ["Paling banyak 300 karakter."]})
+    text = reviewer_messages(
+        language="id",
+        process="P",
+        changes={"C1": noted},
+        gateway_notes={},
+        steps=[],
+        missing=[],
+    )[-1].content
+
+    assert "Paling banyak 300 karakter." in text
+
+
+def test_agents_know_how_to_read_the_flow() -> None:
+    for prompt in (ANALYST, PLANNER):
+        assert "in a parallel block" in _flat(prompt)
+        assert "evaluated by the system" in _flat(prompt)
+    assert "order the flow draws is not an invented rule" in _flat(REVIEWER)
+
+
+def test_a_step_has_to_name_its_rules_and_followers() -> None:
+    text = _flat(PLANNER)
+    assert "who may do it" in text and "every limit" in text
+    assert "test double" in text
+
+
+def test_a_history_entry_does_not_stand_in_for_the_step_itself() -> None:
+    # Pilot v5b, scenario 12: the plan logged that a calendar was marked and built no calendar.
+    from evaluation.e3s_plain import SYSTEM
+
+    for prompt in (ANALYST, PLANNER, SYSTEM):
+        assert "does not carry the step out" in _flat(prompt)
+    assert "which step makes it true" in _flat(REVIEWER)
+
+
+def test_steps_that_change_nothing_are_not_written() -> None:
+    assert "only adds comments" in _flat(PLANNER)

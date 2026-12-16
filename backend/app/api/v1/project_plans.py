@@ -113,7 +113,7 @@ async def project_plan_markdown(
 @router.get(
     "/project-plans/{plan_id}/export.zip",
     response_class=Response,
-    summary="The project plan as Markdown per service (README plus one file per service), zipped",
+    summary="The project plan as Markdown per layer (README plus one file per layer), zipped",
 )
 async def project_plan_zip(
     plan_id: str,

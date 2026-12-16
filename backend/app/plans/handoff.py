@@ -1,6 +1,7 @@
-"""Plans as Markdown split by service, for whoever builds the change next, a person or a program.
+"""Plans as Markdown split by layer (database, backend, frontend, tests), for whoever builds the
+change next, a person or a program.
 
-The format is a contract (docs/plan-markdown-format.md): a README and one file per service, in
+The format is a contract (docs/plan-markdown-format.md): a README and one file per layer, in
 build order, every file a heading, every step a heading under it with an id unique across the
 export. Everything comes from the stored plans; nothing is asked of a model here."""
 
@@ -49,11 +50,11 @@ _L: dict[str, dict[str, Any]] = {
             "tests": "Tests",
         },
         "action": {"CREATE": "baru", "MODIFY": "ubah", "DELETE": "hapus"},
-        "intro": "Rencana ini dipecah per service. Kerjakan berurutan: database, backend, "
+        "intro": "Rencana ini dipecah per lapisan. Kerjakan berurutan: database, backend, "
         "frontend, lalu tests. Setiap langkah punya id `<ID proses BPMN>/<id langkah>`.",
         "service_intro": "Bagian {service} dari {title}: {count} file. Baca catatan untuk "
         "implementer dulu bila ada.",
-        "table": "| Service | File | Isi |",
+        "table": "| Lapisan | File | Isi |",
         "files": "File",
         "processes": "Proses",
         "process": "Proses",
@@ -84,11 +85,11 @@ _L: dict[str, dict[str, Any]] = {
             "tests": "Tests",
         },
         "action": {"CREATE": "create", "MODIFY": "modify", "DELETE": "delete"},
-        "intro": "This plan is split by service. Build in order: database, backend, frontend, "
+        "intro": "This plan is split by layer. Build in order: database, backend, frontend, "
         "then tests. Every step has the id `<BPMN process id>/<step id>`.",
         "service_intro": "The {service} part of {title}: {count} files. Read the notes for the "
         "implementer first when there are any.",
-        "table": "| Service | Files | What |",
+        "table": "| Layer | Files | What |",
         "files": "Files",
         "processes": "Processes",
         "process": "Process",

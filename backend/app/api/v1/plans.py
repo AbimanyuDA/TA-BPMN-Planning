@@ -65,7 +65,7 @@ def get_plan_service(
         cast(JobRunner, state.jobs),
         PlanSettings(language=settings.plan_language, token_budget=settings.plan_token_budget),
         lambda: Models(
-            analyst=llms.get("fast"), planner=llms.get("planner"), reviewer=llms.get("reviewer")
+            analyst=llms.get("planner"), planner=llms.get("planner"), reviewer=llms.get("reviewer")
         ),
     )
 
@@ -135,7 +135,7 @@ async def plan_markdown(plan_id: str, service: Service, processes: Processes) ->
 @router.get(
     "/plans/{plan_id}/export.zip",
     response_class=Response,
-    summary="The plan as Markdown per service (README plus one file per service), zipped",
+    summary="The plan as Markdown per layer (README plus one file per layer), zipped",
 )
 async def plan_export_zip(
     plan_id: str, service: Service, processes: Processes, projects: Projects

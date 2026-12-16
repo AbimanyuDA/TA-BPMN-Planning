@@ -88,3 +88,32 @@ def test_a_manual_task_has_no_checklist(change_type: str) -> None:
 
 def test_an_event_moving_to_another_lane_has_no_checklist() -> None:
     assert _removed("ACTOR_CHANGED", "startEvent") == []
+
+
+def _ids(key: str) -> set[str]:
+    return {f"{layer}.{item_id}" for layer, item_id, _ in TEMPLATES[key]}
+
+
+def test_a_user_step_reaches_the_screen_through_client_errors_labels_and_component_tests() -> None:
+    assert {"api.client", "api.errors", "ui.status_label", "test.ui"} <= _ids("INSERT_TASK.user")
+    assert _ids("ACTIVITY_ADDED.user") == _ids("INSERT_TASK.user")
+
+
+def test_a_service_step_says_how_screens_read_its_result() -> None:
+    assert {"api.read", "api.client", "test.ui"} <= _ids("INSERT_TASK.service")
+
+
+@pytest.mark.parametrize("kind", ["XOR-AND", "XOR-OR", "AND-OR"])
+def test_a_stack_people_work_in_asks_for_the_client_and_component_tests(kind: str) -> None:
+    assert {"api.client", "test.ui"} <= _ids(f"STACK_FORMED.{kind}")
+
+
+@pytest.mark.parametrize("kind", ["XOR-AND", "XOR-OR", "AND-OR"])
+def test_a_system_stack_asks_where_people_read_what_it_stored(kind: str) -> None:
+    assert {"api.read", "ui.result", "test.ui"} <= _ids(f"STACK_FORMED.{kind}.system")
+
+
+def test_a_service_step_asks_where_its_result_is_stored() -> None:
+    assert ("db", "result") in {
+        (layer, item) for layer, item, _ in TEMPLATES["INSERT_TASK.service"]
+    }

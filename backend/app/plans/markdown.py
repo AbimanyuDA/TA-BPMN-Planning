@@ -4,6 +4,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from app.plans.change_map import change_map
 from app.plans.implementer_notes import ImplementerNote, in_notes, labels, notes_of
 from app.plans.models import LAYER_ORDER, Plan, Step
 from app.plans.services import BUILD_ORDER, service_of
@@ -18,7 +19,9 @@ _LABELS: dict[str, dict[str, Any]] = {
         "summary": "Ringkasan",
         "changes": "Perubahan BPMN",
         "human": "perlu keputusan manusia",
-        "steps": "Langkah per service",
+        "steps": "Langkah per lapisan",
+        "map": "Peta perubahan ke langkah",
+        "map_change": "Perubahan BPMN",
         "service": {
             "database": "Database",
             "backend": "Backend",
@@ -65,7 +68,9 @@ _LABELS: dict[str, dict[str, Any]] = {
         "summary": "Summary",
         "changes": "BPMN changes",
         "human": "needs a human decision",
-        "steps": "Steps by service",
+        "steps": "Steps by layer",
+        "map": "Steps for each BPMN change",
+        "map_change": "BPMN change",
         "service": {
             "database": "Database",
             "backend": "Backend",
@@ -127,7 +132,7 @@ def render(plan: Plan, process_name: str) -> str:
         cited = stack_source(change)
         source = f" · {cited}" if cited else ""
         out.append(f"- {_code(change.id)}: {_line(change.summary)}{source}{flag}")
-    out += ["", *notes_section(plan), f"## {t['steps']}", ""]
+    out += ["", *notes_section(plan), *_change_map(plan, t), f"## {t['steps']}", ""]
     sources = {c.id: cited for c in plan.changes if (cited := stack_source(c))}
     # By service, in the order they are built; within one, by layer.
     for service in BUILD_ORDER:
@@ -173,6 +178,24 @@ def render(plan: Plan, process_name: str) -> str:
         "",
     ]
     return "\n".join(out)
+
+
+def _change_map(plan: Plan, t: dict[str, Any]) -> list[str]:
+    """The steps listed again by BPMN change, so a reader can follow one task through the
+    layers."""
+    found = change_map(plan)
+    if not found.rows:
+        return []
+    header = [t["map_change"], *(t["service"][c] for c in found.columns)]
+    out = [f"## {t['map']}", "", _row(header), "|" + "---|" * len(header)]
+    for row in found.rows:
+        cells = [", ".join(ids) or "-" for ids in row.steps]
+        out.append(_row([f"{_cell(row.name)} · {_code(row.change_type)}", *cells]))
+    return [*out, ""]
+
+
+def _row(cells: Sequence[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
 
 
 def notes_section(plan: Plan) -> list[str]:
@@ -229,6 +252,11 @@ def _line(text: str) -> str:
     """One line, with characters that would start Markdown structure at its beginning escaped."""
     one = " ".join(text.split())
     return re.sub(r"^([#>|*+-]|\d+\.)", r"\\\1", one)
+
+
+def _cell(text: str) -> str:
+    """Text inside a table cell: a pipe would end the cell."""
+    return _line(text).replace("|", "\\|")
 
 
 def _text(text: str) -> str:

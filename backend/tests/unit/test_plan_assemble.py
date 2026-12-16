@@ -344,3 +344,29 @@ def test_state_items_can_be_met_by_domain_or_database_code() -> None:
         )
         assert claimed == ["state.guard"], layer
         assert [d.detail for d in out.dropped] == ["api.endpoint"]
+
+
+def test_the_frontend_of_a_user_step_cannot_be_ruled_out_when_the_project_has_one() -> None:
+    from app.plans.assemble import required_items
+    from app.rules.templates import with_checklists
+
+    (change,) = with_checklists(
+        [
+            Change(
+                id="INSERT_TASK:Y",
+                type="INSERT_TASK",
+                category="composite",
+                summary="Inserted.",
+                new_key="Y",
+                details={"activity_type": "userTask"},
+            )
+        ]
+    )
+    chain = {"api.client", "ui.status_label", "style.screen", "test.ui"}
+
+    everything = required_items(change, {"db", "usecase", "api", "ui", "style", "test"})
+    backend_only = required_items(change, {"db", "usecase", "api", "test"})
+
+    assert chain | {"api.errors", "test.flow"} <= everything
+    assert not chain & backend_only and "api.errors" in backend_only
+    assert everything <= {i.id for i in change.checklist}

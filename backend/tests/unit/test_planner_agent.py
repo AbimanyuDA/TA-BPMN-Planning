@@ -13,7 +13,13 @@ from app.agents.planner.answers import (
     ReviewAnswer,
     ReviewFinding,
 )
-from app.agents.planner.graph import MAX_CONCURRENT_CALLS, Models, PlannerAgent, PlanningInputs
+from app.agents.planner.graph import (
+    MAX_CONCURRENT_CALLS,
+    MAX_EVIDENCE_PER_GROUP,
+    Models,
+    PlannerAgent,
+    PlanningInputs,
+)
 from app.llm.base import LLMFailed
 from app.plans.context import TaskRef
 from app.plans.evidence import ChangeContext, EvidenceBook
@@ -264,7 +270,7 @@ def test_cited_evidence_is_shown_first_whatever_the_cap() -> None:
 
     shown = agent._evidence_for(("api", "usecase"), {INSERT.id: analysis})
 
-    assert shown[0].id == "E41" and len(shown) == 30
+    assert shown[0].id == "E41" and len(shown) == MAX_EVIDENCE_PER_GROUP
 
 
 async def test_single_shot_is_one_call_for_every_layer() -> None:
@@ -399,3 +405,55 @@ async def test_the_review_is_shown_the_items_the_analyst_ruled_out() -> None:
     await PlannerAgent(inputs(), Models(llm, llm, llm), lambda *_: None).run()
 
     assert any("style.screen: Reuses styles" in text for text in seen)
+
+
+async def test_a_high_finding_without_a_layer_goes_to_the_layers_of_its_steps() -> None:
+    # S2 is the api step: steps are numbered in plan order, db first.
+    finding = ReviewFinding(severity="high", message="Salah.", step_ids=["S2"], layer=None)
+    script = Script(findings=[finding])
+
+    await PlannerAgent(inputs(), models(script), lambda *_: None).run()
+
+    assert script.planned.count("api, usecase") == 2
+
+
+async def test_a_high_finding_that_names_only_an_item_goes_to_its_layer() -> None:
+    finding = ReviewFinding(severity="high", message="api.endpoint belum ada.", layer=None)
+    script = Script(findings=[finding])
+
+    await PlannerAgent(inputs(), models(script), lambda *_: None).run()
+
+    assert script.planned.count("api, usecase") == 2
+
+
+def _plan_prompts(llm: ScriptedLLM) -> list[tuple[str, str]]:
+    """The layers and the text of every planner prompt, in the order they were sent."""
+    return [
+        (m[0].content.split("layers (")[1].split(")")[0], m[1].content)
+        for m in llm.calls
+        if "layers (" in m[0].content
+    ]
+
+
+async def test_each_group_reads_the_steps_written_before_it() -> None:
+    # Written at the same time, the database named a status the use case spelled differently.
+    llm = ScriptedLLM(Script())
+
+    await PlannerAgent(inputs(), Models(llm, llm, llm), lambda *_: None).run()
+
+    prompts = _plan_prompts(llm)
+    assert [layers for layers, _ in prompts] == ["db, state", "api, usecase", "ui, style"]
+    db, api, ui = (text for _, text in prompts)
+    assert "Steps of the other layers" not in db
+    assert "db step" in api and "ui step" not in api
+    assert "db step" in ui and "api step" in ui
+
+
+async def test_a_group_written_again_reads_every_other_group() -> None:
+    finding = ReviewFinding(severity="high", message="Status differs", layer="db")
+    llm = ScriptedLLM(Script(findings=[finding]))
+
+    await PlannerAgent(inputs(), Models(llm, llm, llm), lambda *_: None).run()
+
+    again = [text for layers, text in _plan_prompts(llm)[3:] if layers == "db, state"]
+    assert again and "api step" in again[0] and "ui step" in again[0]

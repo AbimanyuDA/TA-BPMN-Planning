@@ -17,8 +17,9 @@ from app.bpmn.stack_overview import StackOverview, stack_overview
 from app.core.errors import Conflict, InvalidInput, NotFound
 from app.core.keyed_locks import KeyedLocks
 from app.diff.differ import DiffResult, diff_processes
-from app.diff.matcher import MatchSettings
+from app.diff.matcher import Matching, MatchSettings
 from app.embedding.base import Embedder
+from app.plans.flow import flow_lines
 from app.processes.discovery import find_bpmn_files, read_project_file
 from app.processes.levels import detect_level
 from app.processes.models import (
@@ -211,6 +212,19 @@ class ProcessService:
             graph = build_activity_graph(bpmn_process)
             rules = tuple(classify_relations(bpmn_process))
             return ProcessGraph(graph, rules, warnings + graph.warnings)
+
+        return await to_thread.run_sync(build)
+
+    async def flow(self, process_id: str, matching: Matching) -> tuple[str, ...]:
+        """The draft in flow order, as the planning agents read it (app.plans.flow)."""
+        process = await self.get(process_id)
+        raw = (await self.xml(process_id, "draft")).encode("utf-8")
+        handling = self._match.stack_handling
+
+        def build() -> tuple[str, ...]:
+            draft, _ = _pick(raw, process.bpmn_process_id)
+            added = {e.id for e in draft.elements if matching.old_for(e.id) is None}
+            return flow_lines(draft, added, handling)
 
         return await to_thread.run_sync(build)
 

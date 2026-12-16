@@ -8,7 +8,7 @@ already uses; evidence is only ever an excerpt handed to the model. Everything r
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
@@ -79,7 +79,7 @@ def assemble(
     out.steps = _with_dependencies(
         [a.step(f"S{index}") for index, a in enumerate(ordered, start=1)]
     )
-    out.coverage = _coverage(changes, analyses, out.steps)
+    out.coverage = _coverage(changes, analyses, out.steps, frozenset(inventory.files.values()))
     for change in changes:
         if not any(change.id in s.change_ids for s in out.steps) and not any(
             c.status == "not_applicable" for c in out.coverage if c.change_id == change.id
@@ -292,7 +292,10 @@ def _with_dependencies(steps: list[Step]) -> list[Step]:
 
 
 def _coverage(
-    changes: Sequence[Change], analyses: Mapping[str, AnalystAnswer], steps: Sequence[Step]
+    changes: Sequence[Change],
+    analyses: Mapping[str, AnalystAnswer],
+    steps: Sequence[Step],
+    layers: Collection[str],
 ) -> list[ChecklistCoverage]:
     coverage = []
     for change in changes:
@@ -313,7 +316,7 @@ def _coverage(
             step_ids = tuple(by_item or by_layer)
             if step_ids:
                 coverage.append(_item(change, item, "addressed", step_ids))
-            elif item.id in not_needed and item.id not in required_items(change):
+            elif item.id in not_needed and item.id not in required_items(change, layers):
                 coverage.append(_item(change, item, "not_applicable", reason=not_needed[item.id]))
             else:
                 coverage.append(_item(change, item, "missing"))
@@ -354,7 +357,66 @@ _STACK_CHANGE_REQUIRED: dict[str, frozenset[str]] = {
 }
 
 
-def required_items(change: Change) -> frozenset[str]:
+# The rest of the way to the screen and the tests. A small model ruled these out with "the styles
+# there are enough" or "not built yet" (docs/plans/m25-konteks-alur.md), so they are refused as not
+# applicable too, as long as the project has the layers they are about.
+_CHAIN: dict[str, frozenset[str]] = {
+    "user": frozenset(
+        {
+            "usecase.handler",
+            "api.client",
+            "api.errors",
+            "ui.status_label",
+            "style.screen",
+            "test.flow",
+            "test.ui",
+        }
+    ),
+    "service": frozenset({"test.flow"}),
+}
+_STACK_CHAIN: dict[str, frozenset[str]] = {
+    "XOR-AND": frozenset(
+        {
+            "usecase.guard",
+            "usecase.complete_each",
+            "api.parallel",
+            "api.client",
+            "ui.progress",
+            "test.ui",
+        }
+    ),
+    "XOR-OR": frozenset({"state.record_chosen", "api.client", "test.ui"}),
+}
+_STACK_CHAIN["AND-OR"] = _STACK_CHAIN["XOR-AND"] | _STACK_CHAIN["XOR-OR"]
+_SYSTEM_CHAIN = frozenset({"usecase.guard", "usecase.run_all", "api.read", "ui.result", "test.ui"})
+# Items about the screen that sit in another layer: without a frontend there is nothing to do.
+_NEEDS_UI = frozenset({"api.client", "test.ui"})
+
+
+def required_items(change: Change, layers: Collection[str] = ()) -> frozenset[str]:
+    """Items "not applicable" is refused for. `layers` are the layers the project has code in."""
+    chain = {
+        item
+        for item in _chain(change)
+        if (item.split(".")[0] in layers or item.startswith("state."))
+        and (item not in _NEEDS_UI or "ui" in layers)
+    }
+    listed = {item.id for item in change.checklist}
+    return _always_required(change) | (chain & listed)
+
+
+def _chain(change: Change) -> frozenset[str]:
+    if change.type in ("STACK_FORMED", "STACK_TYPE_CHANGED"):
+        kind = str(change.details.get("to") or change.details.get("stack"))
+        system = bool(change.details.get("system_block"))
+        items = _SYSTEM_CHAIN if system else _STACK_CHAIN.get(kind, frozenset())
+        return items | {"test.existing"}
+    if change.type not in ("INSERT_TASK", "ACTIVITY_ADDED"):
+        return frozenset()
+    return _CHAIN.get(str(change.details.get("variant")), frozenset())
+
+
+def _always_required(change: Change) -> frozenset[str]:
     if change.type in ("STACK_FORMED", "STACK_TYPE_CHANGED"):
         kind = str(change.details.get("to") or change.details.get("stack"))
         required = _STACK_REQUIRED.get(kind, frozenset())

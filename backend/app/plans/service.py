@@ -28,7 +28,15 @@ from app.jobs.runner import Job, JobContext, JobRunner
 from app.mapping.models import LinkView, MappingView
 from app.plans.actors import with_known_actors
 from app.plans.context import affected_tasks, open_decisions, relevant_links, top_level
-from app.plans.evidence import EvidenceBook, Inventory, gather, reread
+from app.plans.evidence import (
+    MAX_PROCESS_LINKS,
+    EvidenceBook,
+    Inventory,
+    gather,
+    linked,
+    nearby,
+    reread,
+)
 from app.plans.models import (
     ChangeRef,
     Finding,
@@ -322,6 +330,10 @@ class PlanService:
             contexts[change.id] = await gather(
                 change, tasks, relevant_links(tasks, links), self._reader, run.snapshot_id, book
             )
+        # The rest of the process's code, then small files beside it that nothing points at.
+        usable = [link for link in links if link.status != "rejected" and not link.stale]
+        await linked(usable[:MAX_PROCESS_LINKS], self._reader, run.snapshot_id, book)
+        await nearby(inventory, self._reader, run.snapshot_id, book)
         planner_revision = None
         if revision is not None:
             # The earlier steps cite the earlier run's excerpts; read them again from the index.
@@ -350,6 +362,7 @@ class PlanService:
             revision=planner_revision,
             process_notes=new.notes,
             elsewhere=run.elsewhere,
+            flow=await self._processes.flow(process.id, diff.matching),
         )
         result = await PlannerAgent(inputs, run.models, progress, check_cancelled).run()
         plan = self._plan(run, result, started, revision)

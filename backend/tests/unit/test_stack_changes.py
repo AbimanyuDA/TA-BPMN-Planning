@@ -194,7 +194,9 @@ def test_each_stack_kind_gets_the_checklist_of_its_synchronisation() -> None:
         "api.parallel",
         "ui.progress",
         "usecase.after_block",
+        "api.client",
         "test.branches",
+        "test.ui",
         "test.existing",
     ]
     assert xor_or["STACK_FORMED"] == [
@@ -204,7 +206,9 @@ def test_each_stack_kind_gets_the_checklist_of_its_synchronisation() -> None:
         "usecase.after_block",
         "api.choice",
         "ui.choice",
+        "api.client",
         "test.combinations",
+        "test.ui",
         "test.existing",
     ]
 
@@ -395,3 +399,18 @@ def test_a_redrawn_draft_does_not_pair_a_dissolved_stack_with_an_unrelated_one()
         for c in stack_changes(diff_xml(long_leave("parallelGateway"), redrawn(bpmn(nodes, flows))))
     ]
     assert types == ["STACK_DISSOLVED"]
+
+
+LAYERS = frozenset({"db", "state", "usecase", "api", "ui", "style", "test"})
+
+
+def test_a_block_people_work_in_needs_an_action_and_progress_per_branch() -> None:
+    from app.plans.assemble import required_items
+
+    result = diff_xml(long_leave(None), long_leave("parallelGateway"))
+    (change,) = [c for c in result.changes if c.type == "STACK_FORMED"]
+    needed = {"usecase.complete_each", "api.parallel", "ui.progress", "test.existing"}
+
+    assert needed <= required_items(change, LAYERS)
+    assert "ui.progress" not in required_items(change, LAYERS - {"ui"})
+    assert required_items(change, LAYERS) <= {i.id for i in change.checklist}
